@@ -1,0 +1,1292 @@
+package com.perfetto.ptbugfinder.ui
+
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.perfetto.ptbugfinder.compat.LocalNetworkPermissionHelper
+import com.perfetto.ptbugfinder.nativebridge.AiStreamCallback
+import com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge
+import com.perfetto.ptbugfinder.nativebridge.NativeRustBridge
+import com.perfetto.ptbugfinder.storage.SecureKeyStore
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class AppTab(val label: String) {
+    TIMELINE("Timeline"),
+    BUG_FINDER("Bugs"),
+    SQL_PIVOT("SQL"),
+    FLAMEGRAPH("Flamegraph"),
+    AI_ASSISTANT("AI"),
+}
+
+enum class TimeDisplayMode(val label: String) {
+    TRACE("Trace Time"),
+    BOOT("Boot Time"),
+    WALL("Wall Time"),
+}
+
+enum class ExportFormatSpec(
+    val wireName: String,
+    val label: String,
+    val mimeType: String,
+    val fileExt: String,
+    val description: String,
+) {
+    AI_PROMPT("ai_prompt", "AI Fix Prompt (.md)", "text/markdown", "md", "Ready-to-paste debugging prompt with top bugs & evidence"),
+    MARKDOWN("markdown_report", "Engineering Report (.md)", "text/markdown", "md", "Full Markdown bug, jank & improvement report"),
+    HTML("html_report", "Dark Interactive Report (.html)", "text/html", "html", "Standalone shareable HTML report"),
+    JSON("json_bundle", "Structured JSON Bundle (.json)", "application/json", "json", "Complete summary, findings & improvements"),
+    CSV("csv", "CSV Table (.csv)", "text/csv", "csv", "RFC-4180 export of bugs, SQL, or pivot results"),
+    CONTEXT_PACK("trimmed_context_pack", "Trimmed ±2s Context (.md)", "text/markdown", "md", "Focused window packet for pasting into any AI"),
+}
+
+enum class TokenBudgetOption(val wireName: String, val label: String) {
+    COMPACT_8K("compact8_k", "8K"),
+    BALANCED_24K("balanced24_k", "24K"),
+    DEEP_64K("deep64_k", "64K"),
+    ULTRA_128K("ultra128_k", "128K"),
+}
+
+data class ProcessItem(
+    val upid: Long,
+    val pid: Int,
+    val name: String,
+    val sliceCount: Long,
+)
+
+data class SqlPreset(val id: String, val label: String)
+
+data class TraceSummaryUi(
+    val displayName: String = "",
+    val format: String = "",
+    val fileSizeBytes: Long = 0L,
+    val startTsNs: Long = 0L,
+    val endTsNs: Long = 0L,
+    val durationMs: Double = 0.0,
+    val processCount: Long = 0L,
+    val threadCount: Long = 0L,
+    val trackCount: Long = 0L,
+    val sliceCount: Long = 0L,
+    val schedCount: Long = 0L,
+    val counterCount: Long = 0L,
+    val logCount: Long = 0L,
+    val frameCount: Long = 0L,
+    val binderCount: Long = 0L,
+    val heapObjectCount: Long = 0L,
+    val callstackCount: Long = 0L,
+    val packetsLost: Long = 0L,
+)
+
+data class BugFindingUi(
+    val id: String,
+    val severity: String,
+    val category: String,
+    val title: String,
+    val tsNs: Long,
+    val durNs: Long,
+    val threadName: String,
+    val tid: Int,
+    val sliceId: Long?,
+    val evidenceSummary: String,
+    val rootCause: String,
+    val improvementAction: String,
+)
+
+data class ImprovementUi(
+    val rank: Int,
+    val category: String,
+    val priority: String,
+    val title: String,
+    val findingCount: Int,
+    val totalImpactMs: Double,
+    val action: String,
+)
+
+data class AnalysisReportUi(
+    val healthScore: Int = 100,
+    val totalFindings: Int = 0,
+    val criticalCount: Int = 0,
+    val highCount: Int = 0,
+    val mediumCount: Int = 0,
+    val lowCount: Int = 0,
+    val findings: List<BugFindingUi> = emptyList(),
+    val improvements: List<ImprovementUi> = emptyList(),
+)
+
+data class SqlResultUi(
+    val columns: List<String> = emptyList(),
+    val rows: List<List<String>> = emptyList(),
+    val elapsedMs: Double = 0.0,
+    val truncated: Boolean = false,
+    val rowCount: Int = 0,
+    val error: String? = null,
+)
+
+data class PivotRowUi(
+    val groupKey: String,
+    val count: Long,
+    val sumDurMs: Double,
+    val avgDurMs: Double,
+    val maxDurMs: Double,
+    val p95DurMs: Double,
+    val selfTimeMs: Double,
+)
+
+data class SliceDetailUi(
+    val id: Long,
+    val name: String,
+    val category: String,
+    val tsNs: Long,
+    val durMs: Double,
+    val selfDurMs: Double,
+    val depth: Int,
+    val threadName: String,
+    val tid: Int,
+    val processName: String,
+    val args: List<Pair<String, String>>,
+)
+
+data class SearchHitUi(
+    val kind: String,
+    val id: Long,
+    val tsNs: Long,
+    val durMs: Double,
+    val label: String,
+    val detail: String,
+)
+
+data class AiProviderPreset(
+    val id: String,
+    val displayName: String,
+    val protocol: String,
+    val defaultBaseUrl: String,
+    val defaultModel: String,
+    val sampleModels: List<String>,
+    val isLocal: Boolean = false,
+)
+
+data class AiModelUi(
+    val id: String,
+    val displayName: String,
+    val isFree: Boolean = false,
+)
+
+data class PerfHudUi(
+    val fps: Float = 0f,
+    val cpuMs: Float = 0f,
+    val gpuMs: Float = 0f,
+    val thermalHeadroom: Float = -1f,
+    val targetHz: Float = 0f,
+    val drawCalls: Int = 0,
+    val visibleRects: Int = 0,
+    val coalescedSlices: Int = 0,
+    val vkVersion: String = "—",
+    val hostImageCopy: Boolean = false,
+    val thermallyThrottled: Boolean = false,
+)
+
+data class MainUiState(
+    val activeTab: AppTab = AppTab.TIMELINE,
+    val rustAvailable: Boolean = NativeRustBridge.isLoaded,
+    val cppAvailable: Boolean = NativeRendererBridge.isLoaded,
+    val runtimePageBytes: Long = 0L,
+    val traceHandle: Long = -1L,
+    val isLoadingTrace: Boolean = false,
+    val loadStageLabel: String = "",
+    val loadProgressFraction: Float = 0f,
+    val loadError: String? = null,
+    val summary: TraceSummaryUi? = null,
+    val processes: List<ProcessItem> = emptyList(),
+    val selectedUpid: Long? = null,
+    val presets: List<SqlPreset> = emptyList(),
+    val timeDisplayMode: TimeDisplayMode = TimeDisplayMode.TRACE,
+    val trackSidebarVisible: Boolean = true,
+    val jankOnlyFilter: Boolean = false,
+    val pinMainThreads: Boolean = false,
+    val selectedSlice: SliceDetailUi? = null,
+    val areaSummaryText: String? = null,
+    val searchQuery: String = "",
+    val searchResults: List<SearchHitUi> = emptyList(),
+    val showCommandPalette: Boolean = false,
+    val showCopyExportSheet: Boolean = false,
+    val report: AnalysisReportUi = AnalysisReportUi(),
+    val isScanningBugs: Boolean = false,
+    val severityFilter: String? = null,
+    val categoryFilter: String? = null,
+    val sqlText: String = "SELECT name, thread.name, DUR_MS(dur) AS dur_ms FROM slice LEFT JOIN thread USING(utid) ORDER BY dur DESC LIMIT 50;",
+    val sqlResult: SqlResultUi = SqlResultUi(),
+    val isRunningSql: Boolean = false,
+    val pivotGroupBy: String = "slice",
+    val pivotSortBy: String = "sum",
+    val pivotRows: List<PivotRowUi> = emptyList(),
+    val flameSource: String = "slice",
+    val flamePivotQuery: String = "",
+    val flameTotalValue: Double = 0.0,
+    val flameUnit: String = "ms",
+    val flameNodeCount: Int = 0,
+    val flameTopHotspots: List<Pair<String, Double>> = emptyList(),
+    val selectedProviderId: String = "gemini",
+    val secondaryProviderId: String = "openai",
+    val providerBaseUrl: String = "https://generativelanguage.googleapis.com/v1beta",
+    val providerApiKey: String = "",
+    val providerModelId: String = "gemini-2.5-pro",
+    val modelSearchFilter: String = "",
+    val discoveredModels: List<AiModelUi> = emptyList(),
+    val isFetchingModels: Boolean = false,
+    val tokenBudget: TokenBudgetOption = TokenBudgetOption.BALANCED_24K,
+    val aiQuestion: String = "",
+    val aiStreaming: Boolean = false,
+    val aiActiveJobId: Long = -1L,
+    val aiResponseText: String = "",
+    val aiError: String? = null,
+    val needsLocalNetworkPermission: Boolean = false,
+    val statusMessage: String? = null,
+    val pendingSaveFormat: ExportFormatSpec? = null,
+    val pendingExportDataset: String = "bugs",
+    val perfHud: PerfHudUi = PerfHudUi(),
+)
+
+val BUILTIN_AI_PROVIDERS: List<AiProviderPreset> = listOf(
+    AiProviderPreset(
+        "gemini", "Google Gemini", "gemini_native",
+        "https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-pro",
+        listOf("gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"),
+    ),
+    AiProviderPreset(
+        "openai", "OpenAI", "open_ai_compatible",
+        "https://api.openai.com/v1", "gpt-5",
+        listOf("gpt-5", "gpt-4.1", "o3", "o4-mini"),
+    ),
+    AiProviderPreset(
+        "anthropic", "Anthropic Claude", "anthropic_native",
+        "https://api.anthropic.com/v1", "claude-sonnet-4-5",
+        listOf("claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5"),
+    ),
+    AiProviderPreset(
+        "openrouter", "OpenRouter (200+)", "open_ai_compatible",
+        "https://openrouter.ai/api/v1", "deepseek/deepseek-r1",
+        listOf("deepseek/deepseek-r1", "qwen/qwen3-coder", "google/gemini-2.5-flash", "anthropic/claude-sonnet-4.5"),
+    ),
+    AiProviderPreset(
+        "deepseek", "DeepSeek", "open_ai_compatible",
+        "https://api.deepseek.com/v1", "deepseek-reasoner",
+        listOf("deepseek-reasoner", "deepseek-chat"),
+    ),
+    AiProviderPreset(
+        "groq", "Groq", "open_ai_compatible",
+        "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile",
+        listOf("llama-3.3-70b-versatile", "deepseek-r1-distill-llama-70b"),
+    ),
+    AiProviderPreset(
+        "xai", "xAI Grok", "open_ai_compatible",
+        "https://api.x.ai/v1", "grok-3",
+        listOf("grok-3", "grok-3-mini"),
+    ),
+    AiProviderPreset(
+        "mistral", "Mistral AI", "open_ai_compatible",
+        "https://api.mistral.ai/v1", "mistral-large-latest",
+        listOf("mistral-large-latest", "codestral-latest"),
+    ),
+    AiProviderPreset(
+        "together", "Together AI", "open_ai_compatible",
+        "https://api.together.xyz/v1", "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        listOf("meta-llama/Llama-3.3-70B-Instruct-Turbo", "Qwen/Qwen2.5-Coder-32B-Instruct"),
+    ),
+    AiProviderPreset(
+        "fireworks", "Fireworks AI", "open_ai_compatible",
+        "https://api.fireworks.ai/inference/v1", "accounts/fireworks/models/deepseek-r1",
+        listOf("accounts/fireworks/models/deepseek-r1"),
+    ),
+    AiProviderPreset(
+        "perplexity", "Perplexity", "open_ai_compatible",
+        "https://api.perplexity.ai", "sonar-pro",
+        listOf("sonar-pro", "sonar-reasoning-pro"),
+    ),
+    AiProviderPreset(
+        "local", "Local Ollama / llama.cpp", "open_ai_compatible",
+        "http://127.0.0.1:11434/v1", "qwen2.5-coder:7b",
+        listOf("qwen2.5-coder:7b", "llama3.1:8b", "deepseek-r1:8b"),
+        isLocal = true,
+    ),
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appCtx: Context = application.applicationContext
+    private val keyStore = SecureKeyStore(appCtx)
+
+    private val _state = MutableStateFlow(MainUiState())
+    val state: StateFlow<MainUiState> = _state.asStateFlow()
+
+    // Ping-pong DirectByteBuffers for zero-copy Rust -> C++20 Vulkan viewport transfer.
+    private val viewportBuffers = arrayOf(
+        ByteBuffer.allocateDirect(4 * 1024 * 1024).order(ByteOrder.LITTLE_ENDIAN),
+        ByteBuffer.allocateDirect(4 * 1024 * 1024).order(ByteOrder.LITTLE_ENDIAN),
+    )
+    private var activePingPong = 0
+
+    private var loadPollJob: Job? = null
+    private var perfPollJob: Job? = null
+    private var viewportRefreshJob: Job? = null
+    private val aiBuffer = StringBuilder()
+
+    init {
+        val pageBytes = if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeQueryRuntimePageSize()
+        } else {
+            0L
+        }
+        val savedProvider = keyStore.loadSetting("provider_id", "gemini")
+        val preset = BUILTIN_AI_PROVIDERS.firstOrNull { it.id == savedProvider } ?: BUILTIN_AI_PROVIDERS.first()
+        _state.update {
+            it.copy(
+                runtimePageBytes = pageBytes,
+                selectedProviderId = preset.id,
+                providerBaseUrl = keyStore.loadSetting("base_url_${preset.id}", preset.defaultBaseUrl),
+                providerModelId = keyStore.loadSetting("model_${preset.id}", preset.defaultModel),
+                providerApiKey = keyStore.loadSecret("api_key_${preset.id}"),
+            )
+        }
+        startPerfHudPolling()
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        loadPollJob?.cancel()
+        perfPollJob?.cancel()
+        viewportRefreshJob?.cancel()
+        val jobId = _state.value.aiActiveJobId
+        if (jobId > 0 && NativeRustBridge.isLoaded) {
+            NativeRustBridge.nativeCancelAiAnalysis(jobId)
+        }
+        val handle = _state.value.traceHandle
+        if (handle > 0 && NativeRustBridge.isLoaded) {
+            NativeRustBridge.nativeCloseTrace(handle)
+        }
+        if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeDestroy()
+        }
+    }
+
+    fun selectTab(tab: AppTab) {
+        _state.update { it.copy(activeTab = tab) }
+        if (NativeRendererBridge.isLoaded) {
+            val mode = if (tab == AppTab.FLAMEGRAPH) {
+                NativeRendererBridge.VIEW_MODE_FLAMEGRAPH
+            } else {
+                NativeRendererBridge.VIEW_MODE_TIMELINE
+            }
+            NativeRendererBridge.nativeSetViewMode(mode)
+            if (tab == AppTab.FLAMEGRAPH && _state.value.traceHandle > 0) {
+                refreshFlamegraph()
+            } else if (tab == AppTab.TIMELINE && _state.value.traceHandle > 0) {
+                refreshViewportBuffer(includeFlamegraph = false)
+            }
+        }
+    }
+
+    fun clearStatusMessage() = _state.update { it.copy(statusMessage = null) }
+    fun setShowCommandPalette(show: Boolean) = _state.update { it.copy(showCommandPalette = show) }
+    fun setShowCopyExportSheet(show: Boolean) = _state.update { it.copy(showCopyExportSheet = show) }
+    fun toggleTrackSidebar() = _state.update { it.copy(trackSidebarVisible = !it.trackSidebarVisible) }
+    fun toggleJankOnly() = _state.update { it.copy(jankOnlyFilter = !it.jankOnlyFilter) }
+    fun togglePinMainThreads() {
+        _state.update { it.copy(pinMainThreads = !it.pinMainThreads) }
+        postStatus(if (_state.value.pinMainThreads) "Main threads pinned to top" else "Track order restored")
+    }
+    fun cycleTimeDisplayMode() {
+        val modes = TimeDisplayMode.entries
+        val next = modes[(_state.value.timeDisplayMode.ordinal + 1) % modes.size]
+        _state.update { it.copy(timeDisplayMode = next) }
+        postStatus("Clock mode: ${next.label}")
+    }
+    fun setSeverityFilter(sev: String?) = _state.update { it.copy(severityFilter = sev) }
+    fun setCategoryFilter(cat: String?) = _state.update { it.copy(categoryFilter = cat) }
+    fun setSqlText(text: String) = _state.update { it.copy(sqlText = text) }
+    fun setPivotGroupBy(g: String) = _state.update { it.copy(pivotGroupBy = g) }
+    fun setPivotSortBy(s: String) = _state.update { it.copy(pivotSortBy = s) }
+    fun setFlameSource(src: String) {
+        _state.update { it.copy(flameSource = src) }
+        refreshFlamegraph()
+    }
+    fun setFlamePivotQuery(q: String) = _state.update { it.copy(flamePivotQuery = q) }
+    fun setTokenBudget(b: TokenBudgetOption) = _state.update { it.copy(tokenBudget = b) }
+    fun setAiQuestion(q: String) = _state.update { it.copy(aiQuestion = q) }
+    fun setModelSearchFilter(f: String) = _state.update { it.copy(modelSearchFilter = f) }
+    fun clearLocalNetworkBanner() = _state.update { it.copy(needsLocalNetworkPermission = false) }
+    fun setPendingSaveFormat(spec: ExportFormatSpec?, dataset: String = "bugs") {
+        _state.update { it.copy(pendingSaveFormat = spec, pendingExportDataset = dataset) }
+    }
+
+    fun selectTargetProcess(upid: Long?) {
+        _state.update { it.copy(selectedUpid = upid) }
+        if (_state.value.traceHandle > 0) {
+            runBugScan()
+            refreshViewportBuffer(includeFlamegraph = false)
+        }
+    }
+
+    fun openTraceUri(uri: Uri) {
+        if (!NativeRustBridge.isLoaded) {
+            postStatus("Rust trace engine not bundled in this build")
+            return
+        }
+        val displayName = resolveDisplayName(uri) ?: "trace.perfetto-trace"
+        viewModelScope.launch {
+            val handle = withContext(Dispatchers.IO) {
+                val pfd: ParcelFileDescriptor? = runCatching {
+                    appCtx.contentResolver.openFileDescriptor(uri, "r")
+                }.getOrNull()
+                if (pfd == null) {
+                    -1L
+                } else {
+                    // Ownership transfers strictly to Rust via detachFd(); NEVER close `pfd`.
+                    val detachedFd = pfd.detachFd()
+                    NativeRustBridge.nativeOpenTraceFd(detachedFd, displayName)
+                }
+            }
+            if (handle <= 0L) {
+                _state.update { it.copy(isLoadingTrace = false, loadError = "Could not open trace descriptor ($handle)") }
+                return@launch
+            }
+            val prev = _state.value.traceHandle
+            if (prev > 0L) {
+                withContext(Dispatchers.IO) { NativeRustBridge.nativeCloseTrace(prev) }
+            }
+            _state.update {
+                it.copy(
+                    traceHandle = handle,
+                    isLoadingTrace = true,
+                    loadStageLabel = "Detecting trace format…",
+                    loadProgressFraction = 0.05f,
+                    loadError = null,
+                    selectedSlice = null,
+                    areaSummaryText = null,
+                    activeTab = AppTab.TIMELINE,
+                )
+            }
+            pollTraceLoad(handle)
+        }
+    }
+
+    private fun pollTraceLoad(handle: Long) {
+        loadPollJob?.cancel()
+        loadPollJob = viewModelScope.launch(Dispatchers.Default) {
+            while (true) {
+                val raw = NativeRustBridge.nativeGetLoadProgress(handle)
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                if (obj != null) {
+                    val stage = obj.optInt("stage", 0)
+                    val total = obj.optLong("total_bytes", 0L).coerceAtLeast(1L)
+                    val read = obj.optLong("bytes_read", 0L)
+                    val err = obj.optString("error").takeIf { it.isNotEmpty() && it != "null" }
+                    val frac = (read.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f)
+                    val label = when (stage) {
+                        1 -> "Detecting format…"
+                        2 -> "Decompressing stream…"
+                        3 -> "Streaming & indexing slices (${obj.optLong("slices_ingested")})…"
+                        4 -> "Building R-Tree & FTS5 indexes…"
+                        5 -> "Scanning bugs & improvements…"
+                        6 -> "Ready"
+                        7 -> "Failed"
+                        else -> "Loading…"
+                    }
+                    _state.update { it.copy(loadStageLabel = label, loadProgressFraction = if (stage == 6) 1f else frac) }
+                    if (stage == 6) {
+                        loadOverviewAndBugs(handle)
+                        break
+                    }
+                    if (stage == 7) {
+                        _state.update { it.copy(isLoadingTrace = false, loadError = err ?: "Failed to parse trace") }
+                        break
+                    }
+                }
+                delay(120L)
+            }
+        }
+    }
+
+    private suspend fun loadOverviewAndBugs(handle: Long) {
+        val overviewRaw = NativeRustBridge.nativeGetTraceOverview(handle)
+        val obj = runCatching { JSONObject(overviewRaw) }.getOrNull()
+        val summaryObj = obj?.optJSONObject("summary")
+        val summary = if (summaryObj != null) {
+            TraceSummaryUi(
+                displayName = obj.optString("display_name", "trace"),
+                format = summaryObj.optString("format", ""),
+                fileSizeBytes = summaryObj.optLong("file_size_bytes"),
+                startTsNs = summaryObj.optLong("start_ts_ns"),
+                endTsNs = summaryObj.optLong("end_ts_ns"),
+                durationMs = summaryObj.optDouble("duration_ms"),
+                processCount = summaryObj.optLong("process_count"),
+                threadCount = summaryObj.optLong("thread_count"),
+                trackCount = summaryObj.optLong("track_count"),
+                sliceCount = summaryObj.optLong("slice_count"),
+                schedCount = summaryObj.optLong("sched_count"),
+                counterCount = summaryObj.optLong("counter_count"),
+                logCount = summaryObj.optLong("log_count"),
+                frameCount = summaryObj.optLong("frame_count"),
+                binderCount = summaryObj.optLong("binder_count"),
+                heapObjectCount = summaryObj.optLong("heap_object_count"),
+                callstackCount = summaryObj.optLong("callstack_sample_count"),
+                packetsLost = summaryObj.optLong("packets_lost"),
+            )
+        } else {
+            null
+        }
+        val procs = buildList {
+            val arr = obj?.optJSONArray("processes")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val p = arr.optJSONObject(i) ?: continue
+                    add(ProcessItem(p.optLong("upid"), p.optInt("pid"), p.optString("name"), p.optLong("slice_count")))
+                }
+            }
+        }
+        val presets = buildList {
+            val arr = obj?.optJSONArray("presets")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val pr = arr.optJSONObject(i) ?: continue
+                    add(SqlPreset(pr.optString("id"), pr.optString("label")))
+                }
+            }
+        }
+        _state.update {
+            it.copy(
+                isLoadingTrace = false,
+                summary = summary,
+                processes = procs,
+                presets = presets,
+                statusMessage = "Loaded ${summary?.displayName ?: "trace"} (${summary?.sliceCount ?: 0} slices)",
+            )
+        }
+        if (summary != null && NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeFocusRange(summary.startTsNs, summary.endTsNs, -1L)
+        }
+        refreshViewportBuffer(includeFlamegraph = false)
+        runBugScan()
+    }
+
+    fun runBugScan() {
+        val st = _state.value
+        if (st.traceHandle <= 0L || !NativeRustBridge.isLoaded) return
+        viewModelScope.launch {
+            _state.update { it.copy(isScanningBugs = true) }
+            val raw = withContext(Dispatchers.Default) {
+                NativeRustBridge.nativeRunBugScan(
+                    st.traceHandle,
+                    st.selectedUpid ?: 0L,
+                    0L,
+                    0L,
+                )
+            }
+            val parsed = parseAnalysisReport(raw)
+            _state.update { it.copy(report = parsed, isScanningBugs = false) }
+        }
+    }
+
+    fun refreshViewportBuffer(includeFlamegraph: Boolean) {
+        val handle = _state.value.traceHandle
+        if (handle <= 0L || !NativeRustBridge.isLoaded || !NativeRendererBridge.isLoaded) return
+        viewportRefreshJob?.cancel()
+        viewportRefreshJob = viewModelScope.launch(Dispatchers.Default) {
+            val summary = _state.value.summary ?: return@launch
+            val range = NativeRendererBridge.nativeGetViewRange()
+            val t0 = if (range != null && range.size == 2 && range[1] > range[0]) range[0] else summary.startTsNs
+            val t1 = if (range != null && range.size == 2 && range[1] > range[0]) range[1] else summary.endTsNs
+            val req = JSONObject()
+                .put("ts_start_ns", t0)
+                .put("ts_end_ns", t1)
+                .put("max_slices", 15000)
+                .put("include_flamegraph", includeFlamegraph)
+                .toString()
+
+            val slot = activePingPong
+            activePingPong = 1 - activePingPong
+            var buf = viewportBuffers[slot]
+            buf.clear()
+            var written = NativeRustBridge.nativePopulateViewportBuffer(handle, req, buf)
+            if (written < -1024) {
+                val needed = (-written).coerceAtMost(32 * 1024 * 1024)
+                buf = ByteBuffer.allocateDirect(needed).order(ByteOrder.LITTLE_ENDIAN)
+                viewportBuffers[slot] = buf
+                written = NativeRustBridge.nativePopulateViewportBuffer(handle, req, buf)
+            }
+            if (written > 0) {
+                buf.position(0)
+                buf.limit(written)
+                NativeRendererBridge.nativeUploadViewportBuffer(buf, written)
+            }
+        }
+    }
+
+    fun onVulkanHitTest(xPx: Float, yPx: Float) {
+        if (!NativeRendererBridge.isLoaded) return
+        val hit = NativeRendererBridge.nativeHitTest(xPx, yPx) ?: return
+        if (hit.size < 4) return
+        val itemType = hit[0].toInt()
+        val itemId = hit[1]
+        if (itemType == 1 && itemId > 0L && _state.value.traceHandle > 0L) {
+            loadSliceDetails(itemId)
+        }
+    }
+
+    fun loadSliceDetails(sliceId: Long) {
+        val handle = _state.value.traceHandle
+        if (handle <= 0L || !NativeRustBridge.isLoaded) return
+        viewModelScope.launch {
+            val raw = withContext(Dispatchers.Default) {
+                NativeRustBridge.nativeGetSliceDetails(handle, sliceId)
+            }
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
+            if (obj.has("error")) return@launch
+            val argsList = buildList {
+                val arr = obj.optJSONArray("args")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val a = arr.optJSONObject(i) ?: continue
+                        add(a.optString("key") to a.optString("value"))
+                    }
+                }
+            }
+            _state.update {
+                it.copy(
+                    selectedSlice = SliceDetailUi(
+                        id = obj.optLong("id"),
+                        name = obj.optString("name"),
+                        category = obj.optString("category"),
+                        tsNs = obj.optLong("ts_ns"),
+                        durMs = obj.optDouble("dur_ms"),
+                        selfDurMs = obj.optDouble("self_dur_ms"),
+                        depth = obj.optInt("depth"),
+                        threadName = obj.optString("thread_name"),
+                        tid = obj.optInt("tid"),
+                        processName = obj.optString("process_name"),
+                        args = argsList,
+                    )
+                )
+            }
+        }
+    }
+
+    fun jumpToTimeline(tsNs: Long, durNs: Long, sliceId: Long? = null) {
+        val summary = _state.value.summary
+        val pad = (durNs.coerceAtLeast(1_000_000L) * 2L)
+        val t0 = (tsNs - pad).coerceAtLeast(summary?.startTsNs ?: 0L)
+        val t1 = (tsNs + durNs + pad).coerceAtLeast(t0 + 1_000_000L)
+        _state.update { it.copy(activeTab = AppTab.TIMELINE) }
+        if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
+            NativeRendererBridge.nativeFocusRange(t0, t1, -1L)
+        }
+        refreshViewportBuffer(includeFlamegraph = false)
+        if (sliceId != null && sliceId > 0L) {
+            loadSliceDetails(sliceId)
+        }
+    }
+
+    fun jumpToWorstJank() {
+        val worst = _state.value.report.findings
+            .filter { it.severity == "Critical" || it.category.contains("Jank", ignoreCase = true) || it.category.contains("ANR", ignoreCase = true) }
+            .maxByOrNull { it.durNs }
+        if (worst != null) {
+            jumpToTimeline(worst.tsNs, worst.durNs, worst.sliceId)
+            postStatus("Jumped to ${worst.title}")
+        } else {
+            postStatus("No jank or critical findings yet")
+        }
+    }
+
+    fun searchTrace(query: String) {
+        _state.update { it.copy(searchQuery = query) }
+        if (query.startsWith(">")) {
+            _state.update { it.copy(showCommandPalette = true, searchResults = emptyList()) }
+            return
+        }
+        val handle = _state.value.traceHandle
+        if (handle <= 0L || query.length < 2 || !NativeRustBridge.isLoaded) {
+            _state.update { it.copy(searchResults = emptyList()) }
+            return
+        }
+        viewModelScope.launch {
+            val raw = withContext(Dispatchers.Default) {
+                NativeRustBridge.nativeSearchTrace(handle, query, 40)
+            }
+            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return@launch
+            val hits = buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    add(SearchHitUi(o.optString("kind"), o.optLong("id"), o.optLong("ts_ns"), o.optDouble("dur_ms"), o.optString("label"), o.optString("detail")))
+                }
+            }
+            _state.update { it.copy(searchResults = hits) }
+        }
+    }
+
+    fun runSql(customSql: String? = null) {
+        val handle = _state.value.traceHandle
+        val query = (customSql ?: _state.value.sqlText).trim()
+        if (query.isEmpty()) return
+        if (customSql != null) _state.update { it.copy(sqlText = query) }
+        if (handle <= 0L || !NativeRustBridge.isLoaded) {
+            postStatus("Open a trace before running SQL")
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isRunningSql = true) }
+            val raw = withContext(Dispatchers.Default) {
+                NativeRustBridge.nativeExecuteSql(handle, query, 500)
+            }
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            val result = if (obj == null) {
+                SqlResultUi(error = "Invalid JSON response")
+            } else if (obj.has("error")) {
+                SqlResultUi(error = obj.optString("error"))
+            } else {
+                val cols = buildList {
+                    val c = obj.optJSONArray("columns")
+                    if (c != null) for (i in 0 until c.length()) add(c.optString(i))
+                }
+                val rows = buildList {
+                    val r = obj.optJSONArray("rows")
+                    if (r != null) {
+                        for (i in 0 until r.length()) {
+                            val rowArr = r.optJSONArray(i) ?: continue
+                            add(buildList { for (j in 0 until rowArr.length()) add(rowArr.optString(j)) })
+                        }
+                    }
+                }
+                SqlResultUi(cols, rows, obj.optDouble("elapsed_ms"), obj.optBoolean("truncated"), obj.optInt("row_count"))
+            }
+            _state.update { it.copy(sqlResult = result, isRunningSql = false) }
+        }
+    }
+
+    fun runSqlPreset(presetId: String) {
+        val sql = when (presetId) {
+            "top_slices" -> "SELECT name, COUNT(*) AS cnt, ROUND(SUM(DUR_MS(dur)),2) AS sum_ms, ROUND(MAX(DUR_MS(dur)),2) AS max_ms FROM slice GROUP BY name ORDER BY sum_ms DESC LIMIT 50;"
+            "jank_frames" -> "SELECT TS_REL_MS(ts) AS ts_ms, DUR_MS(dur) AS dur_ms, pid, layer_name, jank_label FROM frame_timeline WHERE is_expected = 0 AND jank_type != 0 ORDER BY dur DESC LIMIT 80;"
+            "slow_binders" -> "SELECT TS_REL_MS(ts) AS ts_ms, DUR_MS(dur) AS dur_ms, server_pid, interface_name FROM binder_txns ORDER BY dur DESC LIMIT 80;"
+            "errors" -> "SELECT TS_REL_MS(ts) AS ts_ms, prio, tag, msg FROM android_logs WHERE prio >= 5 ORDER BY ts ASC LIMIT 120;"
+            else -> "SELECT id, name, track_type, unit FROM track ORDER BY id ASC LIMIT 100;"
+        }
+        runSql(sql)
+    }
+
+    fun runPivot() {
+        val st = _state.value
+        if (st.traceHandle <= 0L || !NativeRustBridge.isLoaded) return
+        viewModelScope.launch {
+            val cfg = JSONObject()
+                .put("group_by", st.pivotGroupBy)
+                .put("sort_by", st.pivotSortBy)
+                .put("limit", 100)
+                .put("track_ids", JSONArray())
+                .apply { st.selectedUpid?.let { put("upid", it) } }
+                .toString()
+            val raw = withContext(Dispatchers.Default) {
+                NativeRustBridge.nativeRunPivot(st.traceHandle, cfg)
+            }
+            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return@launch
+            val rows = buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    add(
+                        PivotRowUi(
+                            groupKey = o.optString("group_key"),
+                            count = o.optLong("count"),
+                            sumDurMs = o.optDouble("sum_dur_ms"),
+                            avgDurMs = o.optDouble("avg_dur_ms"),
+                            maxDurMs = o.optDouble("max_dur_ms"),
+                            p95DurMs = o.optDouble("p95_dur_ms"),
+                            selfTimeMs = o.optDouble("self_time_ms"),
+                        )
+                    )
+                }
+            }
+            _state.update { it.copy(pivotRows = rows) }
+        }
+    }
+
+    fun refreshFlamegraph() {
+        val st = _state.value
+        if (st.traceHandle <= 0L || !NativeRustBridge.isLoaded) return
+        viewModelScope.launch {
+            val cfg = JSONObject()
+                .put("source", st.flameSource)
+                .put("max_depth", 64)
+                .apply {
+                    st.selectedUpid?.let { put("upid", it) }
+                    val q = st.flamePivotQuery.trim()
+                    if (q.startsWith("P:", ignoreCase = true)) {
+                        put("pivot", q.substring(2).trim())
+                    } else if (q.isNotEmpty()) {
+                        put("search", q)
+                    }
+                }
+                .toString()
+            val raw = withContext(Dispatchers.Default) {
+                NativeRustBridge.nativeBuildFlamegraph(st.traceHandle, cfg)
+            }
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
+            if (obj.has("error")) return@launch
+            val nodesArr = obj.optJSONArray("nodes")
+            val hotspots = mutableListOf<Pair<String, Double>>()
+            if (nodesArr != null) {
+                for (i in 0 until nodesArr.length().coerceAtMost(200)) {
+                    val n = nodesArr.optJSONObject(i) ?: continue
+                    val name = n.optString("name")
+                    val selfV = n.optDouble("self_value", 0.0)
+                    if (name.isNotEmpty() && selfV > 0.0) hotspots.add(name to selfV)
+                }
+            }
+            val sorted = hotspots.sortedByDescending { it.second }.take(12)
+            _state.update {
+                it.copy(
+                    flameTotalValue = obj.optDouble("total_value"),
+                    flameUnit = obj.optString("unit", "ms"),
+                    flameNodeCount = nodesArr?.length() ?: 0,
+                    flameTopHotspots = sorted,
+                )
+            }
+            refreshViewportBuffer(includeFlamegraph = true)
+        }
+    }
+
+    // --- AI Provider Management & Streaming ---
+
+    fun selectAiProvider(providerId: String) {
+        val preset = BUILTIN_AI_PROVIDERS.firstOrNull { it.id == providerId } ?: return
+        keyStore.saveSetting("provider_id", preset.id)
+        val url = keyStore.loadSetting("base_url_${preset.id}", preset.defaultBaseUrl)
+        val model = keyStore.loadSetting("model_${preset.id}", preset.defaultModel)
+        val key = keyStore.loadSecret("api_key_${preset.id}")
+        _state.update {
+            it.copy(
+                selectedProviderId = preset.id,
+                providerBaseUrl = url,
+                providerModelId = model,
+                providerApiKey = key,
+                discoveredModels = emptyList(),
+                needsLocalNetworkPermission = LocalNetworkPermissionHelper.shouldRequestPermission(appCtx, url),
+            )
+        }
+    }
+
+    fun selectSecondaryProvider(providerId: String) {
+        _state.update { it.copy(secondaryProviderId = providerId) }
+    }
+
+    fun updateProviderConfig(baseUrl: String, apiKey: String, modelId: String) {
+        val id = _state.value.selectedProviderId
+        keyStore.saveSetting("base_url_$id", baseUrl)
+        keyStore.saveSetting("model_$id", modelId)
+        keyStore.saveSecret("api_key_$id", apiKey)
+        _state.update {
+            it.copy(
+                providerBaseUrl = baseUrl,
+                providerApiKey = apiKey,
+                providerModelId = modelId,
+                needsLocalNetworkPermission = LocalNetworkPermissionHelper.shouldRequestPermission(appCtx, baseUrl),
+            )
+        }
+    }
+
+    fun discoverModels() {
+        val st = _state.value
+        if (LocalNetworkPermissionHelper.shouldRequestPermission(appCtx, st.providerBaseUrl)) {
+            _state.update { it.copy(needsLocalNetworkPermission = true) }
+            return
+        }
+        if (!NativeRustBridge.isLoaded) {
+            postStatus("Rust networking engine not bundled")
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isFetchingModels = true, aiError = null) }
+            val cfg = buildProviderJson(st.selectedProviderId, st.providerBaseUrl, st.providerApiKey, st.providerModelId)
+            val raw = withContext(Dispatchers.IO) { NativeRustBridge.nativeFetchProviderModels(cfg.toString()) }
+            val obj = runCatching { JSONObject(raw) }.getOrNull()
+            val errCode = obj?.optString("error_code").orEmpty()
+            if (errCode == "LOCAL_NETWORK_PERMISSION_REQUIRED") {
+                _state.update { it.copy(isFetchingModels = false, needsLocalNetworkPermission = true) }
+                return@launch
+            }
+            val models = buildList {
+                val arr = obj?.optJSONArray("models")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val m = arr.optJSONObject(i) ?: continue
+                        add(AiModelUi(m.optString("id"), m.optString("display_name", m.optString("id")), m.optBoolean("is_free")))
+                    }
+                }
+            }
+            _state.update {
+                it.copy(
+                    discoveredModels = models,
+                    isFetchingModels = false,
+                    aiError = obj?.optString("error")?.takeIf { e -> e.isNotEmpty() && e != "null" },
+                )
+            }
+        }
+    }
+
+    fun startAiAnalysis(
+        mode: String = "full_audit",
+        sliceId: Long? = null,
+        customQuestion: String? = null,
+        useSecondOpinion: Boolean = false,
+    ) {
+        val st = _state.value
+        if (st.traceHandle <= 0L) {
+            postStatus("Open a .perfetto-trace first")
+            return
+        }
+        if (!NativeRustBridge.isLoaded) {
+            postStatus("Rust AI engine not bundled")
+            return
+        }
+        if (LocalNetworkPermissionHelper.shouldRequestPermission(appCtx, st.providerBaseUrl)) {
+            _state.update { it.copy(needsLocalNetworkPermission = true) }
+            return
+        }
+        if (mode != "natural_language_to_sql") {
+            _state.update { it.copy(activeTab = AppTab.AI_ASSISTANT) }
+        }
+        aiBuffer.clear()
+        val req = JSONObject()
+            .put("provider", buildProviderJson(st.selectedProviderId, st.providerBaseUrl, st.providerApiKey, st.providerModelId))
+            .put("mode", mode)
+            .put("budget", st.tokenBudget.wireName)
+            .put(
+                "focus",
+                JSONObject().apply {
+                    sliceId?.let { put("slice_id", it) }
+                    st.selectedUpid?.let { put("target_upid", it) }
+                    val q = customQuestion ?: st.aiQuestion.takeIf { it.isNotBlank() }
+                    q?.let { put("user_question", it) }
+                },
+            )
+            .apply {
+                if (useSecondOpinion) {
+                    val secPreset = BUILTIN_AI_PROVIDERS.firstOrNull { it.id == st.secondaryProviderId } ?: BUILTIN_AI_PROVIDERS[1]
+                    put(
+                        "secondary_provider",
+                        buildProviderJson(
+                            secPreset.id,
+                            keyStore.loadSetting("base_url_${secPreset.id}", secPreset.defaultBaseUrl),
+                            keyStore.loadSecret("api_key_${secPreset.id}"),
+                            keyStore.loadSetting("model_${secPreset.id}", secPreset.defaultModel),
+                        ),
+                    )
+                }
+            }
+
+        _state.update { it.copy(aiStreaming = true, aiResponseText = "", aiError = null) }
+        val callback = object : AiStreamCallback {
+            override fun onChunk(delta: String) {
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    aiBuffer.append(delta)
+                    _state.update { it.copy(aiResponseText = aiBuffer.toString()) }
+                }
+            }
+
+            override fun onComplete(fullResponse: String) {
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    val final = if (fullResponse.isNotEmpty()) fullResponse else aiBuffer.toString()
+                    if (mode == "natural_language_to_sql") {
+                        val cleaned = final.trim().removePrefix("```sql").removePrefix("```").removeSuffix("```").trim()
+                        _state.update { it.copy(aiStreaming = false, aiActiveJobId = -1L, sqlText = cleaned, statusMessage = "AI generated SQL query") }
+                    } else {
+                        _state.update { it.copy(aiStreaming = false, aiActiveJobId = -1L, aiResponseText = final) }
+                    }
+                }
+            }
+
+            override fun onError(code: String, message: String) {
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    if (code == "LOCAL_NETWORK_PERMISSION_REQUIRED") {
+                        _state.update { it.copy(aiStreaming = false, aiActiveJobId = -1L, needsLocalNetworkPermission = true, aiError = message) }
+                    } else {
+                        _state.update { it.copy(aiStreaming = false, aiActiveJobId = -1L, aiError = "$code: $message") }
+                    }
+                }
+            }
+        }
+        val jobId = NativeRustBridge.nativeStartAiAnalysis(st.traceHandle, req.toString(), callback)
+        if (jobId > 0L) {
+            _state.update { it.copy(aiActiveJobId = jobId) }
+        } else {
+            _state.update { it.copy(aiStreaming = false, aiError = "Failed to start AI request ($jobId)") }
+        }
+    }
+
+    fun cancelAiAnalysis() {
+        val jobId = _state.value.aiActiveJobId
+        if (jobId > 0L && NativeRustBridge.isLoaded) {
+            NativeRustBridge.nativeCancelAiAnalysis(jobId)
+        }
+        _state.update { it.copy(aiStreaming = false, aiActiveJobId = -1L) }
+    }
+
+    // --- Copy & Export (Explicit FLAG_GRANT_READ_URI_PERMISSION on ALL share intents) ---
+
+    fun copyRawText(label: String, text: String) {
+        val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        postStatus("Copied $label to clipboard")
+    }
+
+    fun copyBugFinding(bug: BugFindingUi) {
+        val text = buildString {
+            appendLine("[${bug.severity}] ${bug.category}: ${bug.title}")
+            appendLine("Thread: ${bug.threadName} (tid=${bug.tid}) | ts=${bug.tsNs / 1_000_000.0} ms | dur=${bug.durNs / 1_000_000.0} ms")
+            appendLine("Evidence: ${bug.evidenceSummary}")
+            appendLine("Root Cause: ${bug.rootCause}")
+            appendLine("Fix: ${bug.improvementAction}")
+        }
+        copyRawText("bug report", text)
+    }
+
+    fun copySliceContext(slice: SliceDetailUi) {
+        val text = buildString {
+            appendLine("Slice: ${slice.name} (${slice.category})")
+            appendLine("Process: ${slice.processName} | Thread: ${slice.threadName} (tid=${slice.tid})")
+            appendLine("Start: ${slice.tsNs / 1_000_000.0} ms | Duration: ${slice.durMs} ms | Self: ${slice.selfDurMs} ms | Depth: ${slice.depth}")
+            if (slice.args.isNotEmpty()) {
+                appendLine("Args:")
+                slice.args.forEach { (k, v) -> appendLine("  - $k = $v") }
+            }
+        }
+        copyRawText("slice context", text)
+    }
+
+    fun copyGeneratedPayload(format: ExportFormatSpec, dataset: String = "bugs") {
+        val st = _state.value
+        if (st.traceHandle <= 0L || !NativeRustBridge.isLoaded) {
+            postStatus("Open a trace first")
+            return
+        }
+        viewModelScope.launch {
+            val opts = buildExportOptionsJson(format, dataset)
+            val payload = withContext(Dispatchers.Default) {
+                NativeRustBridge.nativeGenerateCopyPayload(st.traceHandle, opts)
+            }
+            copyRawText(format.label, payload)
+        }
+    }
+
+    fun exportToSafUri(uri: Uri) {
+        val st = _state.value
+        val spec = st.pendingSaveFormat ?: return
+        _state.update { it.copy(pendingSaveFormat = null) }
+        if (st.traceHandle <= 0L || !NativeRustBridge.isLoaded) {
+            postStatus("Open a trace first")
+            return
+        }
+        viewModelScope.launch {
+            val opts = buildExportOptionsJson(spec, st.pendingExportDataset)
+            val res = withContext(Dispatchers.IO) {
+                val pfd = runCatching { appCtx.contentResolver.openFileDescriptor(uri, "wt") }.getOrNull()
+                    ?: return@withContext "Could not open output file"
+                // Ownership transfers strictly to Rust via detachFd(); NEVER close `pfd`.
+                val fd = pfd.detachFd()
+                NativeRustBridge.nativeExportToFd(st.traceHandle, opts, fd)
+            }
+            val obj = runCatching { JSONObject(res) }.getOrNull()
+            if (obj?.optBoolean("ok") == true) {
+                postStatus("Saved ${spec.label} (${obj.optLong("bytes_written")} B)")
+            } else {
+                postStatus("Export failed: ${obj?.optString("error") ?: res}")
+            }
+        }
+    }
+
+    fun shareExport(context: Context, format: ExportFormatSpec, dataset: String = "bugs") {
+        val st = _state.value
+        if (st.traceHandle <= 0L || !NativeRustBridge.isLoaded) {
+            postStatus("Open a trace first")
+            return
+        }
+        viewModelScope.launch {
+            val file = withContext(Dispatchers.IO) {
+                val dir = File(appCtx.cacheDir, "exports").apply { mkdirs() }
+                val target = File(dir, "pt_bug_finder_report.${format.fileExt}")
+                val pfd = ParcelFileDescriptor.open(
+                    target,
+                    ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE or ParcelFileDescriptor.MODE_WRITE_ONLY,
+                )
+                val opts = buildExportOptionsJson(format, dataset)
+                val raw = NativeRustBridge.nativeExportToFd(st.traceHandle, opts, pfd.detachFd())
+                val ok = runCatching { JSONObject(raw).optBoolean("ok") }.getOrDefault(false)
+                if (ok) target else null
+            } ?: run {
+                postStatus("Failed to prepare share file")
+                return@launch
+            }
+            val uri = FileProvider.getUriForFile(context, "${appCtx.packageName}.fileprovider", file)
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = format.mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri(format.label, uri)
+                // Android 17 mandatory explicit URI read permission grant.
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(sendIntent, "Share ${format.label}").apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(chooser)
+        }
+    }
+
+    private fun buildExportOptionsJson(spec: ExportFormatSpec, dataset: String): String {
+        val st = _state.value
+        return JSONObject()
+            .put("format", spec.wireName)
+            .put("dataset", dataset)
+            .put("as_markdown", spec.fileExt == "md")
+            .apply {
+                st.selectedUpid?.let { put("target_upid", it) }
+                if (dataset == "sql") put("sql", st.sqlText)
+                if (st.aiResponseText.isNotBlank()) put("ai_diagnosis", st.aiResponseText)
+                st.selectedSlice?.let { put("focus_ts_start_ns", it.tsNs) }
+            }
+            .toString()
+    }
+
+    private fun buildProviderJson(id: String, baseUrl: String, apiKey: String, modelId: String): JSONObject {
+        val preset = BUILTIN_AI_PROVIDERS.firstOrNull { it.id == id } ?: BUILTIN_AI_PROVIDERS.first()
+        return JSONObject()
+            .put("id", preset.id)
+            .put("display_name", preset.displayName)
+            .put("protocol", preset.protocol)
+            .put("base_url", baseUrl.trim())
+            .put("api_key", apiKey.trim())
+            .put("model_id", modelId.trim())
+            .put("temperature", 0.2)
+            .put("max_output_tokens", 8192)
+    }
+
+    private fun parseAnalysisReport(raw: String): AnalysisReportUi {
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return AnalysisReportUi()
+        if (obj.has("error")) return AnalysisReportUi()
+        val findings = buildList {
+            val arr = obj.optJSONArray("findings")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val f = arr.optJSONObject(i) ?: continue
+                    add(
+                        BugFindingUi(
+                            id = f.optString("id"),
+                            severity = f.optString("severity", "Low"),
+                            category = f.optString("category"),
+                            title = f.optString("title"),
+                            tsNs = f.optLong("ts_ns"),
+                            durNs = f.optLong("dur_ns"),
+                            threadName = f.optString("thread_name"),
+                            tid = f.optInt("tid"),
+                            sliceId = if (f.isNull("slice_id")) null else f.optLong("slice_id"),
+                            evidenceSummary = f.optString("evidence_summary"),
+                            rootCause = f.optString("root_cause"),
+                            improvementAction = f.optString("improvement_action"),
+                        )
+                    )
+                }
+            }
+        }
+        val improvements = buildList {
+            val arr = obj.optJSONArray("top_improvements")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val im = arr.optJSONObject(i) ?: continue
+                    add(
+                        ImprovementUi(
+                            rank = im.optInt("rank"),
+                            category = im.optString("category"),
+                            priority = im.optString("priority"),
+                            title = im.optString("title"),
+                            findingCount = im.optInt("finding_count"),
+                            totalImpactMs = im.optDouble("total_impact_ms"),
+                            action = im.optString("action"),
+                        )
+                    )
+                }
+            }
+        }
+        return AnalysisReportUi(
+            healthScore = obj.optInt("health_score", 100),
+            totalFindings = obj.optInt("total_findings", findings.size),
+            criticalCount = obj.optInt("critical_count"),
+            highCount = obj.optInt("high_count"),
+            mediumCount = obj.optInt("medium_count"),
+            lowCount = obj.optInt("low_count"),
+            findings = findings,
+            improvements = improvements,
+        )
+    }
+
+    private fun startPerfHudPolling() {
+        perfPollJob = viewModelScope.launch(Dispatchers.Default) {
+            while (true) {
+                if (NativeRendererBridge.isLoaded) {
+                    val arr = NativeRendererBridge.nativeGetPerfStats()
+                    if (arr != null && arr.size >= 12) {
+                        val maj = arr[8].toInt()
+                        val min = arr[9].toInt()
+                        _state.update {
+                            it.copy(
+                                perfHud = PerfHudUi(
+                                    fps = arr[0],
+                                    cpuMs = arr[1],
+                                    gpuMs = arr[2],
+                                    thermalHeadroom = arr[3],
+                                    targetHz = arr[4],
+                                    drawCalls = arr[5].toInt(),
+                                    visibleRects = arr[6].toInt(),
+                                    coalescedSlices = arr[7].toInt(),
+                                    vkVersion = if (maj > 0) "$maj.$min" else "—",
+                                    hostImageCopy = arr[10] > 0.5f,
+                                    thermallyThrottled = arr[11] > 0.5f,
+                                )
+                            )
+                        }
+                    }
+                }
+                delay(500L)
+            }
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        return runCatching {
+            appCtx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull() ?: uri.lastPathSegment
+    }
+
+    private fun postStatus(msg: String) {
+        _state.update { it.copy(statusMessage = msg) }
+    }
+}

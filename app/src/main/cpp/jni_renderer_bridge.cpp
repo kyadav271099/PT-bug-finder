@@ -1,0 +1,716 @@
+#include "adpf_arr_manager.hpp"
+#include "font_atlas.hpp"
+#include "posix_mem.hpp"
+#include "timeline_controller.hpp"
+#include "vk_context.hpp"
+#include "vk_renderer.hpp"
+
+#include "line.frag.spv.hpp"
+#include "line.vert.spv.hpp"
+#include "slice.frag.spv.hpp"
+#include "slice.vert.spv.hpp"
+#include "text.frag.spv.hpp"
+#include "text.vert.spv.hpp"
+
+#include <android/log.h>
+#include <android/looper.h>
+#include <android/native_window_jni.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <jni.h>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <sys/syscall.h>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+
+constexpr const char* kTag = "PTBF_JNI_VK";
+
+std::int64_t now_monotonic_ns() noexcept {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+}
+
+std::int32_t current_tid() noexcept {
+    return static_cast<std::int32_t>(::syscall(SYS_gettid));
+}
+
+std::string jstring_to_utf8(JNIEnv* env, jstring s) {
+    if (env == nullptr || s == nullptr) {
+        return {};
+    }
+    const char* chars = env->GetStringUTFChars(s, nullptr);
+    if (chars == nullptr) {
+        return {};
+    }
+    std::string out(chars);
+    env->ReleaseStringUTFChars(s, chars);
+    return out;
+}
+
+/// Deterministic single-thread Vulkan engine hosting VkContext, VkRenderer, TimelineController,
+/// and AdpfArrManager. Uses event-driven AChoreographer + ALooper (0 FPS idle).
+class RendererEngine {
+public:
+    RendererEngine() : atlas_(ptbf::font::build_sdf_atlas()) {}
+    ~RendererEngine() noexcept { shutdown(); }
+
+    void init(const std::string& cache_dir, float density) {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        cache_dir_ = cache_dir;
+        density_ = (density >= 1.0f && density <= 6.0f) ? density : 2.75f;
+        if (!thread_running_.load(std::memory_order_acquire)) {
+            stop_requested_.store(false, std::memory_order_release);
+            thread_running_.store(true, std::memory_order_release);
+            render_thread_ = std::thread([this]() { thread_main(); });
+        }
+        wake_locked();
+    }
+
+    void attach_surface(ANativeWindow* window, std::uint32_t width, std::uint32_t height) {
+        if (window == nullptr) return;
+        ANativeWindow_acquire(window);
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (pending_window_ != nullptr) {
+            ANativeWindow_release(pending_window_);
+        }
+        pending_window_ = window;
+        pending_width_ = width;
+        pending_height_ = height;
+        surface_op_ = SurfaceOp::Attach;
+        controller_.set_viewport_size(static_cast<float>(width), static_cast<float>(height), density_);
+        wake_locked();
+    }
+
+    void surface_changed(std::uint32_t width, std::uint32_t height, float density) {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        pending_width_ = width;
+        pending_height_ = height;
+        if (density >= 1.0f && density <= 6.0f) {
+            density_ = density;
+        }
+        if (surface_op_ == SurfaceOp::None) {
+            surface_op_ = SurfaceOp::Resize;
+        }
+        controller_.set_viewport_size(static_cast<float>(width), static_cast<float>(height), density_);
+        controller_.mark_dirty();
+        wake_locked();
+    }
+
+    void detach_surface() {
+        std::unique_lock<std::mutex> lock(state_mu_);
+        if (pending_window_ != nullptr) {
+            ANativeWindow_release(pending_window_);
+            pending_window_ = nullptr;
+        }
+        surface_op_ = SurfaceOp::Detach;
+        const std::uint64_t target_seq = ++surface_ack_target_;
+        wake_locked();
+        if (thread_running_.load(std::memory_order_acquire)) {
+            ack_cv_.wait_for(lock, std::chrono::milliseconds(500), [this, target_seq]() {
+                return surface_ack_done_ >= target_seq || !thread_running_.load(std::memory_order_acquire);
+            });
+        }
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            stop_requested_.store(true, std::memory_order_release);
+            if (pending_window_ != nullptr) {
+                ANativeWindow_release(pending_window_);
+                pending_window_ = nullptr;
+            }
+            wake_locked();
+        }
+        if (render_thread_.joinable()) {
+            render_thread_.join();
+        }
+        thread_running_.store(false, std::memory_order_release);
+    }
+
+    bool upload_viewport(const void* data, std::size_t len) {
+        const bool ok = controller_.upload_viewport_buffer(data, len);
+        if (ok) {
+            request_render();
+        }
+        return ok;
+    }
+
+    void request_render() {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        controller_.mark_dirty();
+        wake_locked();
+    }
+
+    void trim_memory(int level) {
+        controller_.trim_memory(level);
+        std::lock_guard<std::mutex> lock(state_mu_);
+        trim_pending_level_ = level;
+        wake_locked();
+    }
+
+    ptbf::timeline::TimelineController& controller() noexcept { return controller_; }
+
+    ptbf::timeline::PerfStats stats() const noexcept {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        return stats_;
+    }
+
+private:
+    enum class SurfaceOp { None, Attach, Resize, Detach };
+
+    void wake_locked() noexcept {
+        ALooper* looper = render_looper_.load(std::memory_order_acquire);
+        if (looper != nullptr) {
+            ALooper_wake(looper);
+        }
+        wake_cv_.notify_one();
+    }
+
+    static void vsync_callback(std::int64_t frame_time_ns, std::int64_t deadline_ns, void* user_data) {
+        (void)frame_time_ns;
+        (void)deadline_ns;
+        auto* self = static_cast<RendererEngine*>(user_data);
+        if (self != nullptr) {
+            self->vsync_fired_ = true;
+        }
+    }
+
+    void process_surface_ops() {
+        SurfaceOp op = SurfaceOp::None;
+        ANativeWindow* new_win = nullptr;
+        std::uint32_t w = 0, h = 0;
+        std::uint64_t ack_seq = 0;
+        int trim_lvl = -1;
+        std::string cache_dir;
+
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            op = surface_op_;
+            surface_op_ = SurfaceOp::None;
+            new_win = pending_window_;
+            pending_window_ = nullptr;
+            w = pending_width_;
+            h = pending_height_;
+            ack_seq = surface_ack_target_;
+            trim_lvl = trim_pending_level_;
+            trim_pending_level_ = -1;
+            cache_dir = cache_dir_;
+        }
+
+        if (trim_lvl >= 0 && renderer_ != nullptr) {
+            renderer_->trim_buffers();
+            vk_ctx_.save_pipeline_cache();
+        }
+
+        if (op == SurfaceOp::Attach && new_win != nullptr) {
+            if (!vk_ctx_.is_device_ready()) {
+                vk_ctx_.init_device(cache_dir);
+            }
+            if (active_window_ != nullptr) {
+                ANativeWindow_release(active_window_);
+                active_window_ = nullptr;
+            }
+            active_window_ = new_win;
+            if (vk_ctx_.is_device_ready() && vk_ctx_.attach_surface(active_window_)) {
+                if (renderer_ == nullptr) {
+                    renderer_ = std::make_unique<ptbf::vk::VkRenderer>(vk_ctx_, atlas_);
+                    renderer_->init();
+                } else if (!vk_ctx_.use_dynamic_rendering()) {
+                    renderer_->rebuild_pipelines();
+                }
+                float lw = static_cast<float>(w), lh = static_cast<float>(h);
+                vk_ctx_.get_logical_extent(lw, lh);
+                controller_.set_viewport_size(lw, lh, density_);
+                controller_.mark_dirty();
+            }
+        } else if (op == SurfaceOp::Resize && active_window_ != nullptr && vk_ctx_.is_device_ready()) {
+            if (vk_ctx_.recreate_swapchain(w, h)) {
+                if (renderer_ != nullptr && !vk_ctx_.use_dynamic_rendering()) {
+                    renderer_->rebuild_pipelines();
+                }
+                float lw = static_cast<float>(w), lh = static_cast<float>(h);
+                vk_ctx_.get_logical_extent(lw, lh);
+                controller_.set_viewport_size(lw, lh, density_);
+                controller_.mark_dirty();
+            }
+        } else if (op == SurfaceOp::Detach) {
+            if (renderer_ != nullptr) {
+                renderer_->shutdown();
+                renderer_.reset();
+            }
+            vk_ctx_.save_pipeline_cache();
+            vk_ctx_.detach_surface();
+            if (active_window_ != nullptr) {
+                ANativeWindow_release(active_window_);
+                active_window_ = nullptr;
+            }
+            std::lock_guard<std::mutex> lock(state_mu_);
+            surface_ack_done_ = ack_seq;
+            ack_cv_.notify_all();
+        }
+    }
+
+    void render_one_frame(std::int64_t now_ns) {
+        if (renderer_ == nullptr || !vk_ctx_.has_swapchain() || active_window_ == nullptr) {
+            return;
+        }
+        const float dt_sec = (last_frame_ns_ > 0)
+            ? static_cast<float>(now_ns - last_frame_ns_) * 1e-9f
+            : 0.008333f;
+        last_frame_ns_ = now_ns;
+
+        const bool animating = controller_.step_physics(dt_sec);
+        const float headroom = adpf_.poll_thermal_headroom(now_ns);
+        const bool throttled = adpf_.is_thermally_throttled();
+        const float desired_hz = (animating || controller_.has_active_animation()) ? 120.0f : 0.0f;
+        adpf_.apply_frame_rate_hint(active_window_, desired_hz, animating);
+
+        const std::int64_t cpu_start_ns = now_monotonic_ns();
+        controller_.build_frame_geometry(atlas_, throttled, geom_);
+
+        std::uint64_t gpu_ns = 0;
+        std::uint32_t draw_calls = 0;
+        bool need_recreate = false;
+        const float anim_time_s = static_cast<float>(now_ns - start_ns_) * 1e-9f;
+        renderer_->render_frame(geom_, anim_time_s, density_, gpu_ns, draw_calls, need_recreate);
+
+        if (need_recreate) {
+            const auto rw = static_cast<std::uint32_t>(std::max(1, ANativeWindow_getWidth(active_window_)));
+            const auto rh = static_cast<std::uint32_t>(std::max(1, ANativeWindow_getHeight(active_window_)));
+            if (vk_ctx_.recreate_swapchain(rw, rh) && !vk_ctx_.use_dynamic_rendering()) {
+                renderer_->rebuild_pipelines();
+            }
+            controller_.mark_dirty();
+        }
+
+        const std::int64_t cpu_end_ns = now_monotonic_ns();
+        const std::int64_t cpu_ns = cpu_end_ns - cpu_start_ns;
+        adpf_.report_frame_duration(cpu_start_ns, cpu_ns, static_cast<std::int64_t>(gpu_ns), cpu_ns + static_cast<std::int64_t>(gpu_ns));
+
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        stats_.cpu_frame_ms = static_cast<float>(cpu_ns) * 1e-6f;
+        if (gpu_ns > 0) {
+            stats_.gpu_frame_ms = static_cast<float>(gpu_ns) * 1e-6f;
+        }
+        stats_.fps = (dt_sec > 0.0001f && dt_sec < 0.5f) ? (1.0f / dt_sec) : 0.0f;
+        stats_.thermal_headroom = headroom;
+        stats_.target_hz = adpf_.current_target_hz();
+        stats_.draw_calls = draw_calls;
+        stats_.visible_rects = static_cast<std::uint32_t>(geom_.rects.size());
+        stats_.coalesced_slices = geom_.coalesced_slice_count;
+        stats_.vulkan_version = vk_ctx_.api_version();
+        stats_.host_image_copy = vk_ctx_.use_host_image_copy() ? 1u : 0u;
+        stats_.dynamic_rendering = vk_ctx_.use_dynamic_rendering() ? 1u : 0u;
+        stats_.thermally_throttled = throttled ? 1u : 0u;
+    }
+
+    void thread_main() {
+        ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+        render_looper_.store(looper, std::memory_order_release);
+        start_ns_ = now_monotonic_ns();
+        adpf_.init_for_render_thread(current_tid(), 8'333'333LL);
+
+        while (!stop_requested_.load(std::memory_order_acquire)) {
+            process_surface_ops();
+            if (stop_requested_.load(std::memory_order_acquire)) {
+                break;
+            }
+
+            const bool need_draw = controller_.consume_dirty() || controller_.has_active_animation();
+            if (need_draw && vk_ctx_.has_swapchain() && renderer_ != nullptr) {
+                render_one_frame(now_monotonic_ns());
+                if (controller_.has_active_animation()) {
+                    vsync_fired_ = false;
+                    adpf_.request_vsync(&RendererEngine::vsync_callback, this);
+                    ALooper_pollOnce(16, nullptr, nullptr, nullptr);
+                    continue;
+                }
+                // Drop to idle 0 FPS ARR hint immediately once animation finishes.
+                adpf_.apply_frame_rate_hint(active_window_, 0.0f, false);
+            }
+
+            // Event-driven sleep until next touch, data upload, surface event, or shutdown.
+            ALooper_pollOnce(250, nullptr, nullptr, nullptr);
+        }
+
+        if (renderer_ != nullptr) {
+            renderer_->shutdown();
+            renderer_.reset();
+        }
+        vk_ctx_.shutdown();
+        if (active_window_ != nullptr) {
+            ANativeWindow_release(active_window_);
+            active_window_ = nullptr;
+        }
+        adpf_.shutdown();
+        render_looper_.store(nullptr, std::memory_order_release);
+        ack_cv_.notify_all();
+    }
+
+    ptbf::font::AtlasData atlas_;
+    ptbf::timeline::TimelineController controller_;
+    ptbf::timeline::FrameGeometry geom_;
+    ptbf::vk::VkContext vk_ctx_;
+    std::unique_ptr<ptbf::vk::VkRenderer> renderer_;
+    ptbf::pacing::AdpfArrManager adpf_;
+
+    std::mutex state_mu_;
+    std::condition_variable wake_cv_;
+    std::condition_variable ack_cv_;
+    std::atomic<ALooper*> render_looper_{ nullptr };
+    std::atomic<bool> thread_running_{ false };
+    std::atomic<bool> stop_requested_{ false };
+    std::thread render_thread_;
+
+    std::string cache_dir_;
+    float density_ = 2.75f;
+    SurfaceOp surface_op_ = SurfaceOp::None;
+    ANativeWindow* pending_window_ = nullptr;
+    ANativeWindow* active_window_ = nullptr;
+    std::uint32_t pending_width_ = 0;
+    std::uint32_t pending_height_ = 0;
+    std::uint64_t surface_ack_target_ = 0;
+    std::uint64_t surface_ack_done_ = 0;
+    int trim_pending_level_ = -1;
+
+    std::int64_t start_ns_ = 0;
+    std::int64_t last_frame_ns_ = 0;
+    bool vsync_fired_ = false;
+
+    mutable std::mutex stats_mu_;
+    ptbf::timeline::PerfStats stats_{};
+};
+
+std::mutex g_engine_mu;
+std::unique_ptr<RendererEngine> g_engine;
+
+RendererEngine& get_engine() {
+    std::lock_guard<std::mutex> lock(g_engine_mu);
+    if (!g_engine) {
+        g_engine = std::make_unique<RendererEngine>();
+    }
+    return *g_engine;
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jint JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeProbeVulkanVersion(
+    JNIEnv* /*env*/, jobject /*thiz*/
+) {
+    try {
+        ptbf::vk::VulkanLoader loader;
+        const std::uint32_t ver = loader.probe_version();
+        loader.unload();
+        return static_cast<jint>(ver);
+    } catch (...) {
+        return 0;
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeQueryRuntimePageSize(
+    JNIEnv* /*env*/, jobject /*thiz*/
+) {
+    try {
+        return static_cast<jlong>(ptbf::mem::runtime_page_size());
+    } catch (...) {
+        return 0;
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeEmbeddedShaderWordCount(
+    JNIEnv* /*env*/, jobject /*thiz*/
+) {
+    try {
+        const std::size_t words =
+            ptbugfinder::shaders::kSLICE_VERT_SPV.size() + ptbugfinder::shaders::kSLICE_FRAG_SPV.size() +
+            ptbugfinder::shaders::kLINE_VERT_SPV.size() + ptbugfinder::shaders::kLINE_FRAG_SPV.size() +
+            ptbugfinder::shaders::kTEXT_VERT_SPV.size() + ptbugfinder::shaders::kTEXT_FRAG_SPV.size();
+        return static_cast<jlong>(words);
+    } catch (...) {
+        return 0;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeInit(
+    JNIEnv* env, jobject /*thiz*/, jstring cache_dir, jfloat density
+) {
+    try {
+        get_engine().init(jstring_to_utf8(env, cache_dir), static_cast<float>(density));
+    } catch (...) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "nativeInit caught exception");
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSurfaceCreated(
+    JNIEnv* env, jobject /*thiz*/, jobject surface, jint width, jint height
+) {
+    try {
+        if (env == nullptr || surface == nullptr) return;
+        ANativeWindow* win = ANativeWindow_fromSurface(env, surface);
+        if (win == nullptr) return;
+        get_engine().attach_surface(
+            win,
+            static_cast<std::uint32_t>(width > 0 ? width : ANativeWindow_getWidth(win)),
+            static_cast<std::uint32_t>(height > 0 ? height : ANativeWindow_getHeight(win))
+        );
+        ANativeWindow_release(win); // attach_surface holds its own reference.
+    } catch (...) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "nativeSurfaceCreated caught exception");
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSurfaceChanged(
+    JNIEnv* /*env*/, jobject /*thiz*/, jint width, jint height, jfloat density
+) {
+    try {
+        get_engine().surface_changed(
+            static_cast<std::uint32_t>(width > 0 ? width : 1),
+            static_cast<std::uint32_t>(height > 0 ? height : 1),
+            static_cast<float>(density)
+        );
+    } catch (...) {
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSurfaceDestroyed(
+    JNIEnv* /*env*/, jobject /*thiz*/
+) {
+    try {
+        std::lock_guard<std::mutex> lock(g_engine_mu);
+        if (g_engine) {
+            g_engine->detach_surface();
+        }
+    } catch (...) {
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeUploadViewportBuffer(
+    JNIEnv* env, jobject /*thiz*/, jobject direct_buffer, jint byte_length
+) {
+    try {
+        if (env == nullptr || direct_buffer == nullptr || byte_length <= 0) {
+            return JNI_FALSE;
+        }
+        void* addr = env->GetDirectBufferAddress(direct_buffer);
+        const jlong cap = env->GetDirectBufferCapacity(direct_buffer);
+        if (addr == nullptr || cap < static_cast<jlong>(byte_length)) {
+            return JNI_FALSE;
+        }
+        return get_engine().upload_viewport(addr, static_cast<std::size_t>(byte_length)) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSetViewMode(
+    JNIEnv* /*env*/, jobject /*thiz*/, jint mode
+) {
+    try {
+        auto& eng = get_engine();
+        eng.controller().set_view_mode(static_cast<std::int32_t>(mode));
+        eng.request_render();
+    } catch (...) {
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeOnScroll(
+    JNIEnv* /*env*/, jobject /*thiz*/, jfloat dx_px, jfloat dy_px
+) {
+    try {
+        auto& eng = get_engine();
+        if (eng.controller().on_scroll(static_cast<float>(dx_px), static_cast<float>(dy_px))) {
+            eng.request_render();
+        }
+    } catch (...) {
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeOnPinchZoom(
+    JNIEnv* /*env*/, jobject /*thiz*/, jfloat focal_x_px, jfloat scale_factor
+) {
+    try {
+        auto& eng = get_engine();
+        if (eng.controller().on_pinch_zoom(static_cast<float>(focal_x_px), static_cast<float>(scale_factor))) {
+            eng.request_render();
+        }
+    } catch (...) {
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeOnFling(
+    JNIEnv* /*env*/, jobject /*thiz*/, jfloat velocity_x, jfloat velocity_y
+) {
+    try {
+        auto& eng = get_engine();
+        if (eng.controller().on_fling(static_cast<float>(velocity_x), static_cast<float>(velocity_y))) {
+            eng.request_render();
+        }
+    } catch (...) {
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeAreaSelect(
+    JNIEnv* /*env*/, jobject /*thiz*/, jint phase, jfloat x_px, jfloat y_px
+) {
+    try {
+        auto& eng = get_engine();
+        switch (phase) {
+            case 0: eng.controller().start_area_select(x_px, y_px); break;
+            case 1: eng.controller().update_area_select(x_px, y_px); break;
+            case 2: eng.controller().finish_area_select(); break;
+            default: eng.controller().clear_area_select(); break;
+        }
+        eng.request_render();
+    } catch (...) {
+    }
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeHitTest(
+    JNIEnv* env, jobject /*thiz*/, jfloat x_px, jfloat y_px
+) {
+    try {
+        if (env == nullptr) return nullptr;
+        auto& eng = get_engine();
+        const auto hit = eng.controller().hit_test(static_cast<float>(x_px), static_cast<float>(y_px));
+        if (hit.item_type != ptbf::proto::kHitNone) {
+            eng.controller().set_selected_item(hit.item_type, hit.item_id);
+            eng.request_render();
+        }
+        jlong out[4] = {
+            static_cast<jlong>(hit.item_type),
+            static_cast<jlong>(hit.item_id),
+            static_cast<jlong>(hit.track_id),
+            static_cast<jlong>(hit.ts_ns),
+        };
+        jlongArray arr = env->NewLongArray(4);
+        if (arr != nullptr) {
+            env->SetLongArrayRegion(arr, 0, 4, out);
+        }
+        return arr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeFocusRange(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong ts_start_ns, jlong ts_end_ns, jlong track_id
+) {
+    try {
+        auto& eng = get_engine();
+        eng.controller().focus_range(
+            static_cast<std::int64_t>(ts_start_ns),
+            static_cast<std::int64_t>(ts_end_ns),
+            static_cast<std::int64_t>(track_id)
+        );
+        eng.request_render();
+    } catch (...) {
+    }
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeGetViewRange(
+    JNIEnv* env, jobject /*thiz*/
+) {
+    try {
+        if (env == nullptr) return nullptr;
+        auto& eng = get_engine();
+        jlong out[2] = {
+            static_cast<jlong>(eng.controller().view_start_ns()),
+            static_cast<jlong>(eng.controller().view_end_ns()),
+        };
+        jlongArray arr = env->NewLongArray(2);
+        if (arr != nullptr) {
+            env->SetLongArrayRegion(arr, 0, 2, out);
+        }
+        return arr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeGetPerfStats(
+    JNIEnv* env, jobject /*thiz*/
+) {
+    try {
+        if (env == nullptr) return nullptr;
+        const auto s = get_engine().stats();
+        jfloat out[12] = {
+            s.fps,
+            s.cpu_frame_ms,
+            s.gpu_frame_ms,
+            s.thermal_headroom,
+            s.target_hz,
+            static_cast<jfloat>(s.draw_calls),
+            static_cast<jfloat>(s.visible_rects),
+            static_cast<jfloat>(s.coalesced_slices),
+            static_cast<jfloat>(VK_API_VERSION_MAJOR(s.vulkan_version)),
+            static_cast<jfloat>(VK_API_VERSION_MINOR(s.vulkan_version)),
+            static_cast<jfloat>(s.host_image_copy),
+            static_cast<jfloat>(s.thermally_throttled),
+        };
+        jfloatArray arr = env->NewFloatArray(12);
+        if (arr != nullptr) {
+            env->SetFloatArrayRegion(arr, 0, 12, out);
+        }
+        return arr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeOnTrimMemory(
+    JNIEnv* /*env*/, jobject /*thiz*/, jint level
+) {
+    try {
+        std::lock_guard<std::mutex> lock(g_engine_mu);
+        if (g_engine) {
+            g_engine->trim_memory(static_cast<int>(level));
+        }
+    } catch (...) {
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeDestroy(
+    JNIEnv* /*env*/, jobject /*thiz*/
+) {
+    try {
+        std::unique_ptr<RendererEngine> local;
+        {
+            std::lock_guard<std::mutex> lock(g_engine_mu);
+            local = std::move(g_engine);
+        }
+        if (local) {
+            local->shutdown();
+        }
+    } catch (...) {
+    }
+}
+
+} // extern "C"

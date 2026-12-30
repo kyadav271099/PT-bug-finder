@@ -1,0 +1,874 @@
+#include "timeline_controller.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace ptbf::timeline {
+
+namespace {
+constexpr std::int64_t kMinZoomSpanNs = 500LL;
+constexpr float kMinTrackHeightDp = 40.0f;
+constexpr float kSliceRowHeightDp = 22.0f;
+constexpr float kCounterTrackHeightDp = 56.0f;
+constexpr float kHeaderWidthDp = 92.0f;
+constexpr float kRulerHeightDp = 28.0f;
+constexpr float kJankStripHeightDp = 10.0f;
+
+inline std::uint32_t thread_state_color_abgr(std::uint8_t code) noexcept {
+    switch (code) {
+        case proto::kThreadStateRunning: return proto::argb_to_abgr(0xFF10B981u);         // Emerald
+        case proto::kThreadStateRunnable: return proto::argb_to_abgr(0xFF84CC16u);        // Lime
+        case proto::kThreadStateSleeping: return proto::argb_to_abgr(0xFF334155u);        // Slate
+        case proto::kThreadStateUninterruptible: return proto::argb_to_abgr(0xFFF97316u); // Orange (D-state)
+        case proto::kThreadStateStopped: return proto::argb_to_abgr(0xFFEF4444u);         // Red
+        default: return proto::argb_to_abgr(0xFF475569u);
+    }
+}
+
+inline std::string_view format_time_tick(std::int64_t rel_ns, std::int64_t span_ns, char* buf, std::size_t buf_sz) noexcept {
+    if (span_ns < 100'000LL) {
+        const int n = std::snprintf(buf, buf_sz, "%.1f us", static_cast<double>(rel_ns) * 1e-3);
+        return (n > 0) ? std::string_view(buf, static_cast<std::size_t>(std::min(n, static_cast<int>(buf_sz - 1)))) : std::string_view{};
+    }
+    if (span_ns < 100'000'000LL) {
+        const int n = std::snprintf(buf, buf_sz, "%.2f ms", static_cast<double>(rel_ns) * 1e-6);
+        return (n > 0) ? std::string_view(buf, static_cast<std::size_t>(std::min(n, static_cast<int>(buf_sz - 1)))) : std::string_view{};
+    }
+    const int n = std::snprintf(buf, buf_sz, "%.3f s", static_cast<double>(rel_ns) * 1e-9);
+    return (n > 0) ? std::string_view(buf, static_cast<std::size_t>(std::min(n, static_cast<int>(buf_sz - 1)))) : std::string_view{};
+}
+} // namespace
+
+TimelineController::TimelineController() = default;
+
+void TimelineController::set_viewport_size(float width_px, float height_px, float density) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    viewport_w_ = std::max(1.0f, width_px);
+    viewport_h_ = std::max(1.0f, height_px);
+    density_ = std::clamp(density, 1.0f, 6.0f);
+    header_w_ = std::min(viewport_w_ * 0.28f, kHeaderWidthDp * density_);
+    ruler_h_ = kRulerHeightDp * density_;
+    jank_strip_h_ = kJankStripHeightDp * density_;
+    clamp_view_locked();
+    dirty_ = true;
+}
+
+void TimelineController::set_view_mode(std::int32_t mode) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (view_mode_ != mode) {
+        view_mode_ = mode;
+        scroll_y_ = 0.0f;
+        flinging_ = false;
+        dirty_ = true;
+    }
+}
+
+void TimelineController::set_selected_item(std::int32_t item_type, std::int64_t item_id) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    selected_type_ = item_type;
+    selected_id_ = item_id;
+    dirty_ = true;
+}
+
+void TimelineController::set_search_highlight_slice_id(std::int64_t slice_id) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    search_slice_id_ = slice_id;
+    dirty_ = true;
+}
+
+bool TimelineController::upload_viewport_buffer(const void* data, std::size_t byte_len) {
+    if (data == nullptr || byte_len < sizeof(proto::ViewportHeader)) {
+        return false;
+    }
+    proto::ViewportView parsed{};
+    if (!proto::parse_viewport_buffer(data, byte_len, parsed)) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    raw_buffer_.resize(parsed.size);
+    std::memcpy(raw_buffer_.data(), data, parsed.size);
+    if (!proto::parse_viewport_buffer(raw_buffer_.data(), raw_buffer_.size(), view_)) {
+        raw_buffer_.clear();
+        view_ = proto::ViewportView{};
+        return false;
+    }
+
+    trace_start_ns_ = view_.header.ts_start_ns;
+    trace_end_ns_ = std::max(trace_start_ns_ + kMinZoomSpanNs, view_.header.ts_end_ns);
+    if (view_end_ns_ <= view_start_ns_ || (view_start_ns_ == 0 && view_end_ns_ == 1'000'000'000LL)) {
+        view_start_ns_ = trace_start_ns_;
+        view_end_ns_ = trace_end_ns_;
+    }
+    rebuild_layout_locked();
+    clamp_view_locked();
+    dirty_ = true;
+    return true;
+}
+
+void TimelineController::rebuild_layout_locked() {
+    track_layouts_.clear();
+    slice_id_to_index_.clear();
+    if (!view_.valid()) {
+        total_content_h_ = 0.0f;
+        return;
+    }
+
+    const std::uint32_t tc = view_.header.track_count;
+    track_layouts_.reserve(tc);
+    std::vector<std::uint16_t> max_depths(tc, 1u);
+
+    const std::uint32_t sc = view_.header.slice_count;
+    slice_id_to_index_.reserve(sc);
+    for (std::uint32_t i = 0; i < sc; ++i) {
+        const auto& sl = view_.slices[i];
+        slice_id_to_index_.emplace(sl.slice_id, i);
+        if (sl.track_index < tc) {
+            const auto d = static_cast<std::uint16_t>(std::min<std::uint32_t>(16u, static_cast<std::uint32_t>(sl.depth) + 1u));
+            if (d > max_depths[sl.track_index]) {
+                max_depths[sl.track_index] = d;
+            }
+        }
+    }
+
+    float y = 0.0f;
+    const float row_h = kSliceRowHeightDp * density_;
+    const float min_h = kMinTrackHeightDp * density_;
+    const float counter_h = kCounterTrackHeightDp * density_;
+    const float gap = 4.0f * density_;
+
+    for (std::uint32_t t = 0; t < tc; ++t) {
+        const auto& tr = view_.tracks[t];
+        TrackLayout lay{};
+        lay.track_index = t;
+        lay.track_id = tr.track_id;
+        lay.kind = tr.kind;
+        lay.y_top = y;
+        lay.max_depth = max_depths[t];
+        if (tr.kind == proto::kTrackKindCounter) {
+            lay.height = counter_h;
+        } else {
+            lay.height = std::max(min_h, static_cast<float>(lay.max_depth) * row_h + 6.0f * density_);
+        }
+        track_layouts_.push_back(lay);
+        y += lay.height + gap;
+    }
+    total_content_h_ = y;
+}
+
+void TimelineController::clamp_view_locked() noexcept {
+    const std::int64_t trace_span = std::max(kMinZoomSpanNs, trace_end_ns_ - trace_start_ns_);
+    std::int64_t span = std::clamp(view_end_ns_ - view_start_ns_, kMinZoomSpanNs, trace_span);
+    if (view_start_ns_ < trace_start_ns_) {
+        view_start_ns_ = trace_start_ns_;
+    }
+    view_end_ns_ = view_start_ns_ + span;
+    if (view_end_ns_ > trace_end_ns_) {
+        view_end_ns_ = trace_end_ns_;
+        view_start_ns_ = std::max(trace_start_ns_, view_end_ns_ - span);
+    }
+
+    const float content_viewport_h = std::max(1.0f, viewport_h_ - ruler_h_ - jank_strip_h_);
+    const float max_scroll = std::max(0.0f, total_content_h_ - content_viewport_h + 48.0f * density_);
+    scroll_y_ = std::clamp(scroll_y_, 0.0f, max_scroll);
+}
+
+float TimelineController::time_to_x_locked(std::int64_t ts_ns) const noexcept {
+    const float chart_w = std::max(1.0f, viewport_w_ - header_w_);
+    const std::int64_t span = std::max<std::int64_t>(1, view_end_ns_ - view_start_ns_);
+    const double rel = static_cast<double>(ts_ns - view_start_ns_) / static_cast<double>(span);
+    return header_w_ + static_cast<float>(rel * static_cast<double>(chart_w));
+}
+
+std::int64_t TimelineController::x_to_time_locked(float x_px) const noexcept {
+    const float chart_w = std::max(1.0f, viewport_w_ - header_w_);
+    const double norm = static_cast<double>(x_px - header_w_) / static_cast<double>(chart_w);
+    const std::int64_t span = std::max<std::int64_t>(1, view_end_ns_ - view_start_ns_);
+    return view_start_ns_ + static_cast<std::int64_t>(norm * static_cast<double>(span));
+}
+
+bool TimelineController::on_scroll(float dx_px, float dy_px) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    flinging_ = false;
+    focusing_ = false;
+    const float chart_w = std::max(1.0f, viewport_w_ - header_w_);
+    const std::int64_t span = std::max<std::int64_t>(1, view_end_ns_ - view_start_ns_);
+    const auto dt_ns = static_cast<std::int64_t>((static_cast<double>(dx_px) / static_cast<double>(chart_w)) * static_cast<double>(span));
+    view_start_ns_ += dt_ns;
+    view_end_ns_ += dt_ns;
+    scroll_y_ += dy_px;
+    clamp_view_locked();
+    dirty_ = true;
+    return true;
+}
+
+bool TimelineController::on_pinch_zoom(float focal_x_px, float scale_factor) noexcept {
+    if (scale_factor <= 0.01f || !std::isfinite(scale_factor)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    flinging_ = false;
+    focusing_ = false;
+    const std::int64_t focal_ts = x_to_time_locked(focal_x_px);
+    const float chart_w = std::max(1.0f, viewport_w_ - header_w_);
+    const double norm = std::clamp(static_cast<double>(focal_x_px - header_w_) / static_cast<double>(chart_w), 0.0, 1.0);
+    const std::int64_t cur_span = std::max<std::int64_t>(kMinZoomSpanNs, view_end_ns_ - view_start_ns_);
+    const std::int64_t trace_span = std::max<std::int64_t>(kMinZoomSpanNs, trace_end_ns_ - trace_start_ns_);
+    const auto new_span = std::clamp(
+        static_cast<std::int64_t>(static_cast<double>(cur_span) / static_cast<double>(scale_factor)),
+        kMinZoomSpanNs,
+        trace_span
+    );
+    view_start_ns_ = focal_ts - static_cast<std::int64_t>(norm * static_cast<double>(new_span));
+    view_end_ns_ = view_start_ns_ + new_span;
+    clamp_view_locked();
+    dirty_ = true;
+    return true;
+}
+
+bool TimelineController::on_fling(float velocity_x_px_s, float velocity_y_px_s) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    focusing_ = false;
+    vel_x_px_s_ = std::clamp(velocity_x_px_s, -12000.0f, 12000.0f);
+    vel_y_px_s_ = std::clamp(velocity_y_px_s, -12000.0f, 12000.0f);
+    flinging_ = (std::fabs(vel_x_px_s_) > 40.0f || std::fabs(vel_y_px_s_) > 40.0f);
+    dirty_ = true;
+    return flinging_;
+}
+
+bool TimelineController::step_physics(float dt_sec) noexcept {
+    const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool animating = false;
+
+    if (focusing_) {
+        focus_progress_ = std::min(1.0f, focus_progress_ + dt * 4.5f);
+        // Smooth cubic ease-out.
+        const float u = 1.0f - focus_progress_;
+        const float t = 1.0f - u * u * u;
+        view_start_ns_ = focus_from_start_ + static_cast<std::int64_t>(static_cast<double>(focus_to_start_ - focus_from_start_) * t);
+        view_end_ns_ = focus_from_end_ + static_cast<std::int64_t>(static_cast<double>(focus_to_end_ - focus_from_end_) * t);
+        scroll_y_ = focus_from_y_ + (focus_to_y_ - focus_from_y_) * t;
+        clamp_view_locked();
+        dirty_ = true;
+        if (focus_progress_ >= 1.0f) {
+            focusing_ = false;
+        } else {
+            animating = true;
+        }
+    }
+
+    if (flinging_) {
+        const float chart_w = std::max(1.0f, viewport_w_ - header_w_);
+        const std::int64_t span = std::max<std::int64_t>(1, view_end_ns_ - view_start_ns_);
+        const float dx = -vel_x_px_s_ * dt;
+        const float dy = -vel_y_px_s_ * dt;
+        const auto dt_ns = static_cast<std::int64_t>((static_cast<double>(dx) / static_cast<double>(chart_w)) * static_cast<double>(span));
+        view_start_ns_ += dt_ns;
+        view_end_ns_ += dt_ns;
+        scroll_y_ += dy;
+        clamp_view_locked();
+
+        const float decay = std::exp(-5.5f * dt);
+        vel_x_px_s_ *= decay;
+        vel_y_px_s_ *= decay;
+        dirty_ = true;
+
+        if (std::fabs(vel_x_px_s_) < 18.0f && std::fabs(vel_y_px_s_) < 18.0f) {
+            flinging_ = false;
+            vel_x_px_s_ = 0.0f;
+            vel_y_px_s_ = 0.0f;
+        } else {
+            animating = true;
+        }
+    }
+
+    return animating;
+}
+
+void TimelineController::start_area_select(float x_px, float y_px) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    area_active_ = true;
+    area_dragging_ = true;
+    area_x0_ = x_px;
+    area_x1_ = x_px;
+    area_y0_ = y_px;
+    area_y1_ = y_px;
+    dirty_ = true;
+}
+
+void TimelineController::update_area_select(float x_px, float y_px) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!area_dragging_) return;
+    area_x1_ = x_px;
+    area_y1_ = y_px;
+    dirty_ = true;
+}
+
+void TimelineController::finish_area_select() noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    area_dragging_ = false;
+    if (std::fabs(area_x1_ - area_x0_) < 6.0f) {
+        area_active_ = false;
+    }
+    dirty_ = true;
+}
+
+void TimelineController::clear_area_select() noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    area_active_ = false;
+    area_dragging_ = false;
+    dirty_ = true;
+}
+
+void TimelineController::focus_range(std::int64_t ts_start_ns, std::int64_t ts_end_ns, std::int64_t track_id) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (ts_end_ns <= ts_start_ns) {
+        return;
+    }
+    flinging_ = false;
+    focusing_ = true;
+    focus_progress_ = 0.0f;
+    focus_from_start_ = view_start_ns_;
+    focus_from_end_ = view_end_ns_;
+    focus_to_start_ = std::max(trace_start_ns_, ts_start_ns);
+    focus_to_end_ = std::min(trace_end_ns_, std::max(focus_to_start_ + kMinZoomSpanNs, ts_end_ns));
+    focus_from_y_ = scroll_y_;
+    focus_to_y_ = scroll_y_;
+    if (track_id >= 0) {
+        for (const auto& lay : track_layouts_) {
+            if (lay.track_id == track_id) {
+                focus_to_y_ = std::max(0.0f, lay.y_top - 24.0f * density_);
+                break;
+            }
+        }
+    }
+    dirty_ = true;
+}
+
+HitResult TimelineController::hit_test(float x_px, float y_px) const {
+    HitResult res{};
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!view_.valid()) {
+        return res;
+    }
+    res.ts_ns = x_to_time_locked(x_px);
+
+    if (view_mode_ == proto::kViewModeFlamegraph) {
+        const float top = ruler_h_;
+        const float row_h = kSliceRowHeightDp * density_;
+        for (std::uint32_t i = 0; i < view_.header.flame_count; ++i) {
+            const auto& f = view_.flames[i];
+            const float rx = f.x_start * viewport_w_;
+            const float rw = f.x_width * viewport_w_;
+            const float ry = top + static_cast<float>(f.depth) * row_h - scroll_y_;
+            if (x_px >= rx && x_px <= rx + rw && y_px >= ry && y_px <= ry + row_h) {
+                res.item_type = proto::kHitFlame;
+                res.item_id = static_cast<std::int64_t>(i);
+                return res;
+            }
+        }
+        return res;
+    }
+
+    // Jank strip hit test.
+    if (y_px >= ruler_h_ && y_px <= ruler_h_ + jank_strip_h_) {
+        for (std::uint32_t i = 0; i < view_.header.jank_count; ++i) {
+            const auto& j = view_.janks[i];
+            const float x0 = time_to_x_locked(j.ts_start_ns);
+            const float x1 = std::max(x0 + 6.0f, time_to_x_locked(j.ts_start_ns + j.dur_ns));
+            if (x_px >= x0 && x_px <= x1) {
+                res.item_type = proto::kHitJank;
+                res.item_id = static_cast<std::int64_t>(i);
+                res.ts_ns = j.ts_start_ns;
+                return res;
+            }
+        }
+        return res;
+    }
+
+    const float content_top = ruler_h_ + jank_strip_h_;
+    const float local_y = (y_px - content_top) + scroll_y_;
+    const float row_h = kSliceRowHeightDp * density_;
+
+    // Track header column.
+    if (x_px < header_w_) {
+        for (const auto& lay : track_layouts_) {
+            if (local_y >= lay.y_top && local_y <= lay.y_top + lay.height) {
+                res.item_type = proto::kHitTrackHeader;
+                res.item_id = lay.track_id;
+                res.track_id = lay.track_id;
+                return res;
+            }
+        }
+        return res;
+    }
+
+    // Slices (prefer deepest / narrowest match).
+    std::int64_t best_dur = INT64_MAX;
+    for (std::uint32_t i = 0; i < view_.header.slice_count; ++i) {
+        const auto& sl = view_.slices[i];
+        if (sl.track_index >= track_layouts_.size()) continue;
+        const auto& lay = track_layouts_[sl.track_index];
+        const float sy = lay.y_top + 2.0f * density_ + static_cast<float>(sl.depth) * row_h;
+        if (local_y < sy || local_y > sy + row_h) continue;
+        const float x0 = time_to_x_locked(sl.ts_start_ns);
+        const float x1 = std::max(x0 + 4.0f, time_to_x_locked(sl.ts_start_ns + sl.dur_ns));
+        if (x_px >= x0 && x_px <= x1 && sl.dur_ns <= best_dur) {
+            best_dur = sl.dur_ns;
+            res.item_type = proto::kHitSlice;
+            res.item_id = sl.slice_id;
+            res.track_id = lay.track_id;
+            res.ts_ns = sl.ts_start_ns;
+        }
+    }
+    return res;
+}
+
+void TimelineController::trim_memory(int level) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    scratch_x0_.clear();
+    scratch_x0_.shrink_to_fit();
+    scratch_x1_.clear();
+    scratch_x1_.shrink_to_fit();
+    scratch_visible_.clear();
+    scratch_visible_.shrink_to_fit();
+    if (level >= 40) {
+        slice_id_to_index_.clear();
+    }
+}
+
+void TimelineController::emit_line(
+    float x0, float y0,
+    float x1, float y1,
+    std::uint32_t color_abgr,
+    std::uint32_t flags,
+    std::vector<GpuLineVertex>& out
+) const {
+    out.push_back(GpuLineVertex{ x0, y0, color_abgr, flags, 0.0f, 0.0f });
+    out.push_back(GpuLineVertex{ x1, y1, color_abgr, flags, 0.0f, 0.0f });
+}
+
+void TimelineController::emit_text(
+    const font::AtlasData& atlas,
+    std::string_view text,
+    float x,
+    float y,
+    float max_w,
+    float glyph_h,
+    std::uint32_t color_abgr,
+    std::vector<GpuGlyphInstance>& out
+) const {
+    if (text.empty() || max_w < glyph_h * 0.8f) {
+        return;
+    }
+    float cursor_x = x;
+    const float limit_x = x + max_w;
+    for (char ch : text) {
+        const auto& gm = font::glyph_for_char(atlas, ch);
+        const float adv = gm.advance * glyph_h;
+        if (cursor_x + adv > limit_x) {
+            break;
+        }
+        if (ch != ' ') {
+            out.push_back(GpuGlyphInstance{
+                cursor_x, y,
+                glyph_h * 0.78f, glyph_h,
+                gm.u0, gm.v0, gm.u1, gm.v1,
+                color_abgr, 0u
+            });
+        }
+        cursor_x += adv;
+    }
+}
+
+void TimelineController::build_frame_geometry(
+    const font::AtlasData& atlas,
+    bool thermal_throttle,
+    FrameGeometry& out
+) {
+    out.rects.clear();
+    out.lines.clear();
+    out.glyphs.clear();
+    out.input_slice_count = 0;
+    out.visible_slice_count = 0;
+    out.coalesced_slice_count = 0;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const std::uint32_t bg_ruler = proto::argb_to_abgr(0xFF111827u);
+    const std::uint32_t bg_header = proto::argb_to_abgr(0xFF0F172Au);
+    const std::uint32_t bg_track_even = proto::argb_to_abgr(0xFF0B111Au);
+    const std::uint32_t bg_track_odd = proto::argb_to_abgr(0xFF0E1520u);
+    const std::uint32_t line_grid = proto::argb_to_abgr(0x40334155u);
+    const std::uint32_t line_border = proto::argb_to_abgr(0x88334155u);
+    const std::uint32_t text_primary = proto::argb_to_abgr(0xFFF1F5F9u);
+    const std::uint32_t text_muted = proto::argb_to_abgr(0xFF94A3B8u);
+    const std::uint32_t text_dark = proto::argb_to_abgr(0xFF0B0F19u);
+    const std::uint32_t color_jank = proto::argb_to_abgr(0xFFEF4444u);
+    const std::uint32_t color_select = proto::argb_to_abgr(0x4438BDF8u);
+    const std::uint32_t color_select_edge = proto::argb_to_abgr(0xFF38BDF8u);
+    const std::uint32_t color_flow = proto::argb_to_abgr(0xCC22D3EEu);
+    const float glyph_h = 11.5f * density_;
+    const float row_h = kSliceRowHeightDp * density_;
+    const float lod_px = thermal_throttle ? 2.25f : 1.5f;
+
+    // Flamegraph mode.
+    if (view_mode_ == proto::kViewModeFlamegraph && view_.valid()) {
+        out.rects.push_back(cull::GpuRectInstance{ 0.0f, 0.0f, viewport_w_, ruler_h_, bg_ruler, 0u, 0.0f, 0.0f });
+        emit_text(atlas, "FLAMEGRAPH", 12.0f * density_, (ruler_h_ - glyph_h) * 0.5f, viewport_w_ - 24.0f, glyph_h, text_primary, out.glyphs);
+
+        const float top = ruler_h_ + 4.0f * density_;
+        for (std::uint32_t i = 0; i < view_.header.flame_count; ++i) {
+            const auto& f = view_.flames[i];
+            const float x = f.x_start * viewport_w_;
+            const float w = f.x_width * viewport_w_;
+            const float y = top + static_cast<float>(f.depth) * row_h - scroll_y_;
+            if (w < 1.0f || y + row_h < ruler_h_ || y > viewport_h_) continue;
+            const bool selected = (selected_type_ == proto::kHitFlame && selected_id_ == static_cast<std::int64_t>(i));
+            const bool matched = (f.flags & proto::kFlameFlagMatchedSearch) != 0u;
+            std::uint32_t flags = (1u << 4);
+            if (selected) flags |= (1u << 2);
+            if (matched) flags |= (1u << 0);
+            out.rects.push_back(cull::GpuRectInstance{
+                x, y, std::max(1.5f, w - 1.0f), row_h - 1.5f * density_,
+                proto::argb_to_abgr(f.color_rgba), flags, 2.0f, selected ? 2.0f : 0.0f
+            });
+            if (w > 28.0f * density_) {
+                const auto label = view_.lookup_string(f.name_offset, f.name_len);
+                emit_text(atlas, label, x + 4.0f * density_, y + (row_h - glyph_h) * 0.42f, w - 8.0f * density_, glyph_h * 0.92f, text_dark, out.glyphs);
+            }
+            ++out.visible_slice_count;
+        }
+        return;
+    }
+
+    // Timeline ruler background & vertical grid ticks.
+    const float chart_w = std::max(1.0f, viewport_w_ - header_w_);
+    const float content_top = ruler_h_ + jank_strip_h_;
+    const std::int64_t span_ns = std::max<std::int64_t>(1, view_end_ns_ - view_start_ns_);
+    const int tick_count = std::clamp(static_cast<int>(chart_w / (96.0f * density_)), 3, 12);
+
+    out.rects.push_back(cull::GpuRectInstance{ 0.0f, 0.0f, viewport_w_, ruler_h_, bg_ruler, 0u, 0.0f, 0.0f });
+    emit_line(0.0f, ruler_h_, viewport_w_, ruler_h_, line_border, 0u, out.lines);
+
+    // Jank summary strip background.
+    out.rects.push_back(cull::GpuRectInstance{ 0.0f, ruler_h_, viewport_w_, jank_strip_h_, bg_header, 0u, 0.0f, 0.0f });
+    emit_line(0.0f, content_top, viewport_w_, content_top, line_border, 0u, out.lines);
+
+    char tick_buf[40];
+    for (int t = 0; t <= tick_count; ++t) {
+        const float tx = header_w_ + (chart_w * static_cast<float>(t)) / static_cast<float>(tick_count);
+        const std::int64_t ts = view_start_ns_ + (span_ns * t) / tick_count;
+        emit_line(tx, ruler_h_ - 6.0f * density_, tx, viewport_h_, line_grid, 0u, out.lines);
+        const auto lbl = format_time_tick(ts - trace_start_ns_, span_ns, tick_buf, sizeof(tick_buf));
+        emit_text(atlas, lbl, tx + 3.0f * density_, (ruler_h_ - glyph_h) * 0.45f, 82.0f * density_, glyph_h * 0.85f, text_muted, out.glyphs);
+    }
+
+    if (!view_.valid()) {
+        emit_text(atlas, "NO TRACE LOADED - OPEN .PERFETTO-TRACE", header_w_ + 16.0f * density_, content_top + 28.0f * density_, chart_w - 32.0f * density_, glyph_h * 1.1f, text_muted, out.glyphs);
+        return;
+    }
+
+    // Track lane backgrounds & pinned track headers.
+    for (const auto& lay : track_layouts_) {
+        const float sy = content_top + lay.y_top - scroll_y_;
+        if (sy + lay.height < content_top || sy > viewport_h_) continue;
+        const std::uint32_t lane_col = (lay.track_index & 1u) ? bg_track_odd : bg_track_even;
+        out.rects.push_back(cull::GpuRectInstance{ header_w_, sy, chart_w, lay.height, lane_col, 0u, 0.0f, 0.0f });
+        emit_line(0.0f, sy + lay.height, viewport_w_, sy + lay.height, line_grid, 0u, out.lines);
+    }
+
+    // Jank markers inside summary strip & vertical highlight overlays.
+    for (std::uint32_t i = 0; i < view_.header.jank_count; ++i) {
+        const auto& j = view_.janks[i];
+        const float x0 = time_to_x_locked(j.ts_start_ns);
+        const float x1 = std::max(x0 + 3.0f * density_, time_to_x_locked(j.ts_start_ns + j.dur_ns));
+        if (x1 < header_w_ || x0 > viewport_w_) continue;
+        const bool selected = (selected_type_ == proto::kHitJank && selected_id_ == static_cast<std::int64_t>(i));
+        out.rects.push_back(cull::GpuRectInstance{
+            std::max(header_w_, x0), ruler_h_ + 1.0f,
+            std::min(viewport_w_, x1) - std::max(header_w_, x0), jank_strip_h_ - 2.0f,
+            proto::argb_to_abgr(j.color_rgba), (1u << 0) | (selected ? (1u << 2) : 0u), 1.5f, selected ? 2.0f : 0.0f
+        });
+        emit_line(x0, content_top, x0, viewport_h_, (color_jank & 0x00FFFFFFu) | 0x26000000u, 0u, out.lines);
+    }
+
+    // Thread states as thin bottom ribbons on thread tracks.
+    const std::uint32_t state_cnt = view_.header.state_count;
+    for (std::uint32_t i = 0; i < state_cnt && i < 20000u; ++i) {
+        const auto& st = view_.states[i];
+        const float x0 = time_to_x_locked(st.ts_start_ns);
+        const float x1 = time_to_x_locked(st.ts_start_ns + st.dur_ns);
+        if (x1 < header_w_ || x0 > viewport_w_ || (x1 - x0) < 0.75f) continue;
+        for (const auto& lay : track_layouts_) {
+            if (lay.kind != proto::kTrackKindCounter && view_.tracks[lay.track_index].utid == st.utid) {
+                const float sy = content_top + lay.y_top - scroll_y_ + lay.height - 4.0f * density_;
+                if (sy + 4.0f * density_ >= content_top && sy <= viewport_h_) {
+                    out.rects.push_back(cull::GpuRectInstance{
+                        std::max(header_w_, x0), sy,
+                        std::max(1.0f, std::min(viewport_w_, x1) - std::max(header_w_, x0)),
+                        3.5f * density_, thread_state_color_abgr(st.state_code), 0u, 0.0f, 0.0f
+                    });
+                }
+                break;
+            }
+        }
+    }
+
+    // CPU sched bars across top ribbon of first track lane when zoomed in.
+    if (view_.header.sched_count > 0 && !track_layouts_.empty()) {
+        const float sched_base_y = content_top + 2.0f;
+        for (std::uint32_t i = 0; i < view_.header.sched_count && i < 16000u; ++i) {
+            const auto& sh = view_.scheds[i];
+            const float x0 = time_to_x_locked(sh.ts_start_ns);
+            const float x1 = time_to_x_locked(sh.ts_start_ns + sh.dur_ns);
+            if (x1 < header_w_ || x0 > viewport_w_ || (x1 - x0) < 1.0f) continue;
+            const float cy = sched_base_y + static_cast<float>(sh.cpu & 7) * (2.5f * density_);
+            out.rects.push_back(cull::GpuRectInstance{
+                std::max(header_w_, x0), cy,
+                std::max(1.0f, std::min(viewport_w_, x1) - std::max(header_w_, x0)),
+                2.0f * density_, (proto::argb_to_abgr(sh.color_rgba) & 0x00FFFFFFu) | 0x99000000u, 0u, 0.0f, 0.0f
+            });
+        }
+    }
+
+    // SIMD 4-wide horizontal frustum culling + LOD coalescing for slices.
+    const std::uint32_t sc = view_.header.slice_count;
+    out.input_slice_count = sc;
+    if (sc > 0) {
+        scratch_x0_.resize(sc);
+        scratch_x1_.resize(sc);
+        for (std::uint32_t i = 0; i < sc; ++i) {
+            const auto& sl = view_.slices[i];
+            scratch_x0_[i] = time_to_x_locked(sl.ts_start_ns);
+            scratch_x1_[i] = time_to_x_locked(sl.ts_start_ns + std::max<std::int64_t>(0, sl.dur_ns));
+        }
+
+        cull::cull_intervals_x(
+            scratch_x0_.data(),
+            scratch_x1_.data(),
+            sc,
+            header_w_,
+            viewport_w_,
+            scratch_visible_
+        );
+
+        cull::CoalesceKeyBucket bucket{};
+        for (std::uint32_t idx : scratch_visible_) {
+            const auto& sl = view_.slices[idx];
+            if (sl.track_index >= track_layouts_.size()) continue;
+            const auto& lay = track_layouts_[sl.track_index];
+            const float sy = content_top + lay.y_top - scroll_y_ + 2.0f * density_ + static_cast<float>(sl.depth) * row_h;
+            if (sy + row_h < content_top || sy > viewport_h_) continue;
+
+            const float raw_x0 = scratch_x0_[idx];
+            const float raw_x1 = scratch_x1_[idx];
+            const float clipped_x0 = std::max(header_w_, raw_x0);
+            const float clipped_x1 = std::min(viewport_w_, std::max(raw_x0 + 1.0f, raw_x1));
+            const float w = clipped_x1 - clipped_x0;
+
+            const bool selected = (selected_type_ == proto::kHitSlice && selected_id_ == sl.slice_id) ||
+                                  (search_slice_id_ >= 0 && search_slice_id_ == sl.slice_id);
+            const bool is_instant = (sl.flags & proto::kSliceFlagInstant) != 0u;
+            std::uint32_t gpu_flags = 0u;
+            if (sl.flags & proto::kSliceFlagJank) gpu_flags |= (1u << 0);
+            if (sl.flags & proto::kSliceFlagError) gpu_flags |= (1u << 1);
+            if (selected) gpu_flags |= (1u << 2);
+            if (is_instant) gpu_flags |= (1u << 5);
+
+            const std::uint32_t col = proto::argb_to_abgr(sl.color_rgba);
+
+            // Coalesce narrow micro-slices (< lod_px) sharing (track, depth).
+            if (!selected && !is_instant && w < lod_px) {
+                const std::uint64_t rkey = (static_cast<std::uint64_t>(sl.track_index) << 16) | sl.depth;
+                if (bucket.active && bucket.row_key == rkey && std::fabs(clipped_x0 - bucket.x1) <= 2.5f) {
+                    bucket.x0 = std::min(bucket.x0, clipped_x0);
+                    bucket.x1 = std::max(bucket.x1, clipped_x1);
+                    bucket.flags |= gpu_flags;
+                    ++bucket.count;
+                    continue;
+                }
+                cull::flush_coalesce_bucket(bucket, out.rects, out.coalesced_slice_count);
+                bucket.active = true;
+                bucket.row_key = rkey;
+                bucket.x0 = clipped_x0;
+                bucket.x1 = clipped_x1;
+                bucket.y = sy;
+                bucket.h = row_h - 1.5f * density_;
+                bucket.color_abgr = col;
+                bucket.flags = gpu_flags;
+                bucket.count = 1u;
+                continue;
+            }
+
+            cull::flush_coalesce_bucket(bucket, out.rects, out.coalesced_slice_count);
+            out.rects.push_back(cull::GpuRectInstance{
+                clipped_x0,
+                sy,
+                is_instant ? row_h * 0.5f : std::max(1.5f, w),
+                row_h - 1.5f * density_,
+                col,
+                gpu_flags,
+                is_instant ? 0.0f : 2.0f * density_,
+                selected ? 2.0f * density_ : 0.0f
+            });
+
+            if (!is_instant && w > 28.0f * density_) {
+                const auto name = view_.lookup_string(sl.name_offset, sl.name_len);
+                emit_text(atlas, name, clipped_x0 + 4.0f * density_, sy + (row_h - glyph_h) * 0.36f, w - 8.0f * density_, glyph_h * 0.88f, text_dark, out.glyphs);
+            }
+            ++out.visible_slice_count;
+        }
+        cull::flush_coalesce_bucket(bucket, out.rects, out.coalesced_slice_count);
+    }
+
+    // Counter step/area sparklines per counter track.
+    if (view_.header.counter_count > 0) {
+        std::unordered_map<std::uint32_t, std::pair<double, double>> min_max;
+        for (std::uint32_t i = 0; i < view_.header.counter_count; ++i) {
+            const auto& cp = view_.counters[i];
+            auto it = min_max.find(cp.track_index);
+            if (it == min_max.end()) {
+                min_max.emplace(cp.track_index, std::make_pair(cp.value, cp.value));
+            } else {
+                it->second.first = std::min(it->second.first, cp.value);
+                it->second.second = std::max(it->second.second, cp.value);
+            }
+        }
+        std::unordered_map<std::uint32_t, std::pair<float, float>> prev_pt;
+        const std::uint32_t counter_col = proto::argb_to_abgr(0xFF38BDF8u);
+        const std::uint32_t counter_fill = proto::argb_to_abgr(0x4438BDF8u);
+        for (std::uint32_t i = 0; i < view_.header.counter_count; ++i) {
+            const auto& cp = view_.counters[i];
+            if (cp.track_index >= track_layouts_.size()) continue;
+            const auto& lay = track_layouts_[cp.track_index];
+            const float sy = content_top + lay.y_top - scroll_y_;
+            if (sy + lay.height < content_top || sy > viewport_h_) continue;
+            const auto [vmin, vmax] = min_max[cp.track_index];
+            const double norm = (vmax > vmin) ? (cp.value - vmin) / (vmax - vmin) : 0.5;
+            const float px = time_to_x_locked(cp.ts_ns);
+            const float py = sy + lay.height - 6.0f * density_ - static_cast<float>(norm) * (lay.height - 14.0f * density_);
+            auto pit = prev_pt.find(cp.track_index);
+            if (pit != prev_pt.end()) {
+                // Step horizontal + vertical segments matching Perfetto counter rendering.
+                const float ox = std::clamp(pit->second.first, header_w_, viewport_w_);
+                const float cx = std::clamp(px, header_w_, viewport_w_);
+                if (cx > ox) {
+                    emit_line(ox, pit->second.second, cx, pit->second.second, counter_col, 0u, out.lines);
+                    emit_line(cx, pit->second.second, cx, py, counter_col, 0u, out.lines);
+                    out.rects.push_back(cull::GpuRectInstance{
+                        ox, pit->second.second, cx - ox,
+                        (sy + lay.height - 4.0f * density_) - pit->second.second,
+                        counter_fill, 0u, 0.0f, 0.0f
+                    });
+                }
+            }
+            prev_pt[cp.track_index] = std::make_pair(px, py);
+        }
+    }
+
+    // Smooth cubic Bezier flow connector arrows between visible slices.
+    if (view_.header.flow_count > 0 && !slice_id_to_index_.empty()) {
+        const int segs = thermal_throttle ? 6 : 12;
+        const std::uint32_t max_flows = std::min<std::uint32_t>(view_.header.flow_count, thermal_throttle ? 128u : 512u);
+        for (std::uint32_t f = 0; f < max_flows; ++f) {
+            const auto& edge = view_.flows[f];
+            auto it_out = slice_id_to_index_.find(edge.slice_out);
+            auto it_in = slice_id_to_index_.find(edge.slice_in);
+            if (it_out == slice_id_to_index_.end() || it_in == slice_id_to_index_.end()) continue;
+            const auto& s_out = view_.slices[it_out->second];
+            const auto& s_in = view_.slices[it_in->second];
+            if (s_out.track_index >= track_layouts_.size() || s_in.track_index >= track_layouts_.size()) continue;
+            const auto& l_out = track_layouts_[s_out.track_index];
+            const auto& l_in = track_layouts_[s_in.track_index];
+
+            const float p0x = time_to_x_locked(s_out.ts_start_ns + s_out.dur_ns);
+            const float p0y = content_top + l_out.y_top - scroll_y_ + (static_cast<float>(s_out.depth) + 0.5f) * row_h;
+            const float p3x = time_to_x_locked(s_in.ts_start_ns);
+            const float p3y = content_top + l_in.y_top - scroll_y_ + (static_cast<float>(s_in.depth) + 0.5f) * row_h;
+            if ((p0x < header_w_ && p3x < header_w_) || (p0x > viewport_w_ && p3x > viewport_w_)) continue;
+
+            const float dx = std::max(28.0f * density_, std::fabs(p3x - p0x) * 0.45f);
+            const float p1x = p0x + dx;
+            const float p1y = p0y;
+            const float p2x = p3x - dx;
+            const float p2y = p3y;
+
+            float lx = p0x;
+            float ly = p0y;
+            for (int s = 1; s <= segs; ++s) {
+                const float t = static_cast<float>(s) / static_cast<float>(segs);
+                const float u = 1.0f - t;
+                const float bx = u * u * u * p0x + 3.0f * u * u * t * p1x + 3.0f * u * t * t * p2x + t * t * t * p3x;
+                const float by = u * u * u * p0y + 3.0f * u * u * t * p1y + 3.0f * u * t * t * p2y + t * t * t * p3y;
+                emit_line(lx, ly, bx, by, color_flow, 1u, out.lines);
+                lx = bx;
+                ly = by;
+            }
+        }
+    }
+
+    // Pinned track header column drawn last so slices never bleed under labels.
+    out.rects.push_back(cull::GpuRectInstance{ 0.0f, content_top, header_w_, viewport_h_ - content_top, bg_header, 0u, 0.0f, 0.0f });
+    emit_line(header_w_, 0.0f, header_w_, viewport_h_, line_border, 0u, out.lines);
+    for (const auto& lay : track_layouts_) {
+        const float sy = content_top + lay.y_top - scroll_y_;
+        if (sy + lay.height < content_top || sy > viewport_h_) continue;
+        const auto& tr = view_.tracks[lay.track_index];
+        const auto name = view_.lookup_string(tr.name_offset, tr.name_len);
+        emit_text(atlas, name, 6.0f * density_, sy + 6.0f * density_, header_w_ - 12.0f * density_, glyph_h * 0.9f, text_primary, out.glyphs);
+    }
+
+    // Area selection overlay box.
+    if (area_active_) {
+        const float ax0 = std::min(area_x0_, area_x1_);
+        const float ax1 = std::max(area_x0_, area_x1_);
+        const float ay0 = std::max(content_top, std::min(area_y0_, area_y1_));
+        const float ay1 = std::min(viewport_h_, std::max(area_y0_, area_y1_));
+        out.rects.push_back(cull::GpuRectInstance{ ax0, ay0, std::max(1.0f, ax1 - ax0), std::max(1.0f, ay1 - ay0), color_select, (1u << 2), 0.0f, 1.5f * density_ });
+        emit_line(ax0, content_top, ax0, viewport_h_, color_select_edge, 0u, out.lines);
+        emit_line(ax1, content_top, ax1, viewport_h_, color_select_edge, 0u, out.lines);
+    }
+}
+
+bool TimelineController::has_active_animation() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return flinging_ || focusing_ || area_dragging_;
+}
+
+std::int64_t TimelineController::view_start_ns() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return view_start_ns_;
+}
+
+std::int64_t TimelineController::view_end_ns() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return view_end_ns_;
+}
+
+float TimelineController::scroll_y_px() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return scroll_y_;
+}
+
+std::int32_t TimelineController::view_mode() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return view_mode_;
+}
+
+bool TimelineController::consume_dirty() noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool d = dirty_;
+    dirty_ = false;
+    return d;
+}
+
+void TimelineController::mark_dirty() noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    dirty_ = true;
+}
+
+} // namespace ptbf::timeline

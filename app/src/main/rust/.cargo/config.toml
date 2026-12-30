@@ -1,0 +1,24 @@
+# Enforce Android 16 KB ELF segment alignment (16384 bytes) across both
+# arm64-v8a and x86_64 Rust cdylib outputs and bundled C dependencies (SQLite).
+
+[target.aarch64-linux-android]
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+    "-C", "link-arg=-Wl,-z,common-page-size=16384",
+]
+
+[target.x86_64-linux-android]
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+    "-C", "link-arg=-Wl,-z,common-page-size=16384",
+]
+
+[env]
+# Enable SQLite R-Tree interval indexing, FTS5, and thread safety in bundled libsqlite3-sys.
+LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_FTS5 -DSQLITE_THREADSAFE=1"
+
+# Propagate 16 KB alignment and optimization flags to `cc` / bundled SQLite C compilation.
+CFLAGS_aarch64_linux_android = "-fPIC -O3 -ffunction-sections -fdata-sections -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+LDFLAGS_aarch64_linux_android = "-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+CFLAGS_x86_64_linux_android = "-fPIC -O3 -ffunction-sections -fdata-sections -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+LDFLAGS_x86_64_linux_android = "-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"

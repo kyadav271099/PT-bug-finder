@@ -1,0 +1,933 @@
+//! Panic-safe JNI bridge matching exact FQCN:
+//! `com.perfetto.ptbugfinder.nativebridge.NativeRustBridge`
+//!
+//! Manages a multi-trace handle registry (`i64 -> Arc<TraceHandle>`), background
+//! trace loading threads, RAII `JavaVM` callback attachment for Tokio SSE streams,
+//! and strict `std::panic::catch_unwind` + local-frame cleanup on every entry point.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
+
+use ahash::AHashMap;
+use jni::objects::{GlobalRef, JByteBuffer, JClass, JLongArray, JObject, JString, JValue};
+use jni::sys::{jint, jlong, jstring};
+use jni::{JNIEnv, JavaVM};
+use rusqlite::params;
+use serde::Deserialize;
+
+use crate::ai::{cancel_job, fetch_models_blocking, spawn_ai_analysis, AiAnalysisRequest, StreamSink};
+use crate::analyzer::bug_finder::analyze_trace;
+use crate::db::{open_readonly_at, TraceDatabase};
+use crate::export::{export_to_fd, generate_copy_payload, ExportOptions};
+use crate::flamegraph::build_flamegraph;
+use crate::models::{
+    AnalysisReport, FlamegraphRequest, ParseProgress, PivotRequest, RuntimeMemoryBudget,
+    TraceSummary,
+};
+use crate::parser::{ingest_from_fd, ingest_from_path};
+use crate::query::{compute_pivot, list_presets, list_processes, run_sql};
+use crate::viewport_bridge::export_viewport_into;
+
+static LOGGER_INIT: Once = Once::new();
+static CACHE_DIR: OnceLock<Mutex<PathBuf>> = OnceLock::new();
+static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
+static HANDLES: OnceLock<Mutex<AHashMap<i64, Arc<TraceHandle>>>> = OnceLock::new();
+
+struct TraceHandle {
+    display_name: String,
+    db_path: PathBuf,
+    budget: RuntimeMemoryBudget,
+    progress: Arc<ParseProgress>,
+    meta: Mutex<TraceMeta>,
+}
+
+struct TraceMeta {
+    db: Option<TraceDatabase>,
+    summary: Option<TraceSummary>,
+    last_report: Option<AnalysisReport>,
+    load_error: Option<String>,
+}
+
+fn init_logger() {
+    LOGGER_INIT.call_once(|| {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Info)
+                .with_tag("PTBugFinderRust"),
+        );
+    });
+}
+
+fn cache_dir_store() -> &'static Mutex<PathBuf> {
+    CACHE_DIR.get_or_init(|| Mutex::new(PathBuf::from("/data/local/tmp/ptbugfinder")))
+}
+
+fn handle_map() -> &'static Mutex<AHashMap<i64, Arc<TraceHandle>>> {
+    HANDLES.get_or_init(|| Mutex::new(AHashMap::new()))
+}
+
+fn get_handle(id: i64) -> Result<Arc<TraceHandle>, String> {
+    let guard = handle_map()
+        .lock()
+        .map_err(|_| "Handle registry lock poisoned".to_string())?;
+    guard
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| format!("Trace handle {id} not found"))
+}
+
+fn get_str(env: &mut JNIEnv, s: &JString) -> Result<String, String> {
+    if s.is_null() {
+        return Err("Null JNI string argument".into());
+    }
+    env.get_string(s)
+        .map(|js| js.into())
+        .map_err(|e| format!("Invalid UTF-8 JNI string: {e}"))
+}
+
+fn to_jstring(env: &mut JNIEnv, res: Result<String, String>) -> jstring {
+    let payload = match res {
+        Ok(s) => s,
+        Err(msg) => serde_json::json!({ "error": msg }).to_string(),
+    };
+    match env.new_string(payload) {
+        Ok(js) => js.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn ensure_report(handle: &TraceHandle, target_upid: Option<i64>, t0: Option<i64>, t1: Option<i64>) -> Result<AnalysisReport, String> {
+    let (start_ts, end_ts) = {
+        let m = handle.meta.lock().map_err(|_| "Handle metadata lock poisoned".to_string())?;
+        let s = m.summary.as_ref();
+        (
+            s.map(|x| x.start_ts_ns).unwrap_or(0),
+            s.map(|x| x.end_ts_ns).unwrap_or(0),
+        )
+    };
+    let report = analyze_trace(&handle.db_path, handle.budget, start_ts, end_ts, target_upid, t0, t1)
+        .map_err(|e| e.to_string())?;
+    if target_upid.is_none() && t0.is_none() && t1.is_none() {
+        if let Ok(mut m) = handle.meta.lock() {
+            m.last_report = Some(report.clone());
+        }
+    }
+    Ok(report)
+}
+
+fn spawn_load_job(
+    display_name: String,
+    source: LoadSource,
+) -> Result<i64, String> {
+    let handle_id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let base_cache = cache_dir_store()
+        .lock()
+        .map_err(|_| "Cache dir lock poisoned".to_string())?
+        .clone();
+    let trace_dir = base_cache.join(format!("trace_{handle_id}"));
+    let budget = RuntimeMemoryBudget::detect();
+    let progress = Arc::new(ParseProgress::new(0));
+    progress.stage.store(ParseProgress::STAGE_DETECT, Ordering::Release);
+
+    let db_path = trace_dir.join("pt_active_trace.db");
+    let handle = Arc::new(TraceHandle {
+        display_name,
+        db_path,
+        budget,
+        progress: progress.clone(),
+        meta: Mutex::new(TraceMeta {
+            db: None,
+            summary: None,
+            last_report: None,
+            load_error: None,
+        }),
+    });
+
+    if let Ok(mut map) = handle_map().lock() {
+        map.insert(handle_id, handle.clone());
+    }
+
+    let spawn_res = std::thread::Builder::new()
+        .name(format!("ptbf-load-{handle_id}"))
+        .spawn(move || {
+            let mut db = match TraceDatabase::create_or_reset(&trace_dir, budget) {
+                Ok(d) => d,
+                Err(e) => {
+                    progress.stage.store(ParseProgress::STAGE_ERROR, Ordering::Release);
+                    if let Ok(mut m) = handle.meta.lock() {
+                        m.load_error = Some(e.to_string());
+                    }
+                    return;
+                }
+            };
+
+            let res = match source {
+                LoadSource::Fd(fd) => ingest_from_fd(fd, &mut db, budget, &progress),
+                LoadSource::Path(p) => ingest_from_path(&p, &mut db, budget, &progress),
+            };
+
+            match res {
+                Ok(summary) => {
+                    progress.stage.store(ParseProgress::STAGE_ANALYZE, Ordering::Release);
+                    let report = analyze_trace(
+                        &db.db_path,
+                        budget,
+                        db.start_ts_ns,
+                        db.end_ts_ns,
+                        None,
+                        None,
+                        None,
+                    )
+                    .ok();
+                    if let Ok(mut m) = handle.meta.lock() {
+                        m.summary = Some(summary);
+                        m.last_report = report;
+                        m.db = Some(db);
+                    }
+                    progress.stage.store(ParseProgress::STAGE_DONE, Ordering::Release);
+                }
+                Err(e) => {
+                    progress.stage.store(ParseProgress::STAGE_ERROR, Ordering::Release);
+                    if let Ok(mut m) = handle.meta.lock() {
+                        m.load_error = Some(e.to_string());
+                    }
+                }
+            }
+        });
+
+    if let Err(e) = spawn_res {
+        if let Ok(mut map) = handle_map().lock() {
+            map.remove(&handle_id);
+        }
+        return Err(format!("Failed to spawn loader thread: {e}"));
+    }
+
+    Ok(handle_id)
+}
+
+enum LoadSource {
+    Fd(i32),
+    Path(PathBuf),
+}
+
+struct JniStreamSink {
+    vm: JavaVM,
+    callback: GlobalRef,
+}
+
+impl JniStreamSink {
+    fn invoke_str(&self, method: &str, arg: &str) {
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return;
+        };
+        let _ = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+            let js = env.new_string(arg)?;
+            let _ = env.call_method(
+                self.callback.as_obj(),
+                method,
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&js)],
+            );
+            Ok(())
+        });
+    }
+}
+
+impl StreamSink for JniStreamSink {
+    fn on_chunk(&self, delta: &str) {
+        self.invoke_str("onChunk", delta);
+    }
+
+    fn on_complete(&self, full_response: &str) {
+        self.invoke_str("onComplete", full_response);
+    }
+
+    fn on_error(&self, code: &str, message: &str) {
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return;
+        };
+        let _ = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+            let jc = env.new_string(code)?;
+            let jm = env.new_string(message)?;
+            let _ = env.call_method(
+                self.callback.as_obj(),
+                "onError",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&jc), JValue::Object(&jm)],
+            );
+            Ok(())
+        });
+    }
+}
+
+#[derive(Deserialize)]
+struct ViewportRequest {
+    ts_start_ns: i64,
+    ts_end_ns: i64,
+    #[serde(default = "default_max_slices")]
+    max_slices: usize,
+    #[serde(default)]
+    include_flamegraph: bool,
+}
+
+fn default_max_slices() -> usize {
+    15_000
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeInit(
+    mut env: JNIEnv,
+    _class: JClass,
+    cache_dir: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        init_logger();
+        if let Ok(dir) = get_str(&mut env, &cache_dir) {
+            if let Ok(mut guard) = cache_dir_store().lock() {
+                *guard = PathBuf::from(dir);
+            }
+        }
+        let budget = RuntimeMemoryBudget::detect();
+        log::info!(
+            "PT bug finder Rust engine initialized: page={}B ram={}B",
+            budget.page_size,
+            budget.total_ram_bytes
+        );
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeOnTrimMemory(
+    _env: JNIEnv,
+    _class: JClass,
+    level: jint,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(map) = handle_map().lock() {
+            for handle in map.values() {
+                // Shrink SQLite caches safely without closing or invalidating any handle.
+                if let Ok(m) = handle.meta.lock() {
+                    if let Some(ref db) = m.db {
+                        db.shrink_memory();
+                    }
+                }
+            }
+            log::info!("onTrimMemory({level}): shrunk {} open trace DB caches", map.len());
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeOpenTraceFd(
+    mut env: JNIEnv,
+    _class: JClass,
+    fd: jint,
+    display_name: JString,
+) -> jlong {
+    catch_unwind(AssertUnwindSafe(|| {
+        if fd < 0 {
+            return -1;
+        }
+        let name = get_str(&mut env, &display_name).unwrap_or_else(|_| "trace.perfetto-trace".into());
+        spawn_load_job(name, LoadSource::Fd(fd)).unwrap_or(-2)
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeOpenTracePath(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+    display_name: JString,
+) -> jlong {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(p) = get_str(&mut env, &path) else {
+            return -1;
+        };
+        let name = get_str(&mut env, &display_name).unwrap_or_else(|_| p.clone());
+        spawn_load_job(name, LoadSource::Path(PathBuf::from(p))).unwrap_or(-2)
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeGetLoadProgress(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let handle = get_handle(handle_id)?;
+        let snap = handle.progress.snapshot();
+        let err = handle.meta.lock().ok().and_then(|m| m.load_error.clone());
+        serde_json::to_string(&serde_json::json!({
+            "handle": handle_id,
+            "display_name": handle.display_name,
+            "stage": snap.stage,
+            "total_bytes": snap.total_bytes,
+            "bytes_read": snap.bytes_read,
+            "packets_parsed": snap.packets_parsed,
+            "slices_ingested": snap.slices_ingested,
+            "rss_bytes": snap.rss_bytes,
+            "cancelled": snap.cancelled,
+            "error": err,
+        }))
+        .map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|_| Err("Panic in nativeGetLoadProgress".into()));
+    to_jstring(&mut env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeCloseTrace(
+    _env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut map) = handle_map().lock() {
+            if let Some(handle) = map.remove(&handle_id) {
+                handle.progress.cancel();
+                if let Some(parent) = handle.db_path.parent() {
+                    let _ = std::fs::remove_dir_all(parent);
+                }
+            }
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeGetTraceOverview(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let handle = get_handle(handle_id)?;
+        let (summary, report) = {
+            let m = handle.meta.lock().map_err(|_| "Meta lock poisoned".to_string())?;
+            (m.summary.clone(), m.last_report.clone())
+        };
+        let conn = open_readonly_at(
+            &handle.db_path,
+            handle.budget,
+            summary.as_ref().map(|s| s.start_ts_ns).unwrap_or(0),
+            summary.as_ref().map(|s| s.end_ts_ns).unwrap_or(0),
+        )
+        .map_err(|e| e.to_string())?;
+        let procs: Vec<serde_json::Value> = list_processes(&conn)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(upid, pid, name, slice_count)| {
+                serde_json::json!({ "upid": upid, "pid": pid, "name": name, "slice_count": slice_count })
+            })
+            .collect();
+        let presets: Vec<serde_json::Value> = list_presets()
+            .into_iter()
+            .map(|(id, label)| serde_json::json!({ "id": id, "label": label }))
+            .collect();
+        serde_json::to_string(&serde_json::json!({
+            "display_name": handle.display_name,
+            "summary": summary,
+            "health_score": report.as_ref().map(|r| r.health_score).unwrap_or(100),
+            "processes": procs,
+            "presets": presets,
+        }))
+        .map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|_| Err("Panic in nativeGetTraceOverview".into()));
+    to_jstring(&mut env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeRunBugScan(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+    target_upid: jlong,
+    start_ns: jlong,
+    end_ns: jlong,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let handle = get_handle(handle_id)?;
+        let upid_opt = if target_upid > 0 { Some(target_upid) } else { None };
+        let (t0, t1) = if end_ns > start_ns && start_ns >= 0 {
+            (Some(start_ns), Some(end_ns))
+        } else {
+            (None, None)
+        };
+        let report = ensure_report(&handle, upid_opt, t0, t1)?;
+        serde_json::to_string(&report).map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|_| Err("Panic in nativeRunBugScan".into()));
+    to_jstring(&mut env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeExecuteSql(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+    sql: JString,
+    max_rows: jint,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let handle = get_handle(handle_id)?;
+        let query = get_str(&mut env, &sql)?;
+        let (s0, s1) = handle
+            .meta
+            .lock()
+            .ok()
+            .and_then(|m| m.summary.as_ref().map(|s| (s.start_ts_ns, s.end_ts_ns)))
+            .unwrap_or((0, 0));
+        let conn = open_readonly_at(&handle.db_path, handle.budget, s0, s1).map_err(|e| e.to_string())?;
+        let res = run_sql(&conn, &query, max_rows.max(1) as usize).map_err(|e| e.to_string())?;
+        serde_json::to_string(&res).map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|_| Err("Panic in nativeExecuteSql".into()));
+    to_jstring(&mut env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeRunPivot(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+    config_json: JString,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let handle = get_handle(handle_id)?;
+        let raw = get_str(&mut env, &config_json)?;
+        let req: PivotRequest = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let (s0, s1) = handle
+            .meta
+            .lock()
+            .ok()
+            .and_then(|m| m.summary.as_ref().map(|s| (s.start_ts_ns, s.end_ts_ns)))
+            .unwrap_or((0, 0));
+        let conn = open_readonly_at(&handle.db_path, handle.budget, s0, s1).map_err(|e| e.to_string())?;
+        let rows = compute_pivot(&conn, &req).map_err(|e| e.to_string())?;
+        serde_json::to_string(&rows).map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|_| Err("Panic in nativeRunPivot".into()));
+    to_jstring(&mut env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeBuildFlamegraph(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+    config_json: JString,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let handle = get_handle(handle_id)?;
+        let raw = get_str(&mut env, &config_json)?;
+        let req: FlamegraphRequest = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let (s0, s1) = handle
+            .meta
+            .lock()
+            .ok()
+            .and_then(|m| m.summary.as_ref().map(|s| (s.start_ts_ns, s.end_ts_ns)))
+            .unwrap_or((0, 0));
+        let conn = open_readonly_at(&handle.db_path, handle.budget, s0, s1).map_err(|e| e.to_string())?;
+        let fg = build_flamegraph(&conn, &req).map_err(|e| e.to_string())?;
+        serde_json::to_string(&fg).map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|_| Err("Panic in nativeBuildFlamegraph".into()));
+    to_jstring(&mut env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeGetSliceDetails(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+    slice_id: jlong,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let handle = get_handle(handle_id)?;
+        let conn = open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
+        let (name, cat, ts, dur, self_dur, depth, asid, tname, tid, pname): (
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            i32,
+            Option<i64>,
+            String,
+            i32,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT s.name, s.category, s.ts, s.dur, s.self_dur, s.depth, s.arg_set_id,
+                        COALESCE(t.name, ''), COALESCE(t.tid, 0), COALESCE(p.name, '')
+                 FROM slice s
+                 LEFT JOIN thread t ON t.utid = s.utid
+                 LEFT JOIN process p ON p.upid = s.upid
+                 WHERE s.id = ?1",
+                params![slice_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut args = Vec::new();
+        if let Some(a) = asid {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT key, COALESCE(string_value, CAST(int_value AS TEXT), CAST(real_value AS TEXT), '')
+                 FROM args WHERE arg_set_id = ?1 LIMIT 64",
+            ) {
+                if let Ok(mut rows) = stmt.query(params![a]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let (Ok(k), Ok(v)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
+                            args.push(serde_json::json!({ "key": k, "value": v }));
+                        }
+                    }
+                }
+            }
+        }
+
+        serde_json::to_string(&serde_json::json!({
+            "id": slice_id,
+            "name": name,
+            "category": cat,
+            "ts_ns": ts,
+            "dur_ns": dur,
+            "dur_ms": dur as f64 / 1_000_000.0,
+            "self_dur_ms": self_dur as f64 / 1_000_000.0,
+            "depth": depth,
+            "thread_name": tname,
+            "tid": tid,
+            "process_name": pname,
+            "args": args,
+        }))
+        .map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|_| Err("Panic in nativeGetSliceDetails".into()));
+    to_jstring(&mut env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeGetAreaSelectionSummary(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+    start_ns: jlong,
+    end_ns: jlong,
+    track_ids: JLongArray,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let handle = get_handle(handle_id)?;
+        let mut ids: Vec<i64> = Vec::new();
+        if !track_ids.is_null() {
+            if let Ok(len) = env.get_array_length(&track_ids) {
+                if len > 0 && len < 4000 {
+                    ids.resize(len as usize, 0);
+                    let _ = env.get_long_array_region(&track_ids, 0, &mut ids);
+                }
+            }
+        }
+        let conn = open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
+        let pivot = compute_pivot(
+            &conn,
+            &PivotRequest {
+                group_by: "slice".into(),
+                ts_start: Some(start_ns),
+                ts_end: Some(end_ns),
+                upid: None,
+                track_ids: ids,
+                sort_by: "sum".into(),
+                limit: 50,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        serde_json::to_string(&serde_json::json!({
+            "start_ns": start_ns,
+            "end_ns": end_ns,
+            "span_ms": (end_ns - start_ns).max(0) as f64 / 1_000_000.0,
+            "top_slices": pivot,
+        }))
+        .map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|_| Err("Panic in nativeGetAreaSelectionSummary".into()));
+    to_jstring(&mut env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeSearchTrace(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+    query: JString,
+    limit: jint,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let handle = get_handle(handle_id)?;
+        let q = get_str(&mut env, &query)?;
+        let pattern = format!("%{}%", q.trim());
+        let cap = limit.clamp(1, 500) as i64;
+        let conn = open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
+        let mut hits = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, '')
+                     FROM slice s
+                     LEFT JOIN thread t ON t.utid = s.utid
+                     WHERE s.name LIKE ?1
+                     ORDER BY s.dur DESC LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut rows = stmt.query(params![pattern, cap]).map_err(|e| e.to_string())?;
+            while let Ok(Some(r)) = rows.next() {
+                hits.push(serde_json::json!({
+                    "kind": "slice",
+                    "id": r.get::<_, i64>(0).unwrap_or(0),
+                    "ts_ns": r.get::<_, i64>(1).unwrap_or(0),
+                    "dur_ms": r.get::<_, i64>(2).unwrap_or(0) as f64 / 1_000_000.0,
+                    "label": r.get::<_, String>(3).unwrap_or_default(),
+                    "detail": r.get::<_, String>(4).unwrap_or_default(),
+                }));
+            }
+        }
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, ts, tag, msg FROM android_logs
+                     WHERE msg LIKE ?1 OR tag LIKE ?1
+                     ORDER BY ts ASC LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut rows = stmt.query(params![pattern, cap / 2 + 10]).map_err(|e| e.to_string())?;
+            while let Ok(Some(r)) = rows.next() {
+                hits.push(serde_json::json!({
+                    "kind": "log",
+                    "id": r.get::<_, i64>(0).unwrap_or(0),
+                    "ts_ns": r.get::<_, i64>(1).unwrap_or(0),
+                    "dur_ms": 0.0,
+                    "label": r.get::<_, String>(2).unwrap_or_default(),
+                    "detail": r.get::<_, String>(3).unwrap_or_default(),
+                }));
+            }
+        }
+        serde_json::to_string(&hits).map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|_| Err("Panic in nativeSearchTrace".into()));
+    to_jstring(&mut env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativePopulateViewportBuffer(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+    viewport_json: JString,
+    out_buffer: JByteBuffer,
+) -> jint {
+    catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let Ok(handle) = get_handle(handle_id) else {
+            return -1;
+        };
+        let Ok(raw) = get_str(&mut env, &viewport_json) else {
+            return -2;
+        };
+        let Ok(req) = serde_json::from_str::<ViewportRequest>(&raw) else {
+            return -3;
+        };
+        let ptr = match env.get_direct_buffer_address(&out_buffer) {
+            Ok(p) if !p.is_null() => p,
+            _ => return -4,
+        };
+        let cap = match env.get_direct_buffer_capacity(&out_buffer) {
+            Ok(c) => c,
+            Err(_) => return -4,
+        };
+        // SAFETY: Valid caller-owned DirectByteBuffer slice for the duration of this JNI call.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+        let Ok(conn) = open_readonly_at(&handle.db_path, handle.budget, 0, 0) else {
+            return -5;
+        };
+        let fg = if req.include_flamegraph {
+            build_flamegraph(
+                &conn,
+                &FlamegraphRequest {
+                    source: "slice".into(),
+                    upid: None,
+                    utid: None,
+                    ts_start: Some(req.ts_start_ns),
+                    ts_end: Some(req.ts_end_ns),
+                    search: None,
+                    pivot: None,
+                    max_depth: 64,
+                },
+            )
+            .ok()
+        } else {
+            None
+        };
+        match export_viewport_into(&conn, req.ts_start_ns, req.ts_end_ns, req.max_slices, fg.as_ref(), dst) {
+            Ok(n) => n as i32,
+            Err(crate::models::EngineError::BufferTooSmall { needed, .. }) => -(needed as i32),
+            Err(_) => -6,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeFetchProviderModels(
+    mut env: JNIEnv,
+    _class: JClass,
+    provider_json: JString,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let raw = get_str(&mut env, &provider_json)?;
+        let resp = fetch_models_blocking(&raw);
+        serde_json::to_string(&resp).map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|_| Err("Panic in nativeFetchProviderModels".into()));
+    to_jstring(&mut env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeStartAiAnalysis(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+    request_json: JString,
+    callback: JObject,
+) -> jlong {
+    catch_unwind(AssertUnwindSafe(|| -> jlong {
+        if callback.is_null() {
+            return -1;
+        }
+        let Ok(handle) = get_handle(handle_id) else {
+            return -2;
+        };
+        let Ok(raw) = get_str(&mut env, &request_json) else {
+            return -3;
+        };
+        let Ok(req) = serde_json::from_str::<AiAnalysisRequest>(&raw) else {
+            return -4;
+        };
+        let Ok(vm) = env.get_java_vm() else {
+            return -5;
+        };
+        let Ok(global_cb) = env.new_global_ref(callback) else {
+            return -6;
+        };
+
+        let (summary, report_opt) = match handle.meta.lock() {
+            Ok(m) => (m.summary.clone(), m.last_report.clone()),
+            Err(_) => return -7,
+        };
+        let report = match report_opt {
+            Some(r) => r,
+            None => match ensure_report(&handle, req.focus.target_upid, req.focus.ts_start_ns, req.focus.ts_end_ns) {
+                Ok(r) => r,
+                Err(_) => return -8,
+            },
+        };
+        let s0 = summary.as_ref().map(|s| s.start_ts_ns).unwrap_or(0);
+        let s1 = summary.as_ref().map(|s| s.end_ts_ns).unwrap_or(0);
+        let sink = Arc::new(JniStreamSink {
+            vm,
+            callback: global_cb,
+        });
+        spawn_ai_analysis(
+            handle.db_path.clone(),
+            handle.budget,
+            s0,
+            s1,
+            summary,
+            report,
+            req,
+            sink,
+        )
+        .unwrap_or(-9)
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeCancelAiAnalysis(
+    _env: JNIEnv,
+    _class: JClass,
+    job_id: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        cancel_job(job_id);
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeGenerateCopyPayload(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+    options_json: JString,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let handle = get_handle(handle_id)?;
+        let raw = get_str(&mut env, &options_json)?;
+        let opts: ExportOptions = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let (summary, report_opt) = {
+            let m = handle.meta.lock().map_err(|_| "Meta lock poisoned".to_string())?;
+            (m.summary.clone(), m.last_report.clone())
+        };
+        let report = match report_opt {
+            Some(r) => r,
+            None => ensure_report(&handle, opts.target_upid, None, None)?,
+        };
+        let conn = open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
+        generate_copy_payload(&conn, summary.as_ref(), &report, &opts).map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|_| Err("Panic in nativeGenerateCopyPayload".into()));
+    to_jstring(&mut env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeExportToFd(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+    options_json: JString,
+    out_fd: jint,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let handle = get_handle(handle_id)?;
+        let raw = get_str(&mut env, &options_json)?;
+        let opts: ExportOptions = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let (summary, report_opt) = {
+            let m = handle.meta.lock().map_err(|_| "Meta lock poisoned".to_string())?;
+            (m.summary.clone(), m.last_report.clone())
+        };
+        let report = match report_opt {
+            Some(r) => r,
+            None => ensure_report(&handle, opts.target_upid, None, None)?,
+        };
+        let conn = open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
+        let res = export_to_fd(&conn, summary.as_ref(), &report, &opts, out_fd)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&res).map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|_| Err("Panic in nativeExportToFd".into()));
+    to_jstring(&mut env, out)
+}

@@ -1,0 +1,125 @@
+#ifndef PTBUGFINDER_VK_CONTEXT_HPP
+#define PTBUGFINDER_VK_CONTEXT_HPP
+
+#include "vk_loader.hpp"
+
+#include <android/native_window.h>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace ptbf::vk {
+
+/// Manages Vulkan Instance, Physical/Logical Device, Surface, Swapchain (honoring
+/// `currentTransform` preTransform), persistent VkPipelineCache, dynamic rendering
+/// vs VkRenderPass fallback, and GPU timestamp query pool.
+class VkContext {
+public:
+    VkContext() = default;
+    ~VkContext() noexcept;
+
+    VkContext(const VkContext&) = delete;
+    VkContext& operator=(const VkContext&) = delete;
+
+    /// Initializes instance, device, queue, and persistent pipeline cache.
+    bool init_device(const std::string& cache_dir);
+
+    /// Creates/replaces Android surface & swapchain for `window`.
+    bool attach_surface(ANativeWindow* window);
+
+    /// Destroys swapchain & surface safely (keeps device/pipeline cache warm).
+    void detach_surface() noexcept;
+
+    /// Race-free swapchain recreation on resize / rotation / App Bubble transform change.
+    bool recreate_swapchain(std::uint32_t hint_width, std::uint32_t hint_height);
+
+    /// Persists VkPipelineCache to disk (`vk_pipeline_cache.bin`).
+    void save_pipeline_cache() const;
+
+    /// Shuts down all Vulkan handles cleanly.
+    void shutdown() noexcept;
+
+    /// Finds a memory type matching `type_filter` and `properties`.
+    std::uint32_t find_memory_type(std::uint32_t type_filter, VkMemoryPropertyFlags properties) const noexcept;
+
+    /// Returns 2x2 row-major preTransform rotation matrix matching `current_transform_`.
+    /// Maps logical clip coordinates into rotated swapchain clip space so SurfaceFlinger
+    /// skips extra GPU rotation composition.
+    void get_pretransform_matrix(float out_mat2x2[4]) const noexcept;
+
+    /// Logical viewport dimensions (pre-rotation).
+    void get_logical_extent(float& out_w, float& out_h) const noexcept;
+
+    // Accessors.
+    VulkanLoader& loader() noexcept { return vk_; }
+    const VulkanLoader& loader() const noexcept { return vk_; }
+
+    VkInstance instance() const noexcept { return instance_; }
+    VkPhysicalDevice physical_device() const noexcept { return physical_device_; }
+    VkDevice device() const noexcept { return device_; }
+    VkQueue graphics_queue() const noexcept { return graphics_queue_; }
+    std::uint32_t graphics_queue_family() const noexcept { return graphics_queue_family_; }
+    VkPipelineCache pipeline_cache() const noexcept { return pipeline_cache_; }
+
+    VkSwapchainKHR swapchain() const noexcept { return swapchain_; }
+    VkFormat swapchain_format() const noexcept { return swapchain_format_; }
+    VkExtent2D swapchain_extent() const noexcept { return swapchain_extent_; }
+    VkSurfaceTransformFlagBitsKHR current_transform() const noexcept { return current_transform_; }
+    const std::vector<VkImage>& swapchain_images() const noexcept { return swapchain_images_; }
+    const std::vector<VkImageView>& swapchain_image_views() const noexcept { return swapchain_image_views_; }
+    const std::vector<VkFramebuffer>& framebuffers() const noexcept { return framebuffers_; }
+    VkRenderPass render_pass() const noexcept { return render_pass_; }
+    VkQueryPool timestamp_pool() const noexcept { return timestamp_pool_; }
+    float timestamp_period_ns() const noexcept { return timestamp_period_ns_; }
+
+    bool use_dynamic_rendering() const noexcept { return use_dynamic_rendering_; }
+    bool use_sync2() const noexcept { return use_sync2_; }
+    bool use_host_image_copy() const noexcept { return use_host_image_copy_; }
+    std::uint32_t api_version() const noexcept { return negotiated_version_; }
+    bool has_swapchain() const noexcept { return swapchain_ != VK_NULL_HANDLE; }
+    bool is_device_ready() const noexcept { return device_ != VK_NULL_HANDLE; }
+
+private:
+    bool create_swapchain_internal(std::uint32_t hint_width, std::uint32_t hint_height);
+    void destroy_swapchain_internal() noexcept;
+    bool create_render_pass_fallback();
+    bool create_framebuffers_fallback();
+    void load_pipeline_cache();
+
+    VulkanLoader vk_{};
+    VkInstance instance_ = VK_NULL_HANDLE;
+    VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkQueue graphics_queue_ = VK_NULL_HANDLE;
+    std::uint32_t graphics_queue_family_ = 0;
+    VkPhysicalDeviceMemoryProperties mem_props_{};
+    VkPhysicalDeviceProperties dev_props_{};
+
+    VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+    VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
+    VkFormat swapchain_format_ = VK_FORMAT_B8G8R8A8_UNORM;
+    VkColorSpaceKHR swapchain_color_space_ = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    VkExtent2D swapchain_extent_{};
+    VkSurfaceTransformFlagBitsKHR current_transform_ = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    std::vector<VkImage> swapchain_images_;
+    std::vector<VkImageView> swapchain_image_views_;
+
+    // Classic Vulkan 1.1 fallback objects (created only when dynamic rendering unavailable).
+    VkRenderPass render_pass_ = VK_NULL_HANDLE;
+    std::vector<VkFramebuffer> framebuffers_;
+
+    VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+    std::string pipeline_cache_path_;
+
+    VkQueryPool timestamp_pool_ = VK_NULL_HANDLE;
+    float timestamp_period_ns_ = 0.0f;
+
+    std::uint32_t negotiated_version_ = 0;
+    bool use_dynamic_rendering_ = false;
+    bool use_sync2_ = false;
+    bool use_host_image_copy_ = false;
+};
+
+} // namespace ptbf::vk
+
+#endif // PTBUGFINDER_VK_CONTEXT_HPP

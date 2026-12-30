@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PT bug finder</string>
+    <string name="action_open_trace">Open trace</string>
+    <string name="action_command_palette">Commands</string>
+    <string name="action_copy_export">Copy &amp; Export</string>
+    <string name="action_run_scan">Scan bugs</string>
+    <string name="action_jump_timeline">Jump to Timeline</string>
+    <string name="action_copy_bug">Copy Bug</string>
+    <string name="action_ai_deep_fix">AI Deep Fix</string>
+    <string name="action_ask_ai_slice">Ask AI about this Slice</string>
+    <string name="action_copy_slice_context">Copy Slice Context</string>
+    <string name="action_nl_to_sql">NL → SQL with AI</string>
+    <string name="action_run_sql">Run SQL</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_close">Close</string>
+    <string name="action_share">Share</string>
+    <string name="action_save_device">Save to Device</string>
+    <string name="action_copy_clipboard">Copy</string>
+    <string name="action_grant_local_net">Allow LAN Access</string>
+    <string name="nav_timeline">Timeline</string>
+    <string name="nav_bugs">Bug Finder</string>
+    <string name="nav_sql">SQL &amp; Pivot</string>
+    <string name="nav_flamegraph">Flamegraph</string>
+    <string name="nav_ai">AI Assistant</string>
+    <string name="search_placeholder">Search slices, threads, logs or &gt; command</string>
+    <string name="empty_trace_title">Open a .perfetto-trace</string>
+    <string name="empty_trace_subtitle">Supports .perfetto-trace, .pftrace, .pb, .gz, Chrome JSON, and Systrace HTML via bounded-memory Rust streaming.</string>
+    <string name="local_net_rationale">Android 17 requires Local Network permission to reach LAN Ollama or llama.cpp servers on private IP addresses.</string>
+    <string name="export_sheet_title">Copy &amp; Export</string>
+    <string name="export_sheet_subtitle">Copy clipboard-ready fixes or save/share full reports with explicit URI grants.</string>
+    <string name="native_missing_banner">Rust engine library is not bundled in this build; native parsing, SQL, AI streaming, and export require libptbugfinder_rust.so.</string>
+</resources>

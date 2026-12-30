@@ -1,0 +1,52 @@
+[package]
+name = "ptbugfinder_rust"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Proprietary"
+publish = false
+
+[lib]
+name = "ptbugfinder_rust"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+# Note: SQLite R-Tree (`SQLITE_ENABLE_RTREE`) and FTS5 are enabled for bundled
+# `libsqlite3-sys` via LIBSQLITE3_FLAGS in `.cargo/config.toml` and `build.rs`.
+rusqlite = { version = "0.44", features = ["bundled", "functions", "vtab"] }
+flate2 = "1.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Pure-Rust rustls TLS (zero legacy OpenSSL `.so` linkage).
+reqwest = { version = "0.12.12", default-features = false, features = [
+    "rustls-tls",
+    "http2",
+    "stream",
+    "json",
+    "gzip",
+    "brotli",
+] }
+tokio = { version = "1.53", features = ["rt-multi-thread", "sync", "time", "macros", "io-util"] }
+futures-util = "0.3"
+rayon = "1.12"
+memmap2 = "0.9"
+libc = "0.2"
+thiserror = "2.0"
+ahash = "0.8"
+smallvec = "1.16"
+regex = "1.11"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+log = "0.4"
+android_logger = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1
+debug = true

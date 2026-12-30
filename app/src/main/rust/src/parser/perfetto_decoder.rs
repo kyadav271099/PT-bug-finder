@@ -1,0 +1,2052 @@
+//! Streaming Perfetto protobuf packet decoder supporting InternedData per
+//! `trusted_packet_sequence_id`, CompressedPackets, ftrace, TrackEvent, ProcessTree,
+//! ProcessStats, SysStats, AndroidLogPacket, FrameTimelineEvent, ProfilePacket,
+//! HeapGraph, ClockSnapshot, and TraceStats.
+
+use std::io::Read;
+
+use ahash::AHashMap;
+use flate2::read::ZlibDecoder;
+
+use crate::db::IngestSink;
+use crate::models::{
+    AndroidLogRecord, ArgRecord, BinderTxnRecord, CallstackSampleRecord, CounterRecord,
+    EngineError, EngineResult, FlowRecord, FrameTimelineRecord, HeapGraphObjectRecord,
+    HeapGraphReferenceRecord, ParseProgress, SchedRecord, SliceRecord, ThreadStateKind,
+    ThreadStateRecord,
+};
+use crate::parser::proto_wire::{decode_packed_varints, ProtoReader};
+
+#[derive(Default)]
+struct InternedFrame {
+    func_name_id: u64,
+    mapping_id: u64,
+}
+
+#[derive(Default)]
+struct SequenceInternState {
+    event_categories: AHashMap<u64, String>,
+    event_names: AHashMap<u64, String>,
+    debug_annotation_names: AHashMap<u64, String>,
+    function_names: AHashMap<u64, String>,
+    mapping_paths: AHashMap<u64, String>,
+    frames: AHashMap<u64, InternedFrame>,
+    callstacks: AHashMap<u64, Vec<u64>>,
+}
+
+#[derive(Clone)]
+struct OpenSlice {
+    id: i64,
+    track_id: i64,
+    ts: i64,
+    depth: i32,
+    name_id: u32,
+    category_id: u32,
+    arg_set_id: Option<i64>,
+    parent_id: Option<i64>,
+    utid: Option<i64>,
+    upid: Option<i64>,
+    child_dur_sum: i64,
+}
+
+struct PendingBinder {
+    debug_id: i64,
+    ts: i64,
+    client_utid: i64,
+    client_upid: i64,
+    server_pid: i32,
+    server_tid: i32,
+    code: i32,
+    flags: i32,
+    is_reply: bool,
+}
+
+struct PendingSched {
+    ts: i64,
+    utid: i64,
+    prio: i32,
+}
+
+struct PendingThreadState {
+    ts: i64,
+    state: ThreadStateKind,
+    io_wait: i8,
+    waker_utid: Option<i64>,
+}
+
+struct PendingFrameEvent {
+    ts: i64,
+    pid: i32,
+    layer_name: String,
+    display_frame_token: i64,
+    surface_frame_token: i64,
+    is_expected: bool,
+    is_display_frame: bool,
+    present_type: String,
+    jank_type: i32,
+    on_time_finish: bool,
+    gpu_composition: bool,
+}
+
+#[derive(Default)]
+struct HeapGraphScratch {
+    types: AHashMap<u64, String>,
+    field_names: AHashMap<u64, String>,
+    roots: AHashMap<u64, String>,
+}
+
+#[derive(Default)]
+struct ProfileScratch {
+    strings: AHashMap<u64, String>,
+    frames: AHashMap<u64, u64>,
+    callstacks: AHashMap<u64, Vec<u64>>,
+}
+
+pub struct PerfettoDecoder {
+    intern_by_seq: AHashMap<u32, SequenceInternState>,
+    slice_stacks: AHashMap<i64, Vec<OpenSlice>>,
+    open_flows: AHashMap<i64, i64>,
+    active_sched: AHashMap<i32, PendingSched>,
+    active_state: AHashMap<i64, PendingThreadState>,
+    pending_wakers: AHashMap<i64, i64>,
+    pending_binders: AHashMap<i64, PendingBinder>,
+    pending_frames: AHashMap<i64, PendingFrameEvent>,
+    track_uuid_to_id: AHashMap<u64, i64>,
+    track_uuid_owner: AHashMap<u64, (Option<i64>, Option<i64>)>,
+    heap_scratch: AHashMap<i32, HeapGraphScratch>,
+    profile_scratch: ProfileScratch,
+    clock_offset_ns: i64,
+    pub packets_lost: i64,
+    last_packet_ts: i64,
+}
+
+impl Default for PerfettoDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PerfettoDecoder {
+    pub fn new() -> Self {
+        Self {
+            intern_by_seq: AHashMap::new(),
+            slice_stacks: AHashMap::new(),
+            open_flows: AHashMap::new(),
+            active_sched: AHashMap::new(),
+            active_state: AHashMap::new(),
+            pending_wakers: AHashMap::new(),
+            pending_binders: AHashMap::new(),
+            pending_frames: AHashMap::new(),
+            track_uuid_to_id: AHashMap::new(),
+            track_uuid_owner: AHashMap::new(),
+            heap_scratch: AHashMap::new(),
+            profile_scratch: ProfileScratch::default(),
+            clock_offset_ns: 0,
+            packets_lost: 0,
+            last_packet_ts: 0,
+        }
+    }
+
+    pub fn decode_packet(
+        &mut self,
+        packet_bytes: &[u8],
+        sink: &mut IngestSink<'_>,
+        progress: &ParseProgress,
+    ) -> EngineResult<()> {
+        let mut reader = ProtoReader::new(packet_bytes);
+        let mut packet_ts: Option<i64> = None;
+        let mut seq_id: u32 = 0;
+        let mut seq_flags: u32 = 0;
+
+        let mut ftrace_buf: Option<&[u8]> = None;
+        let mut proc_tree_buf: Option<&[u8]> = None;
+        let mut proc_stats_buf: Option<&[u8]> = None;
+        let mut sys_stats_buf: Option<&[u8]> = None;
+        let mut clock_buf: Option<&[u8]> = None;
+        let mut intern_buf: Option<&[u8]> = None;
+        let mut track_desc_buf: Option<&[u8]> = None;
+        let mut track_ev_buf: Option<&[u8]> = None;
+        let mut log_buf: Option<&[u8]> = None;
+        let mut frame_buf: Option<&[u8]> = None;
+        let mut profile_buf: Option<&[u8]> = None;
+        let mut heap_buf: Option<&[u8]> = None;
+        let mut stats_buf: Option<&[u8]> = None;
+        let mut compressed_buf: Option<&[u8]> = None;
+
+        while let Some(field) = reader.next_field()? {
+            match field.number {
+                1 => ftrace_buf = Some(field.as_bytes()),
+                2 => proc_tree_buf = Some(field.as_bytes()),
+                6 => clock_buf = Some(field.as_bytes()),
+                7 => sys_stats_buf = Some(field.as_bytes()),
+                8 => packet_ts = Some(field.as_i64()),
+                9 => proc_stats_buf = Some(field.as_bytes()),
+                10 => seq_id = field.as_u32(),
+                11 => track_ev_buf = Some(field.as_bytes()),
+                12 => intern_buf = Some(field.as_bytes()),
+                13 => seq_flags = field.as_u32(),
+                35 => stats_buf = Some(field.as_bytes()),
+                37 => profile_buf = Some(field.as_bytes()),
+                39 => log_buf = Some(field.as_bytes()),
+                50 => compressed_buf = Some(field.as_bytes()),
+                56 => heap_buf = Some(field.as_bytes()),
+                60 => track_desc_buf = Some(field.as_bytes()),
+                76 => frame_buf = Some(field.as_bytes()),
+                _ => {}
+            }
+        }
+
+        if let Some(comp) = compressed_buf {
+            return self.decode_compressed_packets(comp, sink, progress);
+        }
+
+        // SEQ_INCREMENTAL_STATE_CLEARED resets sequence intern tables.
+        if (seq_flags & 0x01) != 0 {
+            self.intern_by_seq.remove(&seq_id);
+        }
+
+        if let Some(buf) = intern_buf {
+            self.decode_interned_data(seq_id, buf)?;
+        }
+
+        let ts = packet_ts.unwrap_or(self.last_packet_ts);
+        let adjusted_ts = ts.saturating_add(self.clock_offset_ns);
+        if packet_ts.is_some() {
+            self.last_packet_ts = ts;
+            sink.observe_ts(adjusted_ts);
+        }
+
+        if let Some(buf) = clock_buf {
+            self.decode_clock_snapshot(buf)?;
+        }
+        if let Some(buf) = proc_tree_buf {
+            self.decode_process_tree(buf, sink)?;
+        }
+        if let Some(buf) = proc_stats_buf {
+            self.decode_process_stats(buf, adjusted_ts, sink)?;
+        }
+        if let Some(buf) = sys_stats_buf {
+            self.decode_sys_stats(buf, adjusted_ts, sink)?;
+        }
+        if let Some(buf) = track_desc_buf {
+            self.decode_track_descriptor(buf, sink)?;
+        }
+        if let Some(buf) = track_ev_buf {
+            self.decode_track_event(seq_id, buf, adjusted_ts, sink)?;
+        }
+        if let Some(buf) = ftrace_buf {
+            self.decode_ftrace_bundle(buf, sink)?;
+        }
+        if let Some(buf) = log_buf {
+            self.decode_android_log(buf, sink)?;
+        }
+        if let Some(buf) = frame_buf {
+            self.decode_frame_timeline(buf, adjusted_ts, sink)?;
+        }
+        if let Some(buf) = profile_buf {
+            self.decode_profile_packet(buf, adjusted_ts, sink)?;
+        }
+        if let Some(buf) = heap_buf {
+            self.decode_heap_graph(buf, sink)?;
+        }
+        if let Some(buf) = stats_buf {
+            self.decode_trace_stats(buf)?;
+        }
+
+        let pkt_count = progress
+            .packets_parsed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if pkt_count % 2048 == 0 {
+            sink.flush_if_needed()?;
+        }
+        Ok(())
+    }
+
+    fn decode_compressed_packets(
+        &mut self,
+        compressed: &[u8],
+        sink: &mut IngestSink<'_>,
+        progress: &ParseProgress,
+    ) -> EngineResult<()> {
+        // Bounded inflate cap (64 MiB per compressed bundle) to avoid zip-bomb OOM on Android 17.
+        const MAX_INFLATE_BYTES: u64 = 64 * 1024 * 1024;
+        let mut decoder = ZlibDecoder::new(compressed).take(MAX_INFLATE_BYTES);
+        let mut inflated = Vec::new();
+        decoder.read_to_end(&mut inflated)?;
+
+        let mut reader = ProtoReader::new(&inflated);
+        while let Some(field) = reader.next_field()? {
+            if progress.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            if field.number == 1 {
+                self.decode_packet(field.as_bytes(), sink, progress)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_interned_data(&mut self, seq_id: u32, buf: &[u8]) -> EngineResult<()> {
+        let state = self.intern_by_seq.entry(seq_id).or_default();
+        let mut r = ProtoReader::new(buf);
+        while let Some(field) = r.next_field()? {
+            match field.number {
+                1 => {
+                    let (iid, name) = decode_iid_string(field.as_bytes())?;
+                    if iid != 0 {
+                        state.event_categories.insert(iid, name);
+                    }
+                }
+                2 => {
+                    let (iid, name) = decode_iid_string(field.as_bytes())?;
+                    if iid != 0 {
+                        state.event_names.insert(iid, name);
+                    }
+                }
+                3 => {
+                    let (iid, name) = decode_iid_string(field.as_bytes())?;
+                    if iid != 0 {
+                        state.debug_annotation_names.insert(iid, name);
+                    }
+                }
+                5 => {
+                    let (iid, name) = decode_iid_string(field.as_bytes())?;
+                    if iid != 0 {
+                        state.function_names.insert(iid, name);
+                    }
+                }
+                6 => {
+                    let mut fr = field.reader();
+                    let mut iid = 0u64;
+                    let mut frame = InternedFrame::default();
+                    while let Some(ff) = fr.next_field()? {
+                        match ff.number {
+                            1 => iid = ff.as_u64(),
+                            2 => frame.func_name_id = ff.as_u64(),
+                            3 => frame.mapping_id = ff.as_u64(),
+                            _ => {}
+                        }
+                    }
+                    if iid != 0 {
+                        state.frames.insert(iid, frame);
+                    }
+                }
+                7 => {
+                    let mut cr = field.reader();
+                    let mut iid = 0u64;
+                    let mut frame_ids = Vec::new();
+                    while let Some(cf) = cr.next_field()? {
+                        match cf.number {
+                            1 => iid = cf.as_u64(),
+                            2 => match cf.wire_type {
+                                crate::parser::proto_wire::WireType::LengthDelimited => {
+                                    frame_ids.extend(decode_packed_varints(cf.as_bytes()));
+                                }
+                                _ => frame_ids.push(cf.as_u64()),
+                            },
+                            _ => {}
+                        }
+                    }
+                    if iid != 0 {
+                        state.callstacks.insert(iid, frame_ids);
+                    }
+                }
+                17 => {
+                    let (iid, name) = decode_iid_string(field.as_bytes())?;
+                    if iid != 0 {
+                        state.mapping_paths.insert(iid, name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_clock_snapshot(&mut self, buf: &[u8]) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        let mut boottime: Option<i64> = None;
+        let mut realtime: Option<i64> = None;
+        while let Some(field) = r.next_field()? {
+            if field.number == 1 {
+                let mut cr = field.reader();
+                let mut cid = 0u32;
+                let mut ts = 0i64;
+                while let Some(cf) = cr.next_field()? {
+                    match cf.number {
+                        1 => cid = cf.as_u32(),
+                        2 => ts = cf.as_i64(),
+                        _ => {}
+                    }
+                }
+                if cid == 6 {
+                    boottime = Some(ts);
+                } else if cid == 1 {
+                    realtime = Some(ts);
+                }
+            }
+        }
+        if let (Some(bt), Some(_rt)) = (boottime, realtime) {
+            if self.clock_offset_ns == 0 && bt >= 0 {
+                self.clock_offset_ns = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_process_tree(&mut self, buf: &[u8], sink: &mut IngestSink<'_>) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        while let Some(field) = r.next_field()? {
+            match field.number {
+                1 => {
+                    let mut pr = field.reader();
+                    let mut pid = 0i32;
+                    let mut ppid = 0i32;
+                    let mut uid = 0i32;
+                    let mut cmdline = String::new();
+                    while let Some(pf) = pr.next_field()? {
+                        match pf.number {
+                            1 => pid = pf.as_i32(),
+                            2 => ppid = pf.as_i32(),
+                            3 => {
+                                let part = pf.as_str();
+                                if !part.is_empty() {
+                                    if !cmdline.is_empty() {
+                                        cmdline.push(' ');
+                                    }
+                                    cmdline.push_str(part);
+                                }
+                            }
+                            5 => uid = pf.as_i32(),
+                            _ => {}
+                        }
+                    }
+                    if pid > 0 {
+                        let name = cmdline
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        let upid = sink.ensure_process(pid, &name, &cmdline);
+                        sink.update_process_meta(upid, ppid, uid, &name, &cmdline);
+                    }
+                }
+                2 => {
+                    let mut tr = field.reader();
+                    let mut tid = 0i32;
+                    let mut tgid = 0i32;
+                    let mut name = String::new();
+                    while let Some(tf) = tr.next_field()? {
+                        match tf.number {
+                            1 => tid = tf.as_i32(),
+                            2 => tgid = tf.as_i32(),
+                            3 => name = tf.as_str().to_string(),
+                            _ => {}
+                        }
+                    }
+                    if tid > 0 {
+                        let upid = sink.ensure_process(if tgid > 0 { tgid } else { tid }, "", "");
+                        let utid = sink.ensure_thread(tid, upid, &name);
+                        if !name.is_empty() {
+                            sink.update_thread_name(utid, &name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_process_stats(
+        &mut self,
+        buf: &[u8],
+        ts_ns: i64,
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        while let Some(field) = r.next_field()? {
+            if field.number == 1 {
+                let mut pr = field.reader();
+                let mut pid = 0i32;
+                let mut vm_rss_kb = None;
+                let mut rss_anon_kb = None;
+                let mut rss_file_kb = None;
+                let mut vm_swap_kb = None;
+                let mut oom_score_adj = None;
+                while let Some(pf) = pr.next_field()? {
+                    match pf.number {
+                        1 => pid = pf.as_i32(),
+                        3 => vm_rss_kb = Some(pf.as_i64()),
+                        4 => rss_anon_kb = Some(pf.as_i64()),
+                        5 => rss_file_kb = Some(pf.as_i64()),
+                        7 => vm_swap_kb = Some(pf.as_i64()),
+                        9 => oom_score_adj = Some(pf.as_i64()),
+                        _ => {}
+                    }
+                }
+                if pid <= 0 {
+                    continue;
+                }
+                let upid = sink.ensure_process(pid, "", "");
+                if let Some(v) = vm_rss_kb {
+                    let tid = sink.ensure_counter_track("mem.rss", Some(upid), None, "bytes");
+                    sink.push_counter(CounterRecord {
+                        ts: ts_ns,
+                        track_id: tid,
+                        value: (v * 1024) as f64,
+                        arg_set_id: None,
+                    })?;
+                }
+                if let Some(v) = rss_anon_kb {
+                    let tid = sink.ensure_counter_track("mem.rss.anon", Some(upid), None, "bytes");
+                    sink.push_counter(CounterRecord {
+                        ts: ts_ns,
+                        track_id: tid,
+                        value: (v * 1024) as f64,
+                        arg_set_id: None,
+                    })?;
+                }
+                if let Some(v) = rss_file_kb {
+                    let tid = sink.ensure_counter_track("mem.rss.file", Some(upid), None, "bytes");
+                    sink.push_counter(CounterRecord {
+                        ts: ts_ns,
+                        track_id: tid,
+                        value: (v * 1024) as f64,
+                        arg_set_id: None,
+                    })?;
+                }
+                if let Some(v) = vm_swap_kb {
+                    let tid = sink.ensure_counter_track("mem.swap", Some(upid), None, "bytes");
+                    sink.push_counter(CounterRecord {
+                        ts: ts_ns,
+                        track_id: tid,
+                        value: (v * 1024) as f64,
+                        arg_set_id: None,
+                    })?;
+                }
+                if let Some(v) = oom_score_adj {
+                    let tid = sink.ensure_counter_track("oom_score_adj", Some(upid), None, "");
+                    sink.push_counter(CounterRecord {
+                        ts: ts_ns,
+                        track_id: tid,
+                        value: v as f64,
+                        arg_set_id: None,
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_sys_stats(
+        &mut self,
+        buf: &[u8],
+        ts_ns: i64,
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        while let Some(field) = r.next_field()? {
+            if field.number == 1 {
+                let mut mr = field.reader();
+                let mut key = 0u32;
+                let mut val = 0u64;
+                while let Some(mf) = mr.next_field()? {
+                    match mf.number {
+                        1 => key = mf.as_u32(),
+                        2 => val = mf.as_u64(),
+                        _ => {}
+                    }
+                }
+                let name = match key {
+                    1 => "sys.mem.total",
+                    2 => "sys.mem.free",
+                    3 => "sys.mem.available",
+                    6 => "sys.mem.cached",
+                    16 => "sys.swap.free",
+                    _ => continue,
+                };
+                let tid = sink.ensure_counter_track(name, None, None, "bytes");
+                sink.push_counter(CounterRecord {
+                    ts: ts_ns,
+                    track_id: tid,
+                    value: (val as f64) * 1024.0,
+                    arg_set_id: None,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_track_descriptor(
+        &mut self,
+        buf: &[u8],
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        let mut uuid = 0u64;
+        let mut name = String::new();
+        let mut proc_pid = None;
+        let mut proc_name = String::new();
+        let mut thread_pid = None;
+        let mut thread_tid = None;
+        let mut thread_name = String::new();
+        let mut is_counter = false;
+        let mut unit = String::new();
+
+        while let Some(field) = r.next_field()? {
+            match field.number {
+                1 => uuid = field.as_u64(),
+                2 => name = field.as_str().to_string(),
+                3 => {
+                    let mut pr = field.reader();
+                    while let Some(pf) = pr.next_field()? {
+                        match pf.number {
+                            1 => proc_pid = Some(pf.as_i32()),
+                            6 => proc_name = pf.as_str().to_string(),
+                            _ => {}
+                        }
+                    }
+                }
+                4 => {
+                    let mut tr = field.reader();
+                    while let Some(tf) = tr.next_field()? {
+                        match tf.number {
+                            1 => thread_pid = Some(tf.as_i32()),
+                            2 => thread_tid = Some(tf.as_i32()),
+                            5 => thread_name = tf.as_str().to_string(),
+                            _ => {}
+                        }
+                    }
+                }
+                8 => {
+                    is_counter = true;
+                    let mut cr = field.reader();
+                    while let Some(cf) = cr.next_field()? {
+                        if cf.number == 2 {
+                            unit = cf.as_str().to_string();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if uuid == 0 {
+            return Ok(());
+        }
+
+        let upid = match proc_pid.or(thread_pid) {
+            Some(pid) if pid > 0 => Some(sink.ensure_process(pid, &proc_name, &proc_name)),
+            _ => None,
+        };
+        let utid = match (thread_tid, upid) {
+            (Some(tid), Some(u)) if tid > 0 => Some(sink.ensure_thread(tid, u, &thread_name)),
+            _ => None,
+        };
+
+        let track_id = if is_counter {
+            sink.ensure_counter_track(&name, upid, utid, &unit)
+        } else if let (Some(u_t), Some(u_p)) = (utid, upid) {
+            sink.ensure_thread_track(u_t, u_p, if name.is_empty() { &thread_name } else { &name })
+        } else {
+            sink.ensure_async_track(&name, upid)
+        };
+
+        self.track_uuid_to_id.insert(uuid, track_id);
+        self.track_uuid_owner.insert(uuid, (upid, utid));
+        Ok(())
+    }
+
+    fn decode_track_event(
+        &mut self,
+        seq_id: u32,
+        buf: &[u8],
+        ts_ns: i64,
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        let mut ev_type = 0u32;
+        let mut track_uuid = 0u64;
+        let mut name_raw: Option<String> = None;
+        let mut name_iid: Option<u64> = None;
+        let mut cat_raw: Option<String> = None;
+        let mut cat_iid: Option<u64> = None;
+        let mut counter_i64: Option<i64> = None;
+        let mut counter_f64: Option<f64> = None;
+        let mut flow_ids: Vec<i64> = Vec::new();
+        let mut term_flow_ids: Vec<i64> = Vec::new();
+        let mut args: Vec<(String, String, Option<i64>, Option<f64>, Option<String>)> = Vec::new();
+
+        while let Some(field) = r.next_field()? {
+            match field.number {
+                3 => cat_iid = Some(field.as_u64()),
+                4 => {
+                    let (k, vt, iv, fv, sv) = self.decode_debug_annotation(seq_id, field.as_bytes())?;
+                    if !k.is_empty() {
+                        args.push((k, vt, iv, fv, sv));
+                    }
+                }
+                9 => ev_type = field.as_u32(),
+                10 => name_iid = Some(field.as_u64()),
+                11 => track_uuid = field.as_u64(),
+                22 => {
+                    if cat_raw.is_none() {
+                        cat_raw = Some(field.as_str().to_string());
+                    }
+                }
+                23 => name_raw = Some(field.as_str().to_string()),
+                30 => counter_i64 = Some(field.as_i64()),
+                44 => counter_f64 = Some(field.as_f64()),
+                47 => flow_ids.push(field.as_i64()),
+                48 => term_flow_ids.push(field.as_i64()),
+                _ => {}
+            }
+        }
+
+        let name = name_raw
+            .or_else(|| {
+                name_iid.and_then(|iid| {
+                    self.intern_by_seq
+                        .get(&seq_id)
+                        .and_then(|s| s.event_names.get(&iid).cloned())
+                })
+            })
+            .unwrap_or_default();
+        let cat = cat_raw
+            .or_else(|| {
+                cat_iid.and_then(|iid| {
+                    self.intern_by_seq
+                        .get(&seq_id)
+                        .and_then(|s| s.event_categories.get(&iid).cloned())
+                })
+            })
+            .unwrap_or_default();
+
+        let track_id = self
+            .track_uuid_to_id
+            .get(&track_uuid)
+            .copied()
+            .unwrap_or_else(|| {
+                let id = sink.ensure_async_track(&format!("Track {track_uuid}"), None);
+                self.track_uuid_to_id.insert(track_uuid, id);
+                id
+            });
+        let (upid, utid) = self.track_uuid_owner.get(&track_uuid).copied().unwrap_or((None, None));
+
+        let arg_set_id = if args.is_empty() {
+            None
+        } else {
+            let asid = sink.next_arg_set_id();
+            for (k, vt, iv, fv, sv) in args {
+                sink.push_arg(ArgRecord {
+                    arg_set_id: asid,
+                    key: k,
+                    value_type: vt,
+                    int_value: iv,
+                    real_value: fv,
+                    string_value: sv,
+                })?;
+            }
+            Some(asid)
+        };
+
+        match ev_type {
+            // TYPE_SLICE_BEGIN
+            1 => {
+                let stack = self.slice_stacks.entry(track_id).or_default();
+                let parent_id = stack.last().map(|s| s.id);
+                let depth = stack.len() as i32;
+                let sid = sink.next_slice_id();
+                for fid in flow_ids {
+                    self.open_flows.insert(fid, sid);
+                }
+                for fid in term_flow_ids {
+                    if let Some(src) = self.open_flows.remove(&fid) {
+                        sink.push_flow(FlowRecord {
+                            flow_id: fid,
+                            slice_out: src,
+                            slice_in: sid,
+                        })?;
+                    }
+                }
+                stack.push(OpenSlice {
+                    id: sid,
+                    track_id,
+                    ts: ts_ns,
+                    depth,
+                    name_id: sink.arena.intern(&name),
+                    category_id: sink.arena.intern(&cat),
+                    arg_set_id,
+                    parent_id,
+                    utid,
+                    upid,
+                    child_dur_sum: 0,
+                });
+            }
+            // TYPE_SLICE_END
+            2 => {
+                if let Some(open) = self.slice_stacks.get_mut(&track_id).and_then(|s| s.pop()) {
+                    let dur = (ts_ns - open.ts).max(0);
+                    let self_dur = (dur - open.child_dur_sum).max(0);
+                    if let Some(parent) = self.slice_stacks.get_mut(&track_id).and_then(|s| s.last_mut()) {
+                        parent.child_dur_sum = parent.child_dur_sum.saturating_add(dur);
+                    }
+                    sink.push_slice(SliceRecord {
+                        id: open.id,
+                        track_id: open.track_id,
+                        ts: open.ts,
+                        dur,
+                        depth: open.depth,
+                        name_id: open.name_id,
+                        category_id: open.category_id,
+                        arg_set_id: open.arg_set_id,
+                        parent_id: open.parent_id,
+                        utid: open.utid,
+                        upid: open.upid,
+                        self_dur,
+                    })?;
+                }
+            }
+            // TYPE_INSTANT
+            3 => {
+                let sid = sink.next_slice_id();
+                let depth = self.slice_stacks.get(&track_id).map(|s| s.len() as i32).unwrap_or(0);
+                let parent_id = self.slice_stacks.get(&track_id).and_then(|s| s.last().map(|p| p.id));
+                sink.push_slice(SliceRecord {
+                    id: sid,
+                    track_id,
+                    ts: ts_ns,
+                    dur: 0,
+                    depth,
+                    name_id: sink.arena.intern(&name),
+                    category_id: sink.arena.intern(&cat),
+                    arg_set_id,
+                    parent_id,
+                    utid,
+                    upid,
+                    self_dur: 0,
+                })?;
+            }
+            // TYPE_COUNTER
+            4 => {
+                let val = counter_f64.or_else(|| counter_i64.map(|v| v as f64)).unwrap_or(0.0);
+                sink.push_counter(CounterRecord {
+                    ts: ts_ns,
+                    track_id,
+                    value: val,
+                    arg_set_id,
+                })?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn decode_debug_annotation(
+        &self,
+        seq_id: u32,
+        buf: &[u8],
+    ) -> EngineResult<(String, String, Option<i64>, Option<f64>, Option<String>)> {
+        let mut r = ProtoReader::new(buf);
+        let mut name = String::new();
+        let mut name_iid = 0u64;
+        let mut vtype = String::from("string");
+        let mut int_val = None;
+        let mut real_val = None;
+        let mut str_val = None;
+
+        while let Some(field) = r.next_field()? {
+            match field.number {
+                1 => name_iid = field.as_u64(),
+                2 => {
+                    vtype = String::from("bool");
+                    int_val = Some(if field.as_bool() { 1 } else { 0 });
+                }
+                3 => {
+                    vtype = String::from("uint");
+                    int_val = Some(field.as_i64());
+                }
+                4 => {
+                    vtype = String::from("int");
+                    int_val = Some(field.as_i64());
+                }
+                5 => {
+                    vtype = String::from("real");
+                    real_val = Some(field.as_f64());
+                }
+                6 => {
+                    vtype = String::from("string");
+                    str_val = Some(field.as_str().to_string());
+                }
+                10 => name = field.as_str().to_string(),
+                _ => {}
+            }
+        }
+        if name.is_empty() && name_iid != 0 {
+            if let Some(n) = self
+                .intern_by_seq
+                .get(&seq_id)
+                .and_then(|s| s.debug_annotation_names.get(&name_iid))
+            {
+                name = n.clone();
+            }
+        }
+        Ok((name, vtype, int_val, real_val, str_val))
+    }
+
+    fn decode_ftrace_bundle(&mut self, buf: &[u8], sink: &mut IngestSink<'_>) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        let mut cpu = 0i32;
+        while let Some(field) = r.next_field()? {
+            match field.number {
+                1 => cpu = field.as_i32(),
+                2 => self.decode_ftrace_event(cpu, field.as_bytes(), sink)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_ftrace_event(
+        &mut self,
+        cpu: i32,
+        buf: &[u8],
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        let mut ts_ns = 0i64;
+        let mut pid = 0i32;
+
+        while let Some(field) = r.next_field()? {
+            match field.number {
+                1 => ts_ns = field.as_i64().saturating_add(self.clock_offset_ns),
+                2 => pid = field.as_i32(),
+                3 => {
+                    // print (atrace B/E/C/I/S/F)
+                    let mut pr = field.reader();
+                    while let Some(pf) = pr.next_field()? {
+                        if pf.number == 2 {
+                            sink.observe_ts(ts_ns);
+                            self.decode_atrace_print(pid, ts_ns, pf.as_str(), sink)?;
+                        }
+                    }
+                }
+                4 => {
+                    sink.observe_ts(ts_ns);
+                    self.decode_sched_switch(cpu, ts_ns, field.as_bytes(), sink)?;
+                }
+                6 | 77 => {
+                    // sched_wakeup / sched_waking
+                    sink.observe_ts(ts_ns);
+                    self.decode_sched_waking(pid, ts_ns, field.as_bytes(), sink)?;
+                }
+                11 => {
+                    sink.observe_ts(ts_ns);
+                    let mut cr = field.reader();
+                    let mut freq = 0u64;
+                    let mut target_cpu = cpu;
+                    while let Some(cf) = cr.next_field()? {
+                        match cf.number {
+                            1 => freq = cf.as_u64(),
+                            2 => target_cpu = cf.as_i32(),
+                            _ => {}
+                        }
+                    }
+                    let track_id = sink.ensure_counter_track(
+                        &format!("CPU {target_cpu} Frequency"),
+                        None,
+                        None,
+                        "kHz",
+                    );
+                    sink.push_counter(CounterRecord {
+                        ts: ts_ns,
+                        track_id,
+                        value: freq as f64,
+                        arg_set_id: None,
+                    })?;
+                }
+                61 => {
+                    sink.observe_ts(ts_ns);
+                    self.decode_binder_transaction(pid, ts_ns, field.as_bytes(), sink)?;
+                }
+                62 => {
+                    sink.observe_ts(ts_ns);
+                    self.decode_binder_received(ts_ns, field.as_bytes(), sink)?;
+                }
+                74 => {
+                    sink.observe_ts(ts_ns);
+                    let upid = sink.ensure_process(pid, "", "");
+                    let utid = sink.ensure_thread(pid, upid, "");
+                    let track_id = sink.ensure_thread_track(utid, upid, "");
+                    sink.push_slice(SliceRecord {
+                        id: sink.next_slice_id(),
+                        track_id,
+                        ts: ts_ns,
+                        dur: 0,
+                        depth: 0,
+                        name_id: sink.arena.intern("binder_lock"),
+                        category_id: sink.arena.intern("binder"),
+                        arg_set_id: None,
+                        parent_id: None,
+                        utid: Some(utid),
+                        upid: Some(upid),
+                        self_dur: 0,
+                    })?;
+                }
+                82 => {
+                    // rss_stat
+                    sink.observe_ts(ts_ns);
+                    let mut rr = field.reader();
+                    let mut member = 0i32;
+                    let mut size = 0i64;
+                    while let Some(rf) = rr.next_field()? {
+                        match rf.number {
+                            3 => member = rf.as_i32(),
+                            4 => size = rf.as_i64(),
+                            _ => {}
+                        }
+                    }
+                    let name = match member {
+                        0 => "mem.rss.file",
+                        1 => "mem.rss.anon",
+                        2 => "mem.swap",
+                        3 => "mem.rss.shmem",
+                        _ => "mem.rss.other",
+                    };
+                    let upid = sink.ensure_process(pid, "", "");
+                    let track_id = sink.ensure_counter_track(name, Some(upid), None, "bytes");
+                    sink.push_counter(CounterRecord {
+                        ts: ts_ns,
+                        track_id,
+                        value: size as f64,
+                        arg_set_id: None,
+                    })?;
+                }
+                92 | 93 => {
+                    sink.observe_ts(ts_ns);
+                    let upid = sink.ensure_process(pid, "", "");
+                    let utid = sink.ensure_thread(pid, upid, "");
+                    let track_id = sink.ensure_thread_track(utid, upid, "");
+                    let label = if field.number == 92 {
+                        "mm_vmscan_direct_reclaim_begin"
+                    } else {
+                        "mm_vmscan_direct_reclaim_end"
+                    };
+                    sink.push_slice(SliceRecord {
+                        id: sink.next_slice_id(),
+                        track_id,
+                        ts: ts_ns,
+                        dur: 0,
+                        depth: 0,
+                        name_id: sink.arena.intern(label),
+                        category_id: sink.arena.intern("memory"),
+                        arg_set_id: None,
+                        parent_id: None,
+                        utid: Some(utid),
+                        upid: Some(upid),
+                        self_dur: 0,
+                    })?;
+                }
+                109 => {
+                    // oom_score_adj_update
+                    sink.observe_ts(ts_ns);
+                    let mut or = field.reader();
+                    let mut opid = pid;
+                    let mut score = 0i64;
+                    while let Some(of) = or.next_field()? {
+                        match of.number {
+                            1 => opid = of.as_i32(),
+                            3 => score = of.as_i64(),
+                            _ => {}
+                        }
+                    }
+                    let upid = sink.ensure_process(opid, "", "");
+                    let track_id = sink.ensure_counter_track("oom_score_adj", Some(upid), None, "");
+                    sink.push_counter(CounterRecord {
+                        ts: ts_ns,
+                        track_id,
+                        value: score as f64,
+                        arg_set_id: None,
+                    })?;
+                }
+                152 | 154 => {
+                    // android_fs_dataread_start / datawrite_start
+                    sink.observe_ts(ts_ns);
+                    let mut fr = field.reader();
+                    let mut path = String::new();
+                    let mut bytes = 0i64;
+                    let mut fpid = pid;
+                    while let Some(ff) = fr.next_field()? {
+                        match ff.number {
+                            1 => bytes = ff.as_i64(),
+                            5 => path = ff.as_str().to_string(),
+                            6 => fpid = ff.as_i32(),
+                            _ => {}
+                        }
+                    }
+                    let upid = sink.ensure_process(fpid, "", "");
+                    let utid = sink.ensure_thread(fpid, upid, "");
+                    let track_id = sink.ensure_thread_track(utid, upid, "");
+                    let op = if field.number == 152 { "fs_read" } else { "fs_write" };
+                    let label = if path.is_empty() {
+                        format!("{op} ({bytes}B)")
+                    } else {
+                        format!("{op}: {path} ({bytes}B)")
+                    };
+                    sink.push_slice(SliceRecord {
+                        id: sink.next_slice_id(),
+                        track_id,
+                        ts: ts_ns,
+                        dur: 0,
+                        depth: 0,
+                        name_id: sink.arena.intern(&label),
+                        category_id: sink.arena.intern("io"),
+                        arg_set_id: None,
+                        parent_id: None,
+                        utid: Some(utid),
+                        upid: Some(upid),
+                        self_dur: 0,
+                    })?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_atrace_print(
+        &mut self,
+        tid: i32,
+        ts_ns: i64,
+        raw: &str,
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let trimmed = raw.trim_end_matches('\n');
+        let mut parts = trimmed.split('|');
+        let phase = match parts.next() {
+            Some(p) if !p.is_empty() => p.as_bytes()[0],
+            _ => return Ok(()),
+        };
+        let tgid = parts
+            .next()
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(tid);
+        let upid = sink.ensure_process(tgid, "", "");
+        let utid = sink.ensure_thread(tid, upid, "");
+
+        match phase {
+            b'B' => {
+                let name = parts.next().unwrap_or("");
+                let track_id = sink.ensure_thread_track(utid, upid, "");
+                let stack = self.slice_stacks.entry(track_id).or_default();
+                let parent_id = stack.last().map(|s| s.id);
+                let depth = stack.len() as i32;
+                let sid = sink.next_slice_id();
+                stack.push(OpenSlice {
+                    id: sid,
+                    track_id,
+                    ts: ts_ns,
+                    depth,
+                    name_id: sink.arena.intern(name),
+                    category_id: sink.arena.intern("atrace"),
+                    arg_set_id: None,
+                    parent_id,
+                    utid: Some(utid),
+                    upid: Some(upid),
+                    child_dur_sum: 0,
+                });
+            }
+            b'E' => {
+                let track_id = sink.ensure_thread_track(utid, upid, "");
+                if let Some(open) = self.slice_stacks.get_mut(&track_id).and_then(|s| s.pop()) {
+                    let dur = (ts_ns - open.ts).max(0);
+                    let self_dur = (dur - open.child_dur_sum).max(0);
+                    if let Some(parent) = self
+                        .slice_stacks
+                        .get_mut(&track_id)
+                        .and_then(|s| s.last_mut())
+                    {
+                        parent.child_dur_sum = parent.child_dur_sum.saturating_add(dur);
+                    }
+                    sink.push_slice(SliceRecord {
+                        id: open.id,
+                        track_id: open.track_id,
+                        ts: open.ts,
+                        dur,
+                        depth: open.depth,
+                        name_id: open.name_id,
+                        category_id: open.category_id,
+                        arg_set_id: None,
+                        parent_id: open.parent_id,
+                        utid: open.utid,
+                        upid: open.upid,
+                        self_dur,
+                    })?;
+                }
+            }
+            b'I' => {
+                let name = parts.next().unwrap_or("");
+                let track_id = sink.ensure_thread_track(utid, upid, "");
+                let depth = self.slice_stacks.get(&track_id).map(|s| s.len() as i32).unwrap_or(0);
+                sink.push_slice(SliceRecord {
+                    id: sink.next_slice_id(),
+                    track_id,
+                    ts: ts_ns,
+                    dur: 0,
+                    depth,
+                    name_id: sink.arena.intern(name),
+                    category_id: sink.arena.intern("atrace"),
+                    arg_set_id: None,
+                    parent_id: None,
+                    utid: Some(utid),
+                    upid: Some(upid),
+                    self_dur: 0,
+                })?;
+            }
+            b'C' => {
+                let name = parts.next().unwrap_or("");
+                let val = parts
+                    .next()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let track_id = sink.ensure_counter_track(name, Some(upid), None, "");
+                sink.push_counter(CounterRecord {
+                    ts: ts_ns,
+                    track_id,
+                    value: val,
+                    arg_set_id: None,
+                })?;
+            }
+            b'S' | b'F' => {
+                let name = parts.next().unwrap_or("");
+                let cookie = parts.next().unwrap_or("0");
+                let track_id = sink.ensure_async_track(&format!("{name}#{cookie}"), Some(upid));
+                if phase == b'S' {
+                    let sid = sink.next_slice_id();
+                    self.slice_stacks.entry(track_id).or_default().push(OpenSlice {
+                        id: sid,
+                        track_id,
+                        ts: ts_ns,
+                        depth: 0,
+                        name_id: sink.arena.intern(name),
+                        category_id: sink.arena.intern("async"),
+                        arg_set_id: None,
+                        parent_id: None,
+                        utid: Some(utid),
+                        upid: Some(upid),
+                        child_dur_sum: 0,
+                    });
+                } else if let Some(open) = self.slice_stacks.get_mut(&track_id).and_then(|s| s.pop()) {
+                    let dur = (ts_ns - open.ts).max(0);
+                    sink.push_slice(SliceRecord {
+                        id: open.id,
+                        track_id: open.track_id,
+                        ts: open.ts,
+                        dur,
+                        depth: 0,
+                        name_id: open.name_id,
+                        category_id: open.category_id,
+                        arg_set_id: None,
+                        parent_id: None,
+                        utid: open.utid,
+                        upid: open.upid,
+                        self_dur: dur,
+                    })?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn decode_sched_switch(
+        &mut self,
+        cpu: i32,
+        ts_ns: i64,
+        buf: &[u8],
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        let mut prev_comm = String::new();
+        let mut prev_pid = 0i32;
+        let mut prev_prio = 120i32;
+        let mut prev_state = 0u64;
+        let mut next_comm = String::new();
+        let mut next_pid = 0i32;
+        let mut next_prio = 120i32;
+
+        while let Some(field) = r.next_field()? {
+            match field.number {
+                1 => prev_comm = field.as_str().to_string(),
+                2 => prev_pid = field.as_i32(),
+                3 => prev_prio = field.as_i32(),
+                4 => prev_state = field.as_u64(),
+                5 => next_comm = field.as_str().to_string(),
+                6 => next_pid = field.as_i32(),
+                7 => next_prio = field.as_i32(),
+                _ => {}
+            }
+        }
+
+        let end_kind = ThreadStateKind::from_kernel_prev_state(prev_state);
+        if let Some(prev) = self.active_sched.remove(&cpu) {
+            let dur = (ts_ns - prev.ts).max(0);
+            if dur > 0 {
+                let end_state_id = sink.arena.intern(end_kind.as_str());
+                sink.push_sched(SchedRecord {
+                    ts: prev.ts,
+                    dur,
+                    cpu,
+                    utid: prev.utid,
+                    end_state_id,
+                    prio: prev.prio,
+                })?;
+                sink.push_thread_state(ThreadStateRecord {
+                    ts: prev.ts,
+                    dur,
+                    utid: prev.utid,
+                    cpu,
+                    state: ThreadStateKind::Running,
+                    io_wait: 0,
+                    blocked_function_id: 0,
+                    waker_utid: None,
+                })?;
+            }
+        }
+
+        if prev_pid > 0 {
+            let p_upid = sink.ensure_process(prev_pid, &prev_comm, &prev_comm);
+            let p_utid = sink.ensure_thread(prev_pid, p_upid, &prev_comm);
+            if !prev_comm.is_empty() {
+                sink.update_thread_name(p_utid, &prev_comm);
+            }
+            self.active_state.insert(
+                p_utid,
+                PendingThreadState {
+                    ts: ts_ns,
+                    state: end_kind,
+                    io_wait: if end_kind == ThreadStateKind::UninterruptibleSleep { 1 } else { 0 },
+                    waker_utid: None,
+                },
+            );
+        }
+
+        if next_pid > 0 {
+            let n_upid = sink.ensure_process(next_pid, &next_comm, &next_comm);
+            let n_utid = sink.ensure_thread(next_pid, n_upid, &next_comm);
+            if !next_comm.is_empty() {
+                sink.update_thread_name(n_utid, &next_comm);
+            }
+            if let Some(wait) = self.active_state.remove(&n_utid) {
+                let dur = (ts_ns - wait.ts).max(0);
+                if dur > 0 {
+                    sink.push_thread_state(ThreadStateRecord {
+                        ts: wait.ts,
+                        dur,
+                        utid: n_utid,
+                        cpu,
+                        state: wait.state,
+                        io_wait: wait.io_wait,
+                        blocked_function_id: 0,
+                        waker_utid: wait.waker_utid.or_else(|| self.pending_wakers.remove(&n_utid)),
+                    })?;
+                }
+            }
+            self.active_sched.insert(
+                cpu,
+                PendingSched {
+                    ts: ts_ns,
+                    utid: n_utid,
+                    prio: if next_prio != 0 { next_prio } else { prev_prio },
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn decode_sched_waking(
+        &mut self,
+        waker_pid: i32,
+        ts_ns: i64,
+        buf: &[u8],
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        let mut wakee_pid = 0i32;
+        let mut wakee_comm = String::new();
+        while let Some(field) = r.next_field()? {
+            match field.number {
+                1 => wakee_comm = field.as_str().to_string(),
+                2 => wakee_pid = field.as_i32(),
+                _ => {}
+            }
+        }
+        if wakee_pid > 0 {
+            let w_upid = sink.ensure_process(wakee_pid, &wakee_comm, &wakee_comm);
+            let w_utid = sink.ensure_thread(wakee_pid, w_upid, &wakee_comm);
+            let src_upid = sink.ensure_process(waker_pid, "", "");
+            let src_utid = sink.ensure_thread(waker_pid, src_upid, "");
+            if let Some(prev) = self.active_state.insert(
+                w_utid,
+                PendingThreadState {
+                    ts: ts_ns,
+                    state: ThreadStateKind::Runnable,
+                    io_wait: 0,
+                    waker_utid: Some(src_utid),
+                },
+            ) {
+                let dur = (ts_ns - prev.ts).max(0);
+                if dur > 0 {
+                    sink.push_thread_state(ThreadStateRecord {
+                        ts: prev.ts,
+                        dur,
+                        utid: w_utid,
+                        cpu: -1,
+                        state: prev.state,
+                        io_wait: prev.io_wait,
+                        blocked_function_id: 0,
+                        waker_utid: prev.waker_utid,
+                    })?;
+                }
+            }
+            self.pending_wakers.insert(w_utid, src_utid);
+        }
+        Ok(())
+    }
+
+    fn decode_binder_transaction(
+        &mut self,
+        client_tid: i32,
+        ts_ns: i64,
+        buf: &[u8],
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        let mut debug_id = 0i64;
+        let mut to_proc = 0i32;
+        let mut to_thread = 0i32;
+        let mut is_reply = false;
+        let mut code = 0i32;
+        let mut flags = 0i32;
+        while let Some(field) = r.next_field()? {
+            match field.number {
+                1 => debug_id = field.as_i64(),
+                3 => to_proc = field.as_i32(),
+                4 => to_thread = field.as_i32(),
+                5 => is_reply = field.as_bool(),
+                6 => code = field.as_i32(),
+                7 => flags = field.as_i32(),
+                _ => {}
+            }
+        }
+        let client_upid = sink.ensure_process(client_tid, "", "");
+        let client_utid = sink.ensure_thread(client_tid, client_upid, "");
+        self.pending_binders.insert(
+            debug_id,
+            PendingBinder {
+                debug_id,
+                ts: ts_ns,
+                client_utid,
+                client_upid,
+                server_pid: to_proc,
+                server_tid: to_thread,
+                code,
+                flags,
+                is_reply,
+            },
+        );
+        Ok(())
+    }
+
+    fn decode_binder_received(
+        &mut self,
+        ts_ns: i64,
+        buf: &[u8],
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        let mut debug_id = 0i64;
+        while let Some(field) = r.next_field()? {
+            if field.number == 1 {
+                debug_id = field.as_i64();
+            }
+        }
+        if let Some(b) = self.pending_binders.remove(&debug_id) {
+            let dur = (ts_ns - b.ts).max(0);
+            sink.push_binder_txn(BinderTxnRecord {
+                debug_id: b.debug_id,
+                ts: b.ts,
+                dur,
+                client_utid: b.client_utid,
+                client_upid: b.client_upid,
+                server_pid: b.server_pid,
+                server_tid: b.server_tid,
+                code: b.code,
+                flags: b.flags,
+                is_reply: b.is_reply,
+                interface_name: format!("tx_code_{}", b.code),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn decode_android_log(&mut self, buf: &[u8], sink: &mut IngestSink<'_>) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        while let Some(field) = r.next_field()? {
+            if field.number == 1 {
+                let mut er = field.reader();
+                let mut pid = 0i32;
+                let mut tid = 0i32;
+                let mut ts = 0i64;
+                let mut prio = 4i32;
+                let mut tag = String::new();
+                let mut msg = String::new();
+                while let Some(ef) = er.next_field()? {
+                    match ef.number {
+                        2 => pid = ef.as_i32(),
+                        3 => tid = ef.as_i32(),
+                        4 => ts = ef.as_i64(),
+                        5 => prio = ef.as_i32(),
+                        6 => tag = ef.as_str().to_string(),
+                        7 => msg = ef.as_str().to_string(),
+                        _ => {}
+                    }
+                }
+                let upid = if pid > 0 { Some(sink.ensure_process(pid, "", "")) } else { None };
+                let utid = match (tid > 0, upid) {
+                    (true, Some(u)) => Some(sink.ensure_thread(tid, u, "")),
+                    _ => None,
+                };
+                sink.observe_ts(ts);
+                sink.push_log(AndroidLogRecord {
+                    ts,
+                    upid,
+                    utid,
+                    pid,
+                    tid,
+                    prio,
+                    tag,
+                    msg,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_frame_timeline(
+        &mut self,
+        buf: &[u8],
+        ts_ns: i64,
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        while let Some(field) = r.next_field()? {
+            match field.number {
+                1 | 2 | 3 | 4 => {
+                    let is_expected = field.number == 1 || field.number == 3;
+                    let is_display = field.number == 1 || field.number == 2;
+                    let mut fr = field.reader();
+                    let mut cookie = 0i64;
+                    let mut pid = 0i32;
+                    let mut layer = String::new();
+                    let mut display_token = 0i64;
+                    let mut surface_token = 0i64;
+                    let mut present_type = 0i32;
+                    let mut on_time_finish = true;
+                    let mut gpu_comp = false;
+                    let mut jank_type = 0i32;
+                    while let Some(ff) = fr.next_field()? {
+                        match ff.number {
+                            1 => cookie = ff.as_i64(),
+                            2 => pid = ff.as_i32(),
+                            3 => layer = ff.as_str().to_string(),
+                            4 => {
+                                if is_display {
+                                    display_token = ff.as_i64();
+                                } else {
+                                    surface_token = ff.as_i64();
+                                }
+                            }
+                            5 => {
+                                if is_display {
+                                    present_type = ff.as_i32();
+                                } else {
+                                    display_token = ff.as_i64();
+                                }
+                            }
+                            6 => on_time_finish = ff.as_bool(),
+                            7 => gpu_comp = ff.as_bool(),
+                            8 => jank_type = ff.as_i32(),
+                            _ => {}
+                        }
+                    }
+                    self.pending_frames.insert(
+                        cookie,
+                        PendingFrameEvent {
+                            ts: ts_ns,
+                            pid,
+                            layer_name: layer,
+                            display_frame_token: display_token,
+                            surface_frame_token: surface_token,
+                            is_expected,
+                            is_display_frame: is_display,
+                            present_type: present_type_label(present_type).to_string(),
+                            jank_type,
+                            on_time_finish,
+                            gpu_composition: gpu_comp,
+                        },
+                    );
+                }
+                5 => {
+                    // FrameEnd
+                    let mut fr = field.reader();
+                    let mut cookie = 0i64;
+                    while let Some(ff) = fr.next_field()? {
+                        if ff.number == 1 {
+                            cookie = ff.as_i64();
+                        }
+                    }
+                    if let Some(ev) = self.pending_frames.remove(&cookie) {
+                        let upid = if ev.pid > 0 {
+                            Some(sink.ensure_process(ev.pid, "", ""))
+                        } else {
+                            None
+                        };
+                        let dur = (ts_ns - ev.ts).max(0);
+                        sink.push_frame(FrameTimelineRecord {
+                            ts: ev.ts,
+                            dur,
+                            upid,
+                            pid: ev.pid,
+                            layer_name: ev.layer_name,
+                            display_frame_token: ev.display_frame_token,
+                            surface_frame_token: ev.surface_frame_token,
+                            is_expected: ev.is_expected,
+                            is_display_frame: ev.is_display_frame,
+                            present_type: ev.present_type,
+                            jank_type: ev.jank_type,
+                            jank_label: jank_type_label(ev.jank_type),
+                            on_time_finish: ev.on_time_finish,
+                            gpu_composition: ev.gpu_composition,
+                        })?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_profile_packet(
+        &mut self,
+        buf: &[u8],
+        ts_ns: i64,
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        let mut continued = false;
+        while let Some(field) = r.next_field()? {
+            match field.number {
+                1 => {
+                    let (iid, s) = decode_iid_string(field.as_bytes())?;
+                    self.profile_scratch.strings.insert(iid, s);
+                }
+                3 => {
+                    let mut fr = field.reader();
+                    let mut iid = 0u64;
+                    let mut fn_id = 0u64;
+                    while let Some(ff) = fr.next_field()? {
+                        match ff.number {
+                            1 => iid = ff.as_u64(),
+                            2 => fn_id = ff.as_u64(),
+                            _ => {}
+                        }
+                    }
+                    if iid != 0 {
+                        self.profile_scratch.frames.insert(iid, fn_id);
+                    }
+                }
+                4 => {
+                    let mut cr = field.reader();
+                    let mut iid = 0u64;
+                    let mut fids = Vec::new();
+                    while let Some(cf) = cr.next_field()? {
+                        match cf.number {
+                            1 => iid = cf.as_u64(),
+                            2 => match cf.wire_type {
+                                crate::parser::proto_wire::WireType::LengthDelimited => {
+                                    fids.extend(decode_packed_varints(cf.as_bytes()));
+                                }
+                                _ => fids.push(cf.as_u64()),
+                            },
+                            _ => {}
+                        }
+                    }
+                    if iid != 0 {
+                        self.profile_scratch.callstacks.insert(iid, fids);
+                    }
+                }
+                5 => {
+                    let mut pr = field.reader();
+                    let mut pid = 0i32;
+                    let mut samples: Vec<(u64, i64, i64)> = Vec::new();
+                    while let Some(pf) = pr.next_field()? {
+                        match pf.number {
+                            1 => pid = pf.as_i32(),
+                            3 => {
+                                let mut sr = pf.reader();
+                                let mut cid = 0u64;
+                                let mut alloc = 0i64;
+                                let mut freed = 0i64;
+                                while let Some(sf) = sr.next_field()? {
+                                    match sf.number {
+                                        1 => cid = sf.as_u64(),
+                                        2 => alloc = sf.as_i64(),
+                                        3 => freed = sf.as_i64(),
+                                        _ => {}
+                                    }
+                                }
+                                samples.push((cid, alloc, freed));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if pid > 0 {
+                        let upid = sink.ensure_process(pid, "", "");
+                        for (cid, alloc, freed) in samples {
+                            let net = (alloc - freed).max(alloc.max(0));
+                            let key = self.materialize_profile_callstack(cid);
+                            sink.push_callstack_sample(CallstackSampleRecord {
+                                ts: ts_ns,
+                                upid,
+                                utid: None,
+                                source_type: String::from("heapprofd"),
+                                callstack_key: key,
+                                self_count: 1,
+                                self_bytes: net,
+                            })?;
+                        }
+                    }
+                }
+                6 => continued = field.as_bool(),
+                _ => {}
+            }
+        }
+        if !continued {
+            self.profile_scratch = ProfileScratch::default();
+        }
+        Ok(())
+    }
+
+    fn materialize_profile_callstack(&self, cid: u64) -> String {
+        let frames = match self.profile_scratch.callstacks.get(&cid) {
+            Some(f) => f,
+            None => return format!("callstack_{cid}"),
+        };
+        let mut names = Vec::with_capacity(frames.len());
+        for fid in frames {
+            let fn_id = self.profile_scratch.frames.get(fid).copied().unwrap_or(0);
+            let name = self
+                .profile_scratch
+                .strings
+                .get(&fn_id)
+                .map(|s| s.as_str())
+                .unwrap_or("unknown");
+            names.push(name);
+        }
+        names.join(";")
+    }
+
+    fn decode_heap_graph(&mut self, buf: &[u8], sink: &mut IngestSink<'_>) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        let mut pid = 0i32;
+        let mut continued = false;
+        let mut raw_objects: Vec<&[u8]> = Vec::new();
+        let mut raw_types: Vec<&[u8]> = Vec::new();
+        let mut raw_fields: Vec<&[u8]> = Vec::new();
+        let mut raw_roots: Vec<&[u8]> = Vec::new();
+
+        while let Some(field) = r.next_field()? {
+            match field.number {
+                1 => pid = field.as_i32(),
+                2 => raw_roots.push(field.as_bytes()),
+                4 => raw_fields.push(field.as_bytes()),
+                5 => continued = field.as_bool(),
+                7 => raw_objects.push(field.as_bytes()),
+                9 => raw_types.push(field.as_bytes()),
+                _ => {}
+            }
+        }
+
+        if pid <= 0 {
+            return Ok(());
+        }
+        let upid = sink.ensure_process(pid, "", "");
+        let scratch = self.heap_scratch.entry(pid).or_default();
+
+        for tb in raw_types {
+            let mut tr = ProtoReader::new(tb);
+            let mut id = 0u64;
+            let mut cname = String::new();
+            while let Some(tf) = tr.next_field()? {
+                match tf.number {
+                    1 => id = tf.as_u64(),
+                    2 => cname = tf.as_str().to_string(),
+                    _ => {}
+                }
+            }
+            if id != 0 {
+                scratch.types.insert(id, cname);
+            }
+        }
+        for fb in raw_fields {
+            let (iid, name) = decode_iid_string(fb)?;
+            if iid != 0 {
+                scratch.field_names.insert(iid, name);
+            }
+        }
+        for rb in raw_roots {
+            let mut rr = ProtoReader::new(rb);
+            let mut ids = Vec::new();
+            let mut rtype = 0u32;
+            while let Some(rf) = rr.next_field()? {
+                match rf.number {
+                    1 => match rf.wire_type {
+                        crate::parser::proto_wire::WireType::LengthDelimited => {
+                            ids.extend(decode_packed_varints(rf.as_bytes()));
+                        }
+                        _ => ids.push(rf.as_u64()),
+                    },
+                    2 => rtype = rf.as_u32(),
+                    _ => {}
+                }
+            }
+            let label = heap_root_type_label(rtype).to_string();
+            for oid in ids {
+                scratch.roots.insert(oid, label.clone());
+            }
+        }
+
+        for ob in raw_objects {
+            let mut or = ProtoReader::new(ob);
+            let mut obj_id = 0u64;
+            let mut type_id = 0u64;
+            let mut self_size = 0i64;
+            let mut ref_fields = Vec::new();
+            let mut ref_objs = Vec::new();
+            while let Some(of) = or.next_field()? {
+                match of.number {
+                    1 => obj_id = of.as_u64(),
+                    2 => type_id = of.as_u64(),
+                    3 => self_size = of.as_i64(),
+                    5 => match of.wire_type {
+                        crate::parser::proto_wire::WireType::LengthDelimited => {
+                            ref_fields.extend(decode_packed_varints(of.as_bytes()));
+                        }
+                        _ => ref_fields.push(of.as_u64()),
+                    },
+                    6 => match of.wire_type {
+                        crate::parser::proto_wire::WireType::LengthDelimited => {
+                            ref_objs.extend(decode_packed_varints(of.as_bytes()));
+                        }
+                        _ => ref_objs.push(of.as_u64()),
+                    },
+                    _ => {}
+                }
+            }
+            if obj_id == 0 {
+                continue;
+            }
+            let class_name = scratch
+                .types
+                .get(&type_id)
+                .cloned()
+                .unwrap_or_else(|| format!("class_{type_id}"));
+            let root_type = scratch.roots.get(&obj_id).cloned();
+            sink.push_heap_object(HeapGraphObjectRecord {
+                upid,
+                graph_object_id: obj_id as i64,
+                class_name,
+                self_size,
+                root_type,
+            })?;
+            for (i, target_id) in ref_objs.into_iter().enumerate() {
+                if target_id == 0 {
+                    continue;
+                }
+                let fid = ref_fields.get(i).copied().unwrap_or(0);
+                let fname = scratch
+                    .field_names
+                    .get(&fid)
+                    .map(|s| s.as_str())
+                    .unwrap_or("ref");
+                let fname_id = sink.arena.intern(fname);
+                sink.push_heap_ref(HeapGraphReferenceRecord {
+                    upid,
+                    owner_object_id: obj_id as i64,
+                    owned_object_id: target_id as i64,
+                    field_name_id: fname_id,
+                })?;
+            }
+        }
+
+        if !continued {
+            self.heap_scratch.remove(&pid);
+        }
+        Ok(())
+    }
+
+    fn decode_trace_stats(&mut self, buf: &[u8]) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        while let Some(field) = r.next_field()? {
+            if field.number == 1 {
+                let mut br = field.reader();
+                while let Some(bf) = br.next_field()? {
+                    if bf.number == 10 {
+                        self.packets_lost = self.packets_lost.saturating_add(bf.as_i64());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Close all open slices, sched intervals, and thread states at trace EOF.
+    pub fn finish(&mut self, sink: &mut IngestSink<'_>) -> EngineResult<()> {
+        let end_ts = sink.max_ts.max(sink.min_ts);
+        let stacks = std::mem::take(&mut self.slice_stacks);
+        for (_, mut stack) in stacks {
+            while let Some(open) = stack.pop() {
+                let dur = (end_ts - open.ts).max(0);
+                let self_dur = (dur - open.child_dur_sum).max(0);
+                sink.push_slice(SliceRecord {
+                    id: open.id,
+                    track_id: open.track_id,
+                    ts: open.ts,
+                    dur,
+                    depth: open.depth,
+                    name_id: open.name_id,
+                    category_id: open.category_id,
+                    arg_set_id: open.arg_set_id,
+                    parent_id: open.parent_id,
+                    utid: open.utid,
+                    upid: open.upid,
+                    self_dur,
+                })?;
+            }
+        }
+        let scheds = std::mem::take(&mut self.active_sched);
+        let end_state_id = sink.arena.intern("?");
+        for (cpu, s) in scheds {
+            let dur = (end_ts - s.ts).max(0);
+            if dur > 0 {
+                sink.push_sched(SchedRecord {
+                    ts: s.ts,
+                    dur,
+                    cpu,
+                    utid: s.utid,
+                    end_state_id,
+                    prio: s.prio,
+                })?;
+            }
+        }
+        let states = std::mem::take(&mut self.active_state);
+        for (utid, st) in states {
+            let dur = (end_ts - st.ts).max(0);
+            if dur > 0 {
+                sink.push_thread_state(ThreadStateRecord {
+                    ts: st.ts,
+                    dur,
+                    utid,
+                    cpu: -1,
+                    state: st.state,
+                    io_wait: st.io_wait,
+                    blocked_function_id: 0,
+                    waker_utid: st.waker_utid,
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn decode_iid_string(buf: &[u8]) -> EngineResult<(u64, String)> {
+    let mut r = ProtoReader::new(buf);
+    let mut iid = 0u64;
+    let mut s = String::new();
+    while let Some(field) = r.next_field()? {
+        match field.number {
+            1 => iid = field.as_u64(),
+            2 => s = field.as_str().to_string(),
+            _ => {}
+        }
+    }
+    Ok((iid, s))
+}
+
+fn present_type_label(code: i32) -> &'static str {
+    match code {
+        1 => "ON_TIME",
+        2 => "LATE",
+        3 => "EARLY",
+        4 => "DROPPED",
+        5 => "UNKNOWN",
+        _ => "UNSPECIFIED",
+    }
+}
+
+fn jank_type_label(mask: i32) -> String {
+    if mask == 0 {
+        return String::from("None");
+    }
+    let mut flags = Vec::new();
+    if (mask & 1) != 0 {
+        flags.push("DisplayHAL");
+    }
+    if (mask & 2) != 0 {
+        flags.push("SfCpuDeadlineMissed");
+    }
+    if (mask & 4) != 0 {
+        flags.push("SfGpuDeadlineMissed");
+    }
+    if (mask & 8) != 0 {
+        flags.push("AppDeadlineMissed");
+    }
+    if (mask & 16) != 0 {
+        flags.push("PredictionError");
+    }
+    if (mask & 32) != 0 {
+        flags.push("SurfaceFlingerScheduling");
+    }
+    if (mask & 64) != 0 {
+        flags.push("BufferStuffing");
+    }
+    if (mask & 128) != 0 {
+        flags.push("UnknownJank");
+    }
+    if (mask & 256) != 0 {
+        flags.push("SfStuffing");
+    }
+    if flags.is_empty() {
+        format!("Jank(0x{mask:x})")
+    } else {
+        flags.join("|")
+    }
+}
+
+fn heap_root_type_label(code: u32) -> &'static str {
+    match code {
+        1 => "ROOT_UNKNOWN",
+        2 => "ROOT_JNI_GLOBAL",
+        3 => "ROOT_JNI_LOCAL",
+        4 => "ROOT_JAVA_FRAME",
+        5 => "ROOT_NATIVE_STACK",
+        6 => "ROOT_STICKY_CLASS",
+        7 => "ROOT_THREAD_BLOCK",
+        8 => "ROOT_MONITOR_USED",
+        9 => "ROOT_THREAD_OBJECT",
+        _ => "ROOT_OTHER",
+    }
+}

@@ -1,0 +1,116 @@
+#ifndef PTBUGFINDER_VK_RENDERER_HPP
+#define PTBUGFINDER_VK_RENDERER_HPP
+
+#include "font_atlas.hpp"
+#include "timeline_controller.hpp"
+#include "vk_context.hpp"
+
+#include <array>
+#include <cstdint>
+
+namespace ptbf::vk {
+
+inline constexpr std::uint32_t kMaxFramesInFlight = 3u;
+
+struct PushConstants {
+    float viewport_w;
+    float viewport_h;
+    float pre_col0_x;
+    float pre_col0_y;
+    float pre_col1_x;
+    float pre_col1_y;
+    float time_sec;
+    float density;
+};
+static_assert(sizeof(PushConstants) == 32, "PushConstants must be 32 bytes");
+
+struct MappedSsbo {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    std::size_t capacity_bytes = 0;
+};
+
+struct FrameResources {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkSemaphore image_available = VK_NULL_HANDLE;
+    VkSemaphore render_finished = VK_NULL_HANDLE;
+    VkFence in_flight = VK_NULL_HANDLE;
+    VkDescriptorSet desc_set = VK_NULL_HANDLE;
+    MappedSsbo rect_ssbo{};
+    MappedSsbo line_ssbo{};
+    MappedSsbo glyph_ssbo{};
+    bool query_written = false;
+};
+
+/// Pure Vulkan instanced timeline & flamegraph renderer (< 5 draw calls/frame).
+/// Uses triple-buffered persistently mapped HOST_VISIBLE | HOST_COHERENT SSBOs,
+/// dynamic rendering (1.3/1.4) or VkRenderPass (1.1), and Host Image Copy (1.4)
+/// or staging buffer upload for the embedded SDF glyph atlas.
+class VkRenderer {
+public:
+    VkRenderer(VkContext& ctx, const font::AtlasData& atlas);
+    ~VkRenderer() noexcept;
+
+    VkRenderer(const VkRenderer&) = delete;
+    VkRenderer& operator=(const VkRenderer&) = delete;
+
+    bool init();
+    bool rebuild_pipelines();
+    void shutdown() noexcept;
+
+    /// Uploads geometry and submits one frame. Returns GPU frame duration (ns, or 0 if unavailable).
+    bool render_frame(
+        const timeline::FrameGeometry& geom,
+        float time_sec,
+        float density,
+        std::uint64_t& out_gpu_duration_ns,
+        std::uint32_t& out_draw_calls,
+        bool& out_need_recreate_swapchain
+    );
+
+    /// Trims oversized SSBO buffers on Android memory pressure.
+    void trim_buffers();
+
+private:
+    bool create_command_pool();
+    bool create_atlas_texture();
+    bool upload_atlas_host_copy();
+    bool upload_atlas_staging();
+    bool create_descriptor_layout_and_pool();
+    bool create_frame_resources();
+    bool create_pipeline_layout();
+    bool create_graphics_pipelines();
+    void destroy_pipelines() noexcept;
+    void destroy_ssbo(MappedSsbo& s) noexcept;
+    bool ensure_ssbo_capacity(MappedSsbo& s, std::size_t needed_bytes, VkDescriptorSet ds, std::uint32_t binding);
+    VkShaderModule create_shader_module(const std::uint32_t* words, std::size_t word_count);
+    void transition_image_layout(VkCommandBuffer cmd, VkImage image, VkImageLayout old_l, VkImageLayout new_l,
+                                 VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
+                                 VkAccessFlags src_access, VkAccessFlags dst_access);
+
+    VkContext& ctx_;
+    const font::AtlasData& atlas_;
+
+    VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
+    VkImage atlas_image_ = VK_NULL_HANDLE;
+    VkDeviceMemory atlas_memory_ = VK_NULL_HANDLE;
+    VkImageView atlas_view_ = VK_NULL_HANDLE;
+    VkSampler atlas_sampler_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout desc_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
+
+    VkPipeline pipe_slice_ = VK_NULL_HANDLE;
+    VkPipeline pipe_line_ = VK_NULL_HANDLE;
+    VkPipeline pipe_text_ = VK_NULL_HANDLE;
+
+    std::array<FrameResources, kMaxFramesInFlight> frames_{};
+    std::uint32_t frame_index_ = 0;
+    bool initialized_ = false;
+};
+
+} // namespace ptbf::vk
+
+#endif // PTBUGFINDER_VK_RENDERER_HPP
