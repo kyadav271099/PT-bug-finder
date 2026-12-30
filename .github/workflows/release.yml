@@ -24,7 +24,7 @@ permissions:
 
 env:
   NDK_VERSION: "30.0.16248370"
-  ANDROID_PLATFORM: "android-37"
+  ANDROID_PLATFORM: "android-37.0"
   BUILD_TOOLS_VERSION: "37.0.0"
 
 jobs:
@@ -53,11 +53,16 @@ jobs:
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
-          yes | sdkmanager --licenses >/dev/null || true
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
           sdkmanager \
             "platforms;${ANDROID_PLATFORM}" \
             "build-tools;${BUILD_TOOLS_VERSION}" \
             "ndk;${NDK_VERSION}"
+
+          # Compatibility symlink if any Gradle/AGP tool resolves android-37
+          if [ -d "$SDK_ROOT/platforms/android-37.0" ] && [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
+            ln -s "$SDK_ROOT/platforms/android-37.0" "$SDK_ROOT/platforms/android-37"
+          fi
 
           NDK_DIR="$SDK_ROOT/ndk/${NDK_VERSION}"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
