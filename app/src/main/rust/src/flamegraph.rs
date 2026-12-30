@@ -8,7 +8,6 @@ use crate::models::{EngineResult, FlamegraphNode, FlamegraphRequest, FlamegraphR
 
 struct TreeNode {
     name: String,
-    parent: Option<usize>,
     children: AHashMap<String, usize>,
     cumulative: f64,
     self_val: f64,
@@ -36,7 +35,6 @@ pub fn build_flamegraph(conn: &Connection, req: &FlamegraphRequest) -> EngineRes
 
     let mut arena: Vec<TreeNode> = vec![TreeNode {
         name: String::from("(root)"),
-        parent: None,
         children: AHashMap::new(),
         cumulative: 0.0,
         self_val: 0.0,
@@ -69,7 +67,6 @@ pub fn build_flamegraph(conn: &Connection, req: &FlamegraphRequest) -> EngineRes
                 let idx = arena.len();
                 arena.push(TreeNode {
                     name: frame.clone(),
-                    parent: Some(curr),
                     children: AHashMap::new(),
                     cumulative: 0.0,
                     self_val: 0.0,

@@ -8,7 +8,7 @@ use regex::Regex;
 use serde_json::Value;
 
 #[derive(Default)]
-struct OpenSlice {
+pub(crate) struct OpenSlice {
     track_id: i64,
     ts: i64,
     name_id: u32,

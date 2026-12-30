@@ -25,6 +25,7 @@ use crate::parser::proto_wire::{peek_trace_packet_frame, MAX_PACKET_FRAME_BYTES}
 /// so large `CompressedPackets` (field 50) and `HeapGraph` packets never fail mid-stream.
 const MAX_STREAM_CARRY_BYTES: usize = 64 * 1024 * 1024;
 const PEEK_HEADER_BYTES: usize = 512;
+const MAX_DECOMPRESS_DEPTH: u8 = 4;
 
 /// Rich ingestion telemetry returned to JNI for structured `PTBugFinderRust` logging.
 pub struct IngestOutcome {
@@ -218,7 +219,7 @@ fn probe_fd(file: &File) -> FileProbe {
     }
 }
 
-fn read_peek(reader: &mut impl Read, max_bytes: usize) -> EngineResult<Vec<u8>> {
+fn read_peek(reader: &mut dyn Read, max_bytes: usize) -> EngineResult<Vec<u8>> {
     let mut buf = vec![0u8; max_bytes];
     let mut filled = 0usize;
     while filled < max_bytes {
@@ -309,16 +310,16 @@ fn ingest_file(
             }
             if !used_mmap {
                 ingestion_mode = String::from("stream");
-                let chained: Box<dyn Read> = if probe.seekable && file.seek(SeekFrom::Start(0)).is_ok()
-                {
-                    Box::new(BufReader::with_capacity(256 * 1024, file))
-                } else {
-                    Box::new(BufReader::with_capacity(
-                        256 * 1024,
-                        Cursor::new(head).chain(file),
-                    ))
-                };
-                let stats = stream_perfetto_reader(chained, budget, &mut sink, progress)?;
+                let mut chained: Box<dyn Read> =
+                    if probe.seekable && file.seek(SeekFrom::Start(0)).is_ok() {
+                        Box::new(BufReader::with_capacity(256 * 1024, file))
+                    } else {
+                        Box::new(BufReader::with_capacity(
+                            256 * 1024,
+                            Cursor::new(head).chain(file),
+                        ))
+                    };
+                let stats = stream_perfetto_reader(&mut *chained, budget, &mut sink, progress)?;
                 packets_lost = stats.packets_lost;
                 packets_decoded = stats.packets_decoded;
                 compressed_packets_inflated = stats.compressed_packets_inflated;
@@ -332,10 +333,11 @@ fn ingest_file(
             let gz = MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, chained));
             let res = ingest_decompressed_stream(
                 "gzip",
-                gz,
+                Box::new(gz),
                 budget,
                 &mut sink,
                 progress,
+                1,
             )?;
             format_label = res.format_label;
             packets_lost = res.packets_lost;
@@ -350,10 +352,11 @@ fn ingest_file(
             let zl = ZlibDecoder::new(BufReader::with_capacity(256 * 1024, chained));
             let res = ingest_decompressed_stream(
                 "zlib",
-                zl,
+                Box::new(zl),
                 budget,
                 &mut sink,
                 progress,
+                1,
             )?;
             format_label = res.format_label;
             packets_lost = res.packets_lost;
@@ -480,14 +483,20 @@ struct StreamStats {
     compressed_packets_inflated: u64,
 }
 
-fn ingest_decompressed_stream<R: Read>(
+fn ingest_decompressed_stream(
     wrapper: &str,
-    mut reader: R,
+    mut reader: Box<dyn Read>,
     budget: RuntimeMemoryBudget,
     sink: &mut IngestSink<'_>,
     progress: &ParseProgress,
+    depth: u8,
 ) -> EngineResult<StreamStats> {
-    let inner_head = read_peek(&mut reader, PEEK_HEADER_BYTES)?;
+    if depth > MAX_DECOMPRESS_DEPTH {
+        return Err(EngineError::CorruptTrace(format!(
+            "Nested compression depth exceeded safety limit ({MAX_DECOMPRESS_DEPTH}) at '{wrapper}'"
+        )));
+    }
+    let inner_head = read_peek(&mut *reader, PEEK_HEADER_BYTES)?;
     if inner_head.is_empty() {
         return Err(EngineError::CorruptTrace(format!(
             "{wrapper} stream decompressed to 0 bytes"
@@ -495,21 +504,52 @@ fn ingest_decompressed_stream<R: Read>(
     }
     let inner_fmt = detect_format(&inner_head);
     let label = format!("{wrapper}->{}", inner_fmt.as_str());
-    log::info!("Decompressed {wrapper} header detected inner format={label}");
+    log::info!("Decompressed {wrapper} header detected inner format={label} (depth={depth})");
 
-    // Handle nested gzip/zlib once (e.g. gzipped trace.pftrace.gz).
-    if inner_fmt == TraceFormat::PerfettoGzip && wrapper != "gzip_nested" {
-        let chained = Cursor::new(inner_head).chain(reader);
-        let gz = MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, chained));
-        return ingest_decompressed_stream("gzip_nested", gz, budget, sink, progress);
-    }
-
-    progress
-        .stage
-        .store(ParseProgress::STAGE_INGEST, Ordering::Release);
-    let combined = Cursor::new(inner_head).chain(reader);
+    let mut combined = Cursor::new(inner_head).chain(reader);
     match inner_fmt {
+        TraceFormat::PerfettoGzip => {
+            if depth >= MAX_DECOMPRESS_DEPTH {
+                return Err(EngineError::CorruptTrace(format!(
+                    "Nested gzip compression depth exceeded safety limit ({MAX_DECOMPRESS_DEPTH})"
+                )));
+            }
+            progress
+                .stage
+                .store(ParseProgress::STAGE_DECOMPRESS, Ordering::Release);
+            let gz = MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, combined));
+            ingest_decompressed_stream(
+                "gzip_nested",
+                Box::new(gz),
+                budget,
+                sink,
+                progress,
+                depth.saturating_add(1),
+            )
+        }
+        TraceFormat::PerfettoZlib => {
+            if depth >= MAX_DECOMPRESS_DEPTH {
+                return Err(EngineError::CorruptTrace(format!(
+                    "Nested zlib compression depth exceeded safety limit ({MAX_DECOMPRESS_DEPTH})"
+                )));
+            }
+            progress
+                .stage
+                .store(ParseProgress::STAGE_DECOMPRESS, Ordering::Release);
+            let zl = ZlibDecoder::new(BufReader::with_capacity(256 * 1024, combined));
+            ingest_decompressed_stream(
+                "zlib_nested",
+                Box::new(zl),
+                budget,
+                sink,
+                progress,
+                depth.saturating_add(1),
+            )
+        }
         TraceFormat::SystraceHtml => {
+            progress
+                .stage
+                .store(ParseProgress::STAGE_INGEST, Ordering::Release);
             parse_systrace_or_ftrace(
                 BufReader::with_capacity(256 * 1024, combined),
                 true,
@@ -524,6 +564,9 @@ fn ingest_decompressed_stream<R: Read>(
             })
         }
         TraceFormat::RawFtraceText => {
+            progress
+                .stage
+                .store(ParseProgress::STAGE_INGEST, Ordering::Release);
             parse_systrace_or_ftrace(
                 BufReader::with_capacity(256 * 1024, combined),
                 false,
@@ -538,6 +581,9 @@ fn ingest_decompressed_stream<R: Read>(
             })
         }
         TraceFormat::ChromeTraceJson => {
+            progress
+                .stage
+                .store(ParseProgress::STAGE_INGEST, Ordering::Release);
             let max_json = (budget.total_ram_bytes / 16).min(256 * 1024 * 1024);
             let mut buf = Vec::new();
             combined
@@ -556,18 +602,12 @@ fn ingest_decompressed_stream<R: Read>(
                 compressed_packets_inflated: 0,
             })
         }
-        TraceFormat::PerfettoProtobuf | TraceFormat::Unknown => {
+        TraceFormat::PerfettoProtobuf | TraceFormat::PerfettoZip | TraceFormat::Unknown => {
+            progress
+                .stage
+                .store(ParseProgress::STAGE_INGEST, Ordering::Release);
             // Even when inner magic is non-canonical, attempt Perfetto packet framing.
-            let mut s = stream_perfetto_reader(combined, budget, sink, progress)?;
-            s.format_label = label;
-            Ok(s)
-        }
-        TraceFormat::PerfettoZlib => {
-            let zl = ZlibDecoder::new(BufReader::with_capacity(256 * 1024, combined));
-            ingest_decompressed_stream("zlib_nested", zl, budget, sink, progress)
-        }
-        TraceFormat::PerfettoGzip | TraceFormat::PerfettoZip => {
-            let mut s = stream_perfetto_reader(combined, budget, sink, progress)?;
+            let mut s = stream_perfetto_reader(&mut combined, budget, sink, progress)?;
             s.format_label = label;
             Ok(s)
         }
@@ -720,10 +760,10 @@ fn ingest_zip_archive(
                 probe.st_size
             });
             return match entry.comp_method {
-                0 => ingest_decompressed_stream("zip", bounded, budget, sink, progress),
+                0 => ingest_decompressed_stream("zip", Box::new(bounded), budget, sink, progress, 1),
                 8 => {
                     let inf = DeflateDecoder::new(BufReader::with_capacity(256 * 1024, bounded));
-                    ingest_decompressed_stream("zip", inf, budget, sink, progress)
+                    ingest_decompressed_stream("zip", Box::new(inf), budget, sink, progress, 1)
                 }
                 other => Err(EngineError::CorruptTrace(format!(
                     "Unsupported ZIP compression method {other} for entry '{}'",
@@ -760,13 +800,17 @@ fn ingest_zip_archive(
         Box::new(reader)
     };
     match method {
-        0 => ingest_decompressed_stream("zip", bounded, budget, sink, progress),
+        0 => ingest_decompressed_stream("zip", bounded, budget, sink, progress, 1),
         8 => ingest_decompressed_stream(
             "zip",
-            DeflateDecoder::new(BufReader::with_capacity(256 * 1024, bounded)),
+            Box::new(DeflateDecoder::new(BufReader::with_capacity(
+                256 * 1024,
+                bounded,
+            ))),
             budget,
             sink,
             progress,
+            1,
         ),
         other => Err(EngineError::CorruptTrace(format!(
             "Unsupported ZIP compression method {other} in '{display_name}'"
@@ -943,8 +987,8 @@ fn try_stream_perfetto_mmap(
 }
 
 /// Streams a Perfetto protobuf trace from any `Read` source (SAF pipe, FUSE stream, gzip, zlib, zip).
-fn stream_perfetto_reader<R: Read>(
-    mut reader: R,
+fn stream_perfetto_reader(
+    reader: &mut dyn Read,
     budget: RuntimeMemoryBudget,
     sink: &mut IngestSink<'_>,
     progress: &ParseProgress,
