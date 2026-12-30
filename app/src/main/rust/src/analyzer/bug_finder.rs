@@ -440,6 +440,7 @@ fn detect_jank_compose_and_gpu(
                 "Eliminate expensive Canvas allocations, saveLayer calls, and large synchronous bitmaps inside draw paths.",
             )
         };
+        let evidence_summary = format!("Slice '{name}' took {ms:.2} ms on '{tname}'.");
         out.push(BugFinding {
             id: String::new(),
             severity: sev,
@@ -450,7 +451,7 @@ fn detect_jank_compose_and_gpu(
             thread_name: tname,
             tid,
             slice_id: Some(sid),
-            evidence_summary: format!("Slice '{name}' took {ms:.2} ms on '{tname}'."),
+            evidence_summary,
             root_cause: cause.into(),
             improvement_action: action.into(),
         });

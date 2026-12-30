@@ -164,8 +164,9 @@ pub fn parse_systrace_or_ftrace<R: std::io::BufRead>(
     for (_, mut stack) in stacks {
         while let Some(open) = stack.pop() {
             let dur = (end_ts - open.ts).max(0);
+            let sid = sink.next_slice_id();
             sink.push_slice(SliceRecord {
-                id: sink.next_slice_id(),
+                id: sid,
                 track_id: open.track_id,
                 ts: open.ts,
                 dur,
@@ -238,8 +239,9 @@ pub fn parse_chrome_trace_json(
                 let name_id = sink.arena.intern(name);
                 let cat_id = sink.arena.intern(cat);
                 sink.observe_ts(ts_ns + dur_ns);
+                let sid = sink.next_slice_id();
                 sink.push_slice(SliceRecord {
-                    id: sink.next_slice_id(),
+                    id: sid,
                     track_id,
                     ts: ts_ns,
                     dur: dur_ns.max(0),
@@ -273,8 +275,9 @@ pub fn parse_chrome_trace_json(
             "E" => {
                 if let Some(open) = stacks.get_mut(&utid).and_then(|s| s.pop()) {
                     let dur = (ts_ns - open.ts).max(0);
+                    let sid = sink.next_slice_id();
                     sink.push_slice(SliceRecord {
-                        id: sink.next_slice_id(),
+                        id: sid,
                         track_id: open.track_id,
                         ts: open.ts,
                         dur,
@@ -313,8 +316,9 @@ pub fn parse_chrome_trace_json(
                 let track_id = sink.ensure_thread_track(utid, upid, "");
                 let name_id = sink.arena.intern(name);
                 let cat_id = sink.arena.intern(cat);
+                let sid = sink.next_slice_id();
                 sink.push_slice(SliceRecord {
-                    id: sink.next_slice_id(),
+                    id: sid,
                     track_id,
                     ts: ts_ns,
                     dur: 0,
@@ -403,8 +407,9 @@ pub(crate) fn handle_atrace_line(
             let track_id = sink.ensure_thread_track(utid, upid, thread_name);
             let name_id = sink.arena.intern(name);
             let cat_id = sink.arena.intern("atrace");
+            let sid = sink.next_slice_id();
             sink.push_slice(SliceRecord {
-                id: sink.next_slice_id(),
+                id: sid,
                 track_id,
                 ts: ts_ns,
                 dur: 0,
@@ -452,8 +457,9 @@ pub(crate) fn handle_atrace_line(
                 let key = -(track_id.abs().saturating_add(1));
                 if let Some(open) = stacks.get_mut(&key).and_then(|s| s.pop()) {
                     let dur = (ts_ns - open.ts).max(0);
+                    let sid = sink.next_slice_id();
                     sink.push_slice(SliceRecord {
-                        id: sink.next_slice_id(),
+                        id: sid,
                         track_id: open.track_id,
                         ts: open.ts,
                         dur,

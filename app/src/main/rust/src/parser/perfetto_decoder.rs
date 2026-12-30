@@ -771,13 +771,15 @@ impl PerfettoDecoder {
                         })?;
                     }
                 }
+                let name_id = sink.arena.intern(&name);
+                let category_id = sink.arena.intern(&cat);
                 stack.push(OpenSlice {
                     id: sid,
                     track_id,
                     ts: ts_ns,
                     depth,
-                    name_id: sink.arena.intern(&name),
-                    category_id: sink.arena.intern(&cat),
+                    name_id,
+                    category_id,
                     arg_set_id,
                     parent_id,
                     utid,
@@ -814,14 +816,16 @@ impl PerfettoDecoder {
                 let sid = sink.next_slice_id();
                 let depth = self.slice_stacks.get(&track_id).map(|s| s.len() as i32).unwrap_or(0);
                 let parent_id = self.slice_stacks.get(&track_id).and_then(|s| s.last().map(|p| p.id));
+                let name_id = sink.arena.intern(&name);
+                let category_id = sink.arena.intern(&cat);
                 sink.push_slice(SliceRecord {
                     id: sid,
                     track_id,
                     ts: ts_ns,
                     dur: 0,
                     depth,
-                    name_id: sink.arena.intern(&name),
-                    category_id: sink.arena.intern(&cat),
+                    name_id,
+                    category_id,
                     arg_set_id,
                     parent_id,
                     utid,
@@ -980,14 +984,17 @@ impl PerfettoDecoder {
                     let upid = sink.ensure_process(pid, "", "");
                     let utid = sink.ensure_thread(pid, upid, "");
                     let track_id = sink.ensure_thread_track(utid, upid, "");
+                    let sid = sink.next_slice_id();
+                    let name_id = sink.arena.intern("binder_lock");
+                    let category_id = sink.arena.intern("binder");
                     sink.push_slice(SliceRecord {
-                        id: sink.next_slice_id(),
+                        id: sid,
                         track_id,
                         ts: ts_ns,
                         dur: 0,
                         depth: 0,
-                        name_id: sink.arena.intern("binder_lock"),
-                        category_id: sink.arena.intern("binder"),
+                        name_id,
+                        category_id,
                         arg_set_id: None,
                         parent_id: None,
                         utid: Some(utid),
@@ -1034,14 +1041,17 @@ impl PerfettoDecoder {
                     } else {
                         "mm_vmscan_direct_reclaim_end"
                     };
+                    let sid = sink.next_slice_id();
+                    let name_id = sink.arena.intern(label);
+                    let category_id = sink.arena.intern("memory");
                     sink.push_slice(SliceRecord {
-                        id: sink.next_slice_id(),
+                        id: sid,
                         track_id,
                         ts: ts_ns,
                         dur: 0,
                         depth: 0,
-                        name_id: sink.arena.intern(label),
-                        category_id: sink.arena.intern("memory"),
+                        name_id,
+                        category_id,
                         arg_set_id: None,
                         parent_id: None,
                         utid: Some(utid),
@@ -1095,14 +1105,17 @@ impl PerfettoDecoder {
                     } else {
                         format!("{op}: {path} ({bytes}B)")
                     };
+                    let sid = sink.next_slice_id();
+                    let name_id = sink.arena.intern(&label);
+                    let category_id = sink.arena.intern("io");
                     sink.push_slice(SliceRecord {
-                        id: sink.next_slice_id(),
+                        id: sid,
                         track_id,
                         ts: ts_ns,
                         dur: 0,
                         depth: 0,
-                        name_id: sink.arena.intern(&label),
-                        category_id: sink.arena.intern("io"),
+                        name_id,
+                        category_id,
                         arg_set_id: None,
                         parent_id: None,
                         utid: Some(utid),
@@ -1144,13 +1157,15 @@ impl PerfettoDecoder {
                 let parent_id = stack.last().map(|s| s.id);
                 let depth = stack.len() as i32;
                 let sid = sink.next_slice_id();
+                let name_id = sink.arena.intern(name);
+                let category_id = sink.arena.intern("atrace");
                 stack.push(OpenSlice {
                     id: sid,
                     track_id,
                     ts: ts_ns,
                     depth,
-                    name_id: sink.arena.intern(name),
-                    category_id: sink.arena.intern("atrace"),
+                    name_id,
+                    category_id,
                     arg_set_id: None,
                     parent_id,
                     utid: Some(utid),
@@ -1190,14 +1205,17 @@ impl PerfettoDecoder {
                 let name = parts.next().unwrap_or("");
                 let track_id = sink.ensure_thread_track(utid, upid, "");
                 let depth = self.slice_stacks.get(&track_id).map(|s| s.len() as i32).unwrap_or(0);
+                let sid = sink.next_slice_id();
+                let name_id = sink.arena.intern(name);
+                let category_id = sink.arena.intern("atrace");
                 sink.push_slice(SliceRecord {
-                    id: sink.next_slice_id(),
+                    id: sid,
                     track_id,
                     ts: ts_ns,
                     dur: 0,
                     depth,
-                    name_id: sink.arena.intern(name),
-                    category_id: sink.arena.intern("atrace"),
+                    name_id,
+                    category_id,
                     arg_set_id: None,
                     parent_id: None,
                     utid: Some(utid),
@@ -1225,13 +1243,15 @@ impl PerfettoDecoder {
                 let track_id = sink.ensure_async_track(&format!("{name}#{cookie}"), Some(upid));
                 if phase == b'S' {
                     let sid = sink.next_slice_id();
+                    let name_id = sink.arena.intern(name);
+                    let category_id = sink.arena.intern("async");
                     self.slice_stacks.entry(track_id).or_default().push(OpenSlice {
                         id: sid,
                         track_id,
                         ts: ts_ns,
                         depth: 0,
-                        name_id: sink.arena.intern(name),
-                        category_id: sink.arena.intern("async"),
+                        name_id,
+                        category_id,
                         arg_set_id: None,
                         parent_id: None,
                         utid: Some(utid),

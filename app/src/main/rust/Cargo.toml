@@ -36,7 +36,6 @@ thiserror = "2.0"
 ahash = "0.8"
 smallvec = "1.16"
 regex = "1.11"
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 log = "0.4"
 android_logger = "0.15"
 

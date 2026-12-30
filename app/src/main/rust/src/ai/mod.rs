@@ -158,15 +158,21 @@ pub fn spawn_ai_analysis(
     let (job_id, cancel_flag) = register_job();
 
     rt.spawn(async move {
+        let sys_prompt = system_prompt_for_mode(&req.mode);
+        let is_second_opinion = matches!(req.mode, AnalysisMode::SecondOpinion);
+        let req_budget = req.budget;
+        let req_mode = req.mode;
+        let req_focus = req.focus;
+
         let context_res = tokio::task::spawn_blocking(move || {
             let conn = open_readonly_at(&db_path, budget_cfg, start_ts_ns, end_ts_ns)?;
             build_diagnostic_context(
                 &conn,
                 summary.as_ref(),
                 &report,
-                req.budget,
-                &req.mode,
-                &req.focus,
+                req_budget,
+                &req_mode,
+                &req_focus,
             )
         })
         .await;
@@ -185,9 +191,7 @@ pub fn spawn_ai_analysis(
             }
         };
 
-        let sys_prompt = system_prompt_for_mode(&req.mode);
-
-        if matches!(req.mode, AnalysisMode::SecondOpinion) {
+        if is_second_opinion {
             if let Some(second) = req.secondary_provider {
                 let p1 = req.provider.clone();
                 let c1 = client.clone();
