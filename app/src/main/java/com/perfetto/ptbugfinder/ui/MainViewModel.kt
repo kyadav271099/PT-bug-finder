@@ -3,13 +3,15 @@ package com.perfetto.ptbugfinder.ui
 import android.app.Activity
 import android.app.Application
 import android.content.ClipData
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
-import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.perfetto.ptbugfinder.compat.LocalNetworkPermissionHelper
 import com.perfetto.ptbugfinder.nativebridge.AiStreamCallback
@@ -269,6 +271,7 @@ data class MainUiState(
     val pinMainThreads: Boolean = false,
     val selectedSlice: SliceDetailUi? = null,
     val areaSummaryText: String? = null,
+    val detailsDrawerVisible: Boolean = false,
     val searchQuery: String = "",
     val searchResults: List<SearchHitUi> = emptyList(),
     val isSearchFocused: Boolean = false,
@@ -386,12 +389,13 @@ private data class ViewportRequestSpec(
     val reuploadOnly: Boolean = false,
 )
 
-class MainViewModel(application: Application) : AndroidViewModel(application) {
-
-    // Used strictly for non-UI services (cacheDir, ContentResolver, SharedPreferences, permission checks).
-    // Never passed to WindowManager, Display, ClipboardManager, Toast, or UI metrics.
-    private val appCtx: Context = application.applicationContext
-    private val keyStore = SecureKeyStore(appCtx)
+class MainViewModel(
+    private val cacheDir: File,
+    private val contentResolver: ContentResolver,
+    private val appPackageName: String,
+    private val keyStore: SecureKeyStore,
+    private val shouldRequestLocalNet: (String) -> Boolean,
+) : ViewModel() {
 
     private val _state = MutableStateFlow(MainUiState())
     val state: StateFlow<MainUiState> = _state.asStateFlow()
@@ -403,6 +407,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Strict single-flight conflated viewport pump: ONLY one sequential coroutine ever touches viewportBuffer.
     private val viewportSignalChannel = Channel<ViewportRequestSpec>(Channel.CONFLATED)
     private val viewportBufferMutex = Mutex()
+    private val viewportWindowBounds = LongArray(6)
     private val maxViewportBufferBytes = 8 * 1024 * 1024 // Matches C++20 kMaxViewportBufferBytes (8 MiB)
     private var viewportBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(4 * 1024 * 1024).order(ByteOrder.LITTLE_ENDIAN)
@@ -411,6 +416,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastUploadedBytes: Int = 0
     private var lastUploadedIncludeFlame: Boolean = false
     private var activeTempImportFile: File? = null
+    @Volatile
+    private var viewportWidthPx: Float = 1080f
+    @Volatile
+    private var viewportHeightPx: Float = 1800f
 
     private var loadPollJob: Job? = null
     private var perfPollJob: Job? = null
@@ -580,6 +589,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 loadError = null,
                 selectedSlice = null,
                 areaSummaryText = null,
+                detailsDrawerVisible = false,
                 activeTab = AppTab.TIMELINE,
             )
         }
@@ -646,7 +656,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         var lastError: String? = null
 
         var pfd: ParcelFileDescriptor? = try {
-            appCtx.contentResolver.openFileDescriptor(uri, "r")
+            contentResolver.openFileDescriptor(uri, "r")
         } catch (e: Exception) {
             lastError = "openFileDescriptor failed: ${e.message ?: e::class.java.simpleName}"
             null
@@ -677,11 +687,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         // Virtual provider fallback: stream content URI into an app-private cache temp file.
-        val importsDir = File(appCtx.cacheDir, "imports").apply { mkdirs() }
+        val importsDir = File(cacheDir, "imports").apply { mkdirs() }
         val safeName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80).ifEmpty { "trace.bin" }
         val tempFile = File(importsDir, "import_${System.currentTimeMillis()}_$safeName")
         return try {
-            val stream = appCtx.contentResolver.openInputStream(uri)
+            val stream = contentResolver.openInputStream(uri)
                 ?: return -1L to (lastError ?: "Document provider returned null stream for $displayName")
             stream.use { input ->
                 FileOutputStream(tempFile).use { output ->
@@ -1015,29 +1025,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return
             }
 
-            val range = if (spec.overrideStartNs != null && spec.overrideEndNs != null && spec.overrideEndNs > spec.overrideStartNs) {
-                null
-            } else {
-                NativeRendererBridge.nativeGetViewRange()
+            // Always query live C++20 viewport bounds (startNs, endNs, scrollY, areaSelection, needsRefresh).
+            NativeRendererBridge.nativeGetViewportWindow(viewportWindowBounds)
+            val rawScrollY = java.lang.Float.intBitsToFloat(viewportWindowBounds[2].toInt())
+            val liveScrollY = if (rawScrollY.isFinite() && rawScrollY >= 0f) rawScrollY else 0f
+
+            val traceStart = summary.startTsNs
+            val traceEnd = summary.endTsNs.coerceAtLeast(traceStart + 1_000_000L)
+            val hasOverride = spec.overrideStartNs != null && spec.overrideEndNs != null && spec.overrideEndNs > spec.overrideStartNs
+            val hasNativeRange = viewportWindowBounds[1] > viewportWindowBounds[0]
+
+            val baseStart = when {
+                hasOverride -> spec.overrideStartNs!!
+                hasNativeRange -> viewportWindowBounds[0]
+                else -> traceStart
             }
-            val t0 = when {
-                spec.overrideStartNs != null && spec.overrideEndNs != null && spec.overrideEndNs > spec.overrideStartNs -> spec.overrideStartNs
-                range != null && range.size == 2 && range[1] > range[0] -> range[0]
-                else -> summary.startTsNs
+            val baseEnd = when {
+                hasOverride -> spec.overrideEndNs!!
+                hasNativeRange -> viewportWindowBounds[1]
+                else -> traceEnd
             }
-            val t1 = when {
-                spec.overrideStartNs != null && spec.overrideEndNs != null && spec.overrideEndNs > spec.overrideStartNs -> spec.overrideEndNs
-                range != null && range.size == 2 && range[1] > range[0] -> range[1]
-                else -> summary.endTsNs.coerceAtLeast(t0 + 1_000_000L)
-            }
+
+            // 2.5x horizontal overscan window (+75% each side) clamped to real trace bounds.
+            val baseSpan = (baseEnd.toDouble() - baseStart.toDouble()).coerceAtLeast(1_000_000.0)
+            val halfPad = baseSpan * 0.75
+            val t0 = (baseStart.toDouble() - halfPad).coerceAtLeast(traceStart.toDouble()).toLong()
+            val t1 = (baseEnd.toDouble() + halfPad).coerceAtMost(traceEnd.toDouble()).toLong().coerceAtLeast(t0 + 1_000_000L)
 
             val req = JSONObject()
                 .put("ts_start_ns", t0)
                 .put("ts_end_ns", t1)
                 .put("max_slices", 15000)
                 .put("include_flamegraph", spec.includeFlamegraph)
-                .put("scroll_y", 0.0)
-                .put("viewport_height_px", 2000.0)
+                .put("scroll_y", liveScrollY.toDouble())
+                .put("viewport_height_px", viewportHeightPx.coerceAtLeast(240f).toDouble())
                 .put("track_height_px", 0.0)
                 .apply {
                     if (upid != null) {
@@ -1103,11 +1124,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewportSignalChannel.trySend(
             ViewportRequestSpec(
                 includeFlamegraph = wantFlame,
-                overrideStartNs = st.summary?.startTsNs,
-                overrideEndNs = st.summary?.endTsNs,
                 forceReload = false,
                 reuploadOnly = true,
             )
+        )
+    }
+
+    fun updateViewportSizePx(widthPx: Float, heightPx: Float) {
+        if (widthPx > 1f && widthPx.isFinite()) {
+            viewportWidthPx = widthPx
+        }
+        if (heightPx > 1f && heightPx.isFinite()) {
+            viewportHeightPx = heightPx
+        }
+    }
+
+    fun dismissDetailsDrawer() {
+        _state.update {
+            it.copy(
+                selectedSlice = null,
+                areaSummaryText = null,
+                detailsDrawerVisible = false,
+            )
+        }
+        if (NativeRendererBridge.isLoaded) {
+            // Clear native selection highlight cleanly via out-of-bounds hit test.
+            NativeRendererBridge.nativeHitTest(-1f, -1f)
+        }
+    }
+
+    fun clearSelection() = dismissDetailsDrawer()
+
+    fun resetZoomFitAll() {
+        val summary = _state.value.summary ?: return
+        val minNs = summary.startTsNs
+        val maxNs = summary.endTsNs.coerceAtLeast(minNs + 1_000_000L)
+        if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
+            NativeRendererBridge.nativeFocusRange(minNs, maxNs, -1L)
+        }
+        refreshViewportBuffer(
+            includeFlamegraph = false,
+            overrideStartNs = minNs,
+            overrideEndNs = maxNs,
+            forceReload = true,
         )
     }
 
@@ -1131,12 +1191,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onVulkanHitTest(xPx: Float, yPx: Float) {
         if (!NativeRendererBridge.isLoaded) return
-        val hit = NativeRendererBridge.nativeHitTest(xPx, yPx) ?: return
-        if (hit.size < 4) return
+        val hit = NativeRendererBridge.nativeHitTest(xPx, yPx)
+        if (hit == null || hit.size < 4) {
+            dismissDetailsDrawer()
+            return
+        }
         val itemType = hit[0].toInt()
         val itemId = hit[1]
         if (itemType == 1 && itemId > 0L && _state.value.traceHandle > 0L) {
             loadSliceDetails(itemId)
+        } else if (itemType == 0) {
+            dismissDetailsDrawer()
         }
     }
 
@@ -1172,7 +1237,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         tid = obj.optInt("tid"),
                         processName = obj.optString("process_name"),
                         args = argsList,
-                    )
+                    ),
+                    detailsDrawerVisible = true,
                 )
             }
         }
@@ -1183,7 +1249,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val pad = (durNs.coerceAtLeast(1_000_000L) * 2L)
         val t0 = (tsNs - pad).coerceAtLeast(summary?.startTsNs ?: 0L)
         val t1 = (tsNs + durNs + pad).coerceAtLeast(t0 + 1_000_000L)
-        _state.update { it.copy(activeTab = AppTab.TIMELINE) }
+        _state.update {
+            it.copy(
+                activeTab = AppTab.TIMELINE,
+                selectedSlice = if (sliceId != null && sliceId > 0L) it.selectedSlice else null,
+                detailsDrawerVisible = if (sliceId != null && sliceId > 0L) it.detailsDrawerVisible else false,
+            )
+        }
         if (NativeRendererBridge.isLoaded) {
             NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
             NativeRendererBridge.nativeFocusRange(t0, t1, -1L)
@@ -1377,7 +1449,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 providerModelId = model,
                 providerApiKey = key,
                 discoveredModels = emptyList(),
-                needsLocalNetworkPermission = LocalNetworkPermissionHelper.shouldRequestPermission(appCtx, url),
+                needsLocalNetworkPermission = shouldRequestLocalNet(url),
             )
         }
     }
@@ -1396,14 +1468,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 providerBaseUrl = baseUrl,
                 providerApiKey = apiKey,
                 providerModelId = modelId,
-                needsLocalNetworkPermission = LocalNetworkPermissionHelper.shouldRequestPermission(appCtx, baseUrl),
+                needsLocalNetworkPermission = shouldRequestLocalNet(baseUrl),
             )
         }
     }
 
     fun discoverModels() {
         val st = _state.value
-        if (LocalNetworkPermissionHelper.shouldRequestPermission(appCtx, st.providerBaseUrl)) {
+        if (shouldRequestLocalNet(st.providerBaseUrl)) {
             _state.update { it.copy(needsLocalNetworkPermission = true) }
             return
         }
@@ -1455,7 +1527,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             postStatus("Rust AI engine not bundled")
             return
         }
-        if (LocalNetworkPermissionHelper.shouldRequestPermission(appCtx, st.providerBaseUrl)) {
+        if (shouldRequestLocalNet(st.providerBaseUrl)) {
             _state.update { it.copy(needsLocalNetworkPermission = true) }
             return
         }
@@ -1612,9 +1684,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val opts = buildExportOptionsJson(spec, st.pendingExportDataset)
             val res = withContext(Dispatchers.IO) {
                 var pfd: ParcelFileDescriptor? = runCatching {
-                    appCtx.contentResolver.openFileDescriptor(uri, "wt")
+                    contentResolver.openFileDescriptor(uri, "wt")
                 }.getOrNull() ?: runCatching {
-                    appCtx.contentResolver.openFileDescriptor(uri, "w")
+                    contentResolver.openFileDescriptor(uri, "w")
                 }.getOrNull()
                 if (pfd == null) {
                     return@withContext "Could not open output file"
@@ -1650,7 +1722,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val file = withContext(Dispatchers.IO) {
-                val dir = File(appCtx.cacheDir, "exports").apply { mkdirs() }
+                val dir = File(cacheDir, "exports").apply { mkdirs() }
                 val target = File(dir, suggestedExportFileName(format))
                 var pfd: ParcelFileDescriptor? = runCatching {
                     ParcelFileDescriptor.open(
@@ -1681,7 +1753,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 postStatus("Failed to prepare share file")
                 return@launch
             }
-            val uri = FileProvider.getUriForFile(appCtx, "${appCtx.packageName}.fileprovider", file)
+            val uri = FileProvider.getUriForFile(context.applicationContext, "$appPackageName.fileprovider", file)
             val sendIntent = Intent(Intent.ACTION_SEND).apply {
                 type = format.mimeType
                 putExtra(Intent.EXTRA_STREAM, uri)
@@ -1801,6 +1873,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startPerfHudPolling() {
         perfPollJob = viewModelScope.launch(Dispatchers.Default) {
+            var tick = 0
             while (true) {
                 if (NativeRendererBridge.isLoaded) {
                     val st = _state.value
@@ -1812,34 +1885,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         )
                     }
-                    val arr = NativeRendererBridge.nativeGetPerfStats()
-                    if (arr != null && arr.size >= 12) {
-                        val maj = arr[8].toInt()
-                        val min = arr[9].toInt()
-                        val nextHud = PerfHudUi(
-                            fps = arr[0],
-                            cpuMs = arr[1],
-                            gpuMs = arr[2],
-                            thermalHeadroom = arr[3],
-                            targetHz = arr[4],
-                            drawCalls = arr[5].toInt(),
-                            visibleRects = arr[6].toInt(),
-                            coalescedSlices = arr[7].toInt(),
-                            vkVersion = if (maj > 0) "$maj.$min" else "—",
-                            hostImageCopy = arr[10] > 0.5f,
-                            thermallyThrottled = arr[11] > 0.5f,
-                        )
-                        _state.update { if (it.perfHud == nextHud) it else it.copy(perfHud = nextHud) }
+                    if (tick % 2 == 0) {
+                        val arr = NativeRendererBridge.nativeGetPerfStats()
+                        if (arr != null && arr.size >= 12) {
+                            val maj = arr[8].toInt()
+                            val min = arr[9].toInt()
+                            val nextHud = PerfHudUi(
+                                fps = arr[0],
+                                cpuMs = arr[1],
+                                gpuMs = arr[2],
+                                thermalHeadroom = arr[3],
+                                targetHz = arr[4],
+                                drawCalls = arr[5].toInt(),
+                                visibleRects = arr[6].toInt(),
+                                coalescedSlices = arr[7].toInt(),
+                                vkVersion = if (maj > 0) "$maj.$min" else "—",
+                                hostImageCopy = arr[10] > 0.5f,
+                                thermallyThrottled = arr[11] > 0.5f,
+                            )
+                            _state.update { if (it.perfHud == nextHud) it else it.copy(perfHud = nextHud) }
+                        }
                     }
                 }
-                delay(500L)
+                tick++
+                delay(250L)
             }
         }
     }
 
     private fun resolveDisplayNameOnIo(uri: Uri): String? {
         return runCatching {
-            appCtx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                 if (c.moveToFirst()) c.getString(0) else null
             }
         }.getOrNull() ?: uri.lastPathSegment
@@ -1847,5 +1923,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun postStatus(msg: String) {
         _state.update { it.copy(statusMessage = msg) }
+    }
+
+    companion object {
+        /**
+         * Supplies non-UI Application dependencies (cacheDir, ContentResolver, packageName,
+         * single-key SecureKeyStore, and runtime permission check) without retaining an Application
+         * reference inside a ViewModel subclass.
+         */
+        fun provideFactory(application: Application): ViewModelProvider.Factory {
+            val appCtx = application.applicationContext
+            return object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    require(modelClass.isAssignableFrom(MainViewModel::class.java)) {
+                        "Unknown ViewModel class: ${modelClass.name}"
+                    }
+                    return MainViewModel(
+                        cacheDir = appCtx.cacheDir,
+                        contentResolver = appCtx.contentResolver,
+                        appPackageName = appCtx.packageName,
+                        keyStore = SecureKeyStore(appCtx),
+                        shouldRequestLocalNet = { baseUrl ->
+                            LocalNetworkPermissionHelper.shouldRequestPermission(appCtx, baseUrl)
+                        },
+                    ) as T
+                }
+            }
+        }
     }
 }

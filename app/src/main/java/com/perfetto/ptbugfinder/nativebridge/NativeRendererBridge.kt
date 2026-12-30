@@ -44,6 +44,8 @@ object NativeRendererBridge {
 
     external fun nativeSurfaceDestroyed()
 
+    external fun nativeDetachSurface()
+
     external fun nativeUploadViewportBuffer(directBuffer: ByteBuffer, byteLength: Int): Boolean
 
     external fun nativeSetViewMode(mode: Int)
@@ -55,6 +57,8 @@ object NativeRendererBridge {
     external fun nativeSetInputLocked(locked: Boolean)
 
     external fun nativeOnScroll(dxPx: Float, dyPx: Float)
+
+    external fun nativeOnPan(dxPx: Float, dyPx: Float)
 
     external fun nativeOnPinchZoom(focalXPx: Float, scaleFactor: Float)
 
@@ -69,6 +73,12 @@ object NativeRendererBridge {
 
     /** Returns `[viewStartNs, viewEndNs]`. */
     external fun nativeGetViewRange(): LongArray?
+
+    /**
+     * Fills `outBounds` (length >= 6) with
+     * `[viewStartNs, viewEndNs, floatBits(scrollY), areaStartNs, areaEndNs, needsRefreshFlag]`.
+     */
+    external fun nativeGetViewportWindow(outBounds: LongArray)
 
     /** Returns true only when pan/zoom/scroll leaves the cached 2.5x overscan window. */
     external fun nativeNeedsViewportRefresh(): Boolean

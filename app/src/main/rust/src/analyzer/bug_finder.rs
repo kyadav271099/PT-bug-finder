@@ -18,6 +18,8 @@ struct AnalysisScope {
     upid: Option<i64>,
     ts_start: Option<i64>,
     ts_end: Option<i64>,
+    trace_min_ts: i64,
+    max_valid_dur_ns: i64,
     warning_rss_bytes: u64,
 }
 
@@ -62,10 +64,18 @@ pub fn analyze_trace(
     ts_start: Option<i64>,
     ts_end: Option<i64>,
 ) -> EngineResult<AnalysisReport> {
+    let trace_min_ts = if start_ts_ns > 0 { start_ts_ns } else { 0 };
+    let max_valid_dur_ns = if end_ts_ns > start_ts_ns && start_ts_ns > 0 {
+        (end_ts_ns - start_ts_ns).max(1)
+    } else {
+        86_400_000_000_000
+    };
     let scope = AnalysisScope {
         upid: target_upid,
         ts_start,
         ts_end,
+        trace_min_ts,
+        max_valid_dur_ns,
         warning_rss_bytes: budget.app_warning_rss_bytes,
     };
 
@@ -162,6 +172,15 @@ pub fn analyze_trace(
                     }
                 }
             }
+            if f.thread_name.is_empty() || f.thread_name.starts_with("tid_") {
+                if let Some(u) = f.upid {
+                    if let Some((pid, _, _, _)) = proc_info.get(&u) {
+                        if *pid > 0 && f.tid == *pid {
+                            f.thread_name = String::from("main");
+                        }
+                    }
+                }
+            }
         }
 
         let mut per_app: AHashMap<i64, (usize, usize, usize, usize)> = AHashMap::new();
@@ -212,7 +231,10 @@ pub fn analyze_trace(
             .then_with(|| b.dur_ns.cmp(&a.dur_ns))
     });
 
-    // Assign stable sequential IDs after parallel merge.
+    // Deduplicate repeated identical findings (keep worst instance and note repeat count).
+    findings = dedup_findings(findings);
+
+    // Assign stable sequential IDs after parallel merge & deduplication.
     for (i, f) in findings.iter_mut().enumerate() {
         f.id = format!("PTB-{:04}", i + 1);
     }
@@ -257,7 +279,37 @@ pub fn compute_health_score(crit: usize, high: usize, med: usize, low: usize) ->
     (100.0 - c - h - m - l).round().clamp(0.0, 100.0) as u8
 }
 
-fn build_top_improvements(findings: &[BugFinding]) -> Vec<ImprovementItem> {
+fn finding_dedup_stem(title: &str) -> &str {
+    title.split(" (").next().unwrap_or(title)
+}
+
+fn dedup_findings(sorted: Vec<BugFinding>) -> Vec<BugFinding> {
+    let mut index_by_key: AHashMap<(String, Option<i64>, i32, String), usize> = AHashMap::new();
+    let mut counts: Vec<usize> = Vec::new();
+    let mut out: Vec<BugFinding> = Vec::new();
+    for f in sorted {
+        let stem = finding_dedup_stem(&f.title).to_string();
+        let key = (f.category.clone(), f.upid, f.tid, stem);
+        if let Some(&idx) = index_by_key.get(&key) {
+            counts[idx] += 1;
+        } else {
+            let idx = out.len();
+            index_by_key.insert(key, idx);
+            counts.push(1);
+            out.push(f);
+        }
+    }
+    for (i, c) in counts.into_iter().enumerate() {
+        if c > 1 {
+            out[i]
+                .evidence_summary
+                .push_str(&format!(" ({c} similar occurrences in trace)"));
+        }
+    }
+    out
+}
+
+pub fn build_top_improvements_from_refs(findings: &[&BugFinding]) -> Vec<ImprovementItem> {
     let mut map: AHashMap<String, (Severity, usize, f64, String, String)> = AHashMap::new();
     for f in findings {
         let entry = map.entry(f.category.clone()).or_insert_with(|| {
@@ -304,6 +356,11 @@ fn build_top_improvements(findings: &[BugFinding]) -> Vec<ImprovementItem> {
     items
 }
 
+fn build_top_improvements(findings: &[BugFinding]) -> Vec<ImprovementItem> {
+    let refs: Vec<&BugFinding> = findings.iter().collect();
+    build_top_improvements_from_refs(&refs)
+}
+
 /// 1. ANRs & Main-Thread Stalls (8.3ms / 16.6ms / 100ms / 500ms / 5000ms) with wait attribution.
 fn detect_anrs_and_main_thread_stalls(
     conn: &Connection,
@@ -317,12 +374,15 @@ fn detect_anrs_and_main_thread_stalls(
         format!("AND {}", f.replace("ts.upid", "t.upid"))
     };
 
+    let max_dur = scope.max_valid_dur_ns;
+    let min_ts = scope.trace_min_ts;
     let sql = format!(
         "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, t.name, t.tid, t.utid, p.name, t.upid, COALESCE(p.package_name, '')
          FROM thread_state ts
          JOIN thread t ON t.utid = ts.utid
          LEFT JOIN process p ON p.upid = t.upid
-         WHERE t.is_main_thread = 1 AND ts.state != 'Running' AND ts.dur >= 8300000 {extra}
+         WHERE t.is_main_thread = 1 AND ts.state != 'Running'
+           AND ts.ts >= {min_ts} AND ts.dur >= 8300000 AND ts.dur <= {max_dur} {extra}
          ORDER BY ts.dur DESC LIMIT 60"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -402,7 +462,8 @@ fn detect_anrs_and_main_thread_stalls(
          LEFT JOIN thread t ON t.utid = s.utid
          LEFT JOIN process p ON p.upid = COALESCE(s.upid, t.upid)
          WHERE (s.name LIKE '%Choreographer#doFrame%' OR s.name LIKE '%monitor contention%' OR s.name LIKE '%MessageQueue%')
-           AND s.dur >= 16600000 {sf_extra}
+           AND COALESCE(s.is_incomplete, 0) = 0
+           AND s.dur >= 16600000 AND s.dur <= {max_dur} {sf_extra}
          ORDER BY s.dur DESC LIMIT 40"
     );
     let mut sstmt = conn.prepare(&slice_sql)?;
@@ -511,6 +572,7 @@ fn detect_jank_compose_and_gpu(
     // Compose Recomposition, measure/layout, RenderThread DrawFrame, eglSwapBuffers, ANGLE overhead.
     let sf = scope.slice_filter("s");
     let sf_extra = if sf.is_empty() { String::new() } else { format!("AND {sf}") };
+    let max_dur = scope.max_valid_dur_ns;
     let sql = format!(
         "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0),
                 COALESCE(s.upid, t.upid), COALESCE(NULLIF(p.package_name, ''), p.name, '')
@@ -527,7 +589,8 @@ fn detect_jank_compose_and_gpu(
             OR s.name LIKE '%eglSwapBuffers%'
             OR s.name LIKE '%ANGLE%'
             OR s.name LIKE '%rx::%'
-         ) AND s.dur >= 4000000 {sf_extra}
+         ) AND COALESCE(s.is_incomplete, 0) = 0
+           AND s.dur >= 4000000 AND s.dur <= {max_dur} {sf_extra}
          ORDER BY s.dur DESC LIMIT 60"
     );
     let mut sstmt = conn.prepare(&sql)?;
@@ -705,6 +768,7 @@ fn detect_io_sqlite_and_locks(
     let sf = scope.slice_filter("s");
     let extra = if sf.is_empty() { String::new() } else { format!("AND {sf}") };
 
+    let max_dur = scope.max_valid_dur_ns;
     let sql = format!(
         "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0), COALESCE(t.is_main_thread, 0),
                 COALESCE(s.upid, t.upid), COALESCE(NULLIF(p.package_name, ''), p.name, '')
@@ -720,7 +784,8 @@ fn detect_io_sqlite_and_locks(
             OR s.name LIKE '%mutex%'
             OR s.name LIKE '%lock%'
          ) AND (t.is_main_thread = 1 OR t.name LIKE '%RenderThread%')
-           AND s.dur >= 2000000 {extra}
+           AND COALESCE(s.is_incomplete, 0) = 0
+           AND s.dur >= 2000000 AND s.dur <= {max_dur} {extra}
          ORDER BY s.dur DESC LIMIT 50"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -843,6 +908,7 @@ fn detect_memory_leaks_and_gc(
     // ART GC pauses
     let sf = scope.slice_filter("s");
     let sf_extra = if sf.is_empty() { String::new() } else { format!("AND {sf}") };
+    let max_dur = scope.max_valid_dur_ns;
     let gc_sql = format!(
         "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0),
                 COALESCE(s.upid, t.upid), COALESCE(NULLIF(p.package_name, ''), p.name, '')
@@ -850,7 +916,8 @@ fn detect_memory_leaks_and_gc(
          LEFT JOIN thread t ON t.utid = s.utid
          LEFT JOIN process p ON p.upid = COALESCE(s.upid, t.upid)
          WHERE (s.name LIKE '%GC%' OR s.name LIKE '%HeapTaskDaemon%' OR s.name LIKE '%ConcurrentCopying%')
-           AND s.dur >= 10000000 {sf_extra}
+           AND COALESCE(s.is_incomplete, 0) = 0
+           AND s.dur >= 10000000 AND s.dur <= {max_dur} {sf_extra}
          ORDER BY s.dur DESC LIMIT 30"
     );
     let mut gstmt = conn.prepare(&gc_sql)?;
@@ -936,6 +1003,7 @@ fn detect_startup_bottlenecks(
     let mut out = Vec::new();
     let sf = scope.slice_filter("s");
     let extra = if sf.is_empty() { String::new() } else { format!("AND {sf}") };
+    let max_dur = scope.max_valid_dur_ns;
     let sql = format!(
         "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0),
                 COALESCE(s.upid, t.upid), COALESCE(NULLIF(p.package_name, ''), p.name, '')
@@ -951,7 +1019,8 @@ fn detect_startup_bottlenecks(
             OR s.name LIKE '%ClassInit%'
             OR s.name LIKE '%VerifyClass%'
             OR s.name LIKE '%JIT compiling%'
-         ) AND s.dur >= 15000000 {extra}
+         ) AND COALESCE(s.is_incomplete, 0) = 0
+           AND s.dur >= 15000000 AND s.dur <= {max_dur} {extra}
          ORDER BY s.dur DESC LIMIT 40"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -1106,12 +1175,14 @@ fn detect_cpu_thermal_and_overhead(
     };
 
     // Long Runnable delays indicating CPU saturation / starvation.
+    let max_dur = scope.max_valid_dur_ns;
+    let min_ts = scope.trace_min_ts;
     let rsql = format!(
         "SELECT ts.ts, ts.dur, t.name, t.tid, t.upid, COALESCE(NULLIF(p.package_name, ''), p.name, '')
          FROM thread_state ts
          JOIN thread t ON t.utid = ts.utid
          LEFT JOIN process p ON p.upid = t.upid
-         WHERE ts.state = 'R' AND ts.dur >= 10000000 {extra}
+         WHERE ts.state = 'R' AND ts.ts >= {min_ts} AND ts.dur >= 10000000 AND ts.dur <= {max_dur} {extra}
          ORDER BY ts.dur DESC LIMIT 25"
     );
     let mut stmt = conn.prepare(&rsql)?;

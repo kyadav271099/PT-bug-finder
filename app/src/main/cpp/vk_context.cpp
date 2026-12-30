@@ -376,6 +376,7 @@ bool VkContext::attach_surface(ANativeWindow* window) {
     const auto h = static_cast<std::uint32_t>(std::max(1, ANativeWindow_getHeight(window)));
     const bool ok = create_swapchain_internal(w, h, "attached");
     if (ok) {
+        surface_attached_.store(true, std::memory_order_release);
         __android_log_print(
             ANDROID_LOG_INFO, kTag,
             "Swapchain attached %ux%u format=%d preTransform=0x%x imgs=%zu in %.2f ms",
@@ -391,6 +392,7 @@ bool VkContext::attach_surface(ANativeWindow* window) {
 }
 
 void VkContext::detach_surface() noexcept {
+    surface_attached_.store(false, std::memory_order_release);
     if (device_ != VK_NULL_HANDLE && vk_.vkDeviceWaitIdle != nullptr) {
         vk_.vkDeviceWaitIdle(device_);
     }
@@ -558,10 +560,12 @@ bool VkContext::create_swapchain_internal(
         }
     }
     swapchain_suboptimal_.store(false, std::memory_order_release);
+    surface_attached_.store(true, std::memory_order_release);
     return true;
 }
 
 void VkContext::destroy_swapchain_internal() noexcept {
+    surface_attached_.store(false, std::memory_order_release);
     swapchain_suboptimal_.store(false, std::memory_order_release);
     if (device_ == VK_NULL_HANDLE) {
         return;

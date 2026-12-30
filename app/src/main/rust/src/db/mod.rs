@@ -14,15 +14,14 @@ use crate::models::{
     CounterRecord, EngineResult, FlowRecord, FrameTimelineRecord, HeapGraphObjectRecord,
     HeapGraphReferenceRecord, PackageRecord, ProcessOverviewItem, ProcessRecord,
     RuntimeMemoryBudget, SchedRecord, SliceRecord, StringArena, ThreadRecord, ThreadStateRecord,
-    TraceFormat, TraceSummary, MIN_VALID_TRACE_TS_NS,
+    TraceFormat, TraceSummary, MAX_SLICE_LOOKBACK_CAP_NS, MIN_VALID_TRACE_TS_NS,
 };
 
 const BULK_TX_COMMIT_ROWS: usize = 50_000;
 const ANDROID_APP_UID_MOD: u64 = 100_000;
 const DAY_NS: i64 = 86_400_000_000_000;
-const DEFAULT_MAX_SLICE_DUR_NS: i64 = 60_000_000_000;
-const MAX_SLICE_LOOKBACK_CAP_NS: i64 = 3_600_000_000_000;
-const TS_SAMPLE_CAP: usize = 4_096;
+const DEFAULT_MAX_SLICE_DUR_NS: i64 = 2_000_000_000;
+const TS_SAMPLE_CAP: usize = 4_000;
 
 pub struct TraceDatabase {
     pub conn: Connection,
@@ -213,7 +212,8 @@ fn init_schema(conn: &Connection) -> EngineResult<()> {
             parent_id INTEGER,
             utid INTEGER,
             upid INTEGER,
-            self_dur INTEGER NOT NULL DEFAULT 0
+            self_dur INTEGER NOT NULL DEFAULT 0,
+            is_incomplete INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS sched (
@@ -1299,10 +1299,10 @@ impl<'a> IngestSink<'a> {
     pub fn push_slice(&mut self, rec: SliceRecord) -> EngineResult<()> {
         self.observe_ts(rec.ts);
         self.sample_sched_slice_ts(rec.ts);
-        if rec.dur > 0 {
+        if !rec.is_incomplete && rec.dur > 0 {
             let end_ts = rec.ts.saturating_add(rec.dur);
             self.observe_ts(end_ts);
-            if rec.dur > self.max_slice_dur {
+            if rec.dur <= MAX_SLICE_LOOKBACK_CAP_NS && rec.dur > self.max_slice_dur {
                 self.max_slice_dur = rec.dur;
             }
         }
@@ -1452,8 +1452,8 @@ impl<'a> IngestSink<'a> {
         if !self.slices.is_empty() {
             let cnt = self.slices.len();
             let mut stmt_s = self.db.conn.prepare_cached(
-                "INSERT INTO slice(id, track_id, ts, dur, depth, name, category, arg_set_id, parent_id, utid, upid, self_dur)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO slice(id, track_id, ts, dur, depth, name, category, arg_set_id, parent_id, utid, upid, self_dur, is_incomplete)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?;
             for s in self.slices.drain(..) {
                 let name = self.arena.resolve(s.name_id);
@@ -1478,7 +1478,8 @@ impl<'a> IngestSink<'a> {
                     s.parent_id,
                     s.utid,
                     resolved_upid,
-                    s.self_dur
+                    s.self_dur,
+                    if s.is_incomplete { 1 } else { 0 }
                 ])?;
             }
             self.slices_flushed = self.slices_flushed.saturating_add(cnt as u64);
@@ -1750,6 +1751,30 @@ impl<'a> IngestSink<'a> {
                 resolved_apps += 1;
             }
         }
+        // Upgrade placeholder main-thread names (`tid_<pid>` / empty) to canonical `"main"`.
+        let mut renamed_threads: AHashMap<i64, String> = AHashMap::new();
+        for t in &mut self.threads {
+            if t.is_main_thread && (t.name.is_empty() || t.name.starts_with("tid_")) {
+                t.name = String::from("main");
+                renamed_threads.insert(t.utid, t.name.clone());
+            } else if !t.name.is_empty() && !t.name.starts_with("tid_") {
+                renamed_threads.insert(t.utid, t.name.clone());
+            }
+        }
+        for tr in &mut self.tracks {
+            if tr.track_type == "thread"
+                && (tr.name.is_empty()
+                    || tr.name.starts_with("tid_")
+                    || tr.name.starts_with("Thread "))
+            {
+                if let Some(utid) = tr.utid {
+                    if let Some(real_name) = renamed_threads.get(&utid) {
+                        tr.name = real_name.clone();
+                    }
+                }
+            }
+        }
+        drop(renamed_threads);
         log::info!(
             "Resolved {} Android app packages across {} processes ({} packages_list entries, {} deduplicated tracks)",
             resolved_apps,
@@ -1893,6 +1918,15 @@ impl<'a> IngestSink<'a> {
             self.relinked_utid_upid.shrink_to_fit();
         }
 
+        // Prune zero-event orphan processes so pickers and RSS stay compact.
+        let pruned_procs = self.db.conn.execute(
+            "DELETE FROM process WHERE upid > 0 AND upid NOT IN (SELECT DISTINCT upid FROM track WHERE upid IS NOT NULL)",
+            [],
+        ).unwrap_or(0);
+        if pruned_procs > 0 {
+            log::info!("Pruned {pruned_procs} zero-event orphan processes after ingest");
+        }
+
         // Compute cluster-anchored bounds eliminating stray low/epoch outliers.
         let sampled_anchor = self.compute_sampled_anchor_max();
         let (tbl_min, tbl_max) = compute_cluster_anchored_bounds(&self.db.conn, sampled_anchor);
@@ -1915,6 +1949,44 @@ impl<'a> IngestSink<'a> {
             "bounds={start_ts}..{end_ts} (dur={dur_sec:.2}s) max_slice_dur={max_slice_dur}ns counters_coalesced={}",
             self.counters_coalesced
         );
+
+        // Explicitly release ALL ingest staging Vecs & AHashMaps before metadata commit & shrink_memory.
+        self.pid_to_upid.clear();
+        self.pid_to_upid.shrink_to_fit();
+        self.tid_to_utid.clear();
+        self.tid_to_utid.shrink_to_fit();
+        self.processes.clear();
+        self.processes.shrink_to_fit();
+        self.threads.clear();
+        self.threads.shrink_to_fit();
+        self.tracks.clear();
+        self.tracks.shrink_to_fit();
+        self.slices.clear();
+        self.slices.shrink_to_fit();
+        self.scheds.clear();
+        self.scheds.shrink_to_fit();
+        self.thread_states.clear();
+        self.thread_states.shrink_to_fit();
+        self.counters.clear();
+        self.counters.shrink_to_fit();
+        self.args.clear();
+        self.args.shrink_to_fit();
+        self.flows.clear();
+        self.flows.shrink_to_fit();
+        self.logs.clear();
+        self.logs.shrink_to_fit();
+        self.frames.clear();
+        self.frames.shrink_to_fit();
+        self.binders.clear();
+        self.binders.shrink_to_fit();
+        self.heap_objects.clear();
+        self.heap_objects.shrink_to_fit();
+        self.heap_refs.clear();
+        self.heap_refs.shrink_to_fit();
+        self.samples.clear();
+        self.samples.shrink_to_fit();
+        self.sched_slice_ts_samples.clear();
+        self.sched_slice_ts_samples.shrink_to_fit();
 
         {
             let tx = self.db.conn.transaction()?;

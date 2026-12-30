@@ -19,6 +19,8 @@ constexpr std::size_t kInitialRectBytes = 256u * 1024u;  // 8k rects
 constexpr std::size_t kInitialLineBytes = 128u * 1024u;  // ~5.4k vertices
 constexpr std::size_t kInitialGlyphBytes = 192u * 1024u; // ~4.9k glyphs
 constexpr std::uint32_t kHeaderFlagFlamegraphOnly = 1u;
+constexpr std::uint64_t kAcquireTimeoutNs = 100'000'000ULL; // 100 ms finite acquire timeout
+constexpr std::uint64_t kFenceTimeoutNs = 250'000'000ULL;   // 250 ms finite fence timeout
 
 std::size_t grow_capacity(std::size_t needed, std::size_t current) noexcept {
     std::size_t cap = std::max<std::size_t>(current, 65536u);
@@ -725,23 +727,46 @@ bool VkRenderer::render_frame(
     std::uint32_t& out_draw_calls,
     bool& out_need_recreate_swapchain
 ) {
+    return render_frame_ex(
+        geom, time_sec, density,
+        out_gpu_duration_ns, out_draw_calls, out_need_recreate_swapchain
+    ) == FrameRenderStatus::Presented;
+}
+
+FrameRenderStatus VkRenderer::render_frame_ex(
+    const timeline::FrameGeometry& geom,
+    float time_sec,
+    float density,
+    std::uint64_t& out_gpu_duration_ns,
+    std::uint32_t& out_draw_calls,
+    bool& out_need_recreate_swapchain
+) {
     out_gpu_duration_ns = 0;
     out_draw_calls = 0;
     out_need_recreate_swapchain = false;
 
-    if (!initialized_ || !ctx_.has_swapchain()) {
-        return false;
+    if (!initialized_ || !ctx_.has_swapchain() || !ctx_.is_surface_attached()) {
+        return FrameRenderStatus::Skipped;
     }
     const VkExtent2D extent = ctx_.swapchain_extent();
     if (extent.width == 0u || extent.height == 0u) {
-        return false;
+        return FrameRenderStatus::Skipped;
     }
 
     auto& vk = ctx_.loader();
     VkDevice dev = ctx_.device();
     auto& fr = frames_[frame_index_];
 
-    vk.vkWaitForFences(dev, 1, &fr.in_flight, VK_TRUE, UINT64_MAX);
+    if (fr.fence_submitted) {
+        const VkResult wait_res = vk.vkWaitForFences(dev, 1, &fr.in_flight, VK_TRUE, kFenceTimeoutNs);
+        if (wait_res == VK_TIMEOUT || wait_res == VK_NOT_READY) {
+            return FrameRenderStatus::TimedOut;
+        }
+        if (wait_res != VK_SUCCESS) {
+            return FrameRenderStatus::Error;
+        }
+        fr.fence_submitted = false;
+    }
 
     // Collect GPU timestamp delta from the previous time this frame slot executed.
     if (fr.query_written && ctx_.timestamp_pool() != VK_NULL_HANDLE && vk.vkGetQueryPoolResults != nullptr) {
@@ -758,20 +783,24 @@ bool VkRenderer::render_frame(
         fr.query_written = false;
     }
 
+    // Finite 100 ms timeout prevents dequeueBuffer stalls from wedging the render thread.
     std::uint32_t image_index = 0;
     const VkResult acq = vk.vkAcquireNextImageKHR(
-        dev, ctx_.swapchain(), UINT64_MAX, fr.image_available, VK_NULL_HANDLE, &image_index
+        dev, ctx_.swapchain(), kAcquireTimeoutNs, fr.image_available, VK_NULL_HANDLE, &image_index
     );
+    if (acq == VK_TIMEOUT || acq == VK_NOT_READY) {
+        return FrameRenderStatus::TimedOut;
+    }
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
         ctx_.mark_swapchain_suboptimal(true);
         out_need_recreate_swapchain = true;
-        return false;
+        return FrameRenderStatus::SwapchainOutOfDate;
     }
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
-        return false;
+        return FrameRenderStatus::Error;
     }
     if (image_index >= ctx_.swapchain_images().size() || image_index >= ctx_.swapchain_image_views().size()) {
-        return false;
+        return FrameRenderStatus::Error;
     }
 
     vk.vkResetFences(dev, 1, &fr.in_flight);
@@ -907,9 +936,26 @@ bool VkRenderer::render_frame(
     si.pCommandBuffers = &fr.cmd;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &fr.render_finished;
-    if (vk.vkQueueSubmit(ctx_.graphics_queue(), 1, &si, fr.in_flight) != VK_SUCCESS) {
-        return false;
+    const VkResult sub_res = vk.vkQueueSubmit(ctx_.graphics_queue(), 1, &si, fr.in_flight);
+    if (sub_res != VK_SUCCESS) {
+        // Recreate fence so this frame slot cannot deadlock on an unsubmitted unsignaled fence.
+        VkFence new_fence = VK_NULL_HANDLE;
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        if (vk.vkCreateFence(dev, &fci, nullptr, &new_fence) == VK_SUCCESS) {
+            vk.vkDestroyFence(dev, fr.in_flight, nullptr);
+            fr.in_flight = new_fence;
+        }
+        fr.fence_submitted = false;
+        if (sub_res == VK_ERROR_OUT_OF_DATE_KHR) {
+            ctx_.mark_swapchain_suboptimal(true);
+            out_need_recreate_swapchain = true;
+            return FrameRenderStatus::SwapchainOutOfDate;
+        }
+        return FrameRenderStatus::Error;
     }
+    fr.fence_submitted = true;
 
     VkSwapchainKHR sc_handle = ctx_.swapchain();
     VkPresentInfoKHR pi{};
@@ -926,7 +972,7 @@ bool VkRenderer::render_frame(
     }
 
     frame_index_ = (frame_index_ + 1u) % kMaxFramesInFlight;
-    return true;
+    return FrameRenderStatus::Presented;
 }
 
 bool VkRenderer::submit_viewport_buffer(
@@ -1057,6 +1103,8 @@ void VkRenderer::shutdown() noexcept {
         if (fr.image_available != VK_NULL_HANDLE) { vk.vkDestroySemaphore(dev, fr.image_available, nullptr); fr.image_available = VK_NULL_HANDLE; }
         if (fr.render_finished != VK_NULL_HANDLE) { vk.vkDestroySemaphore(dev, fr.render_finished, nullptr); fr.render_finished = VK_NULL_HANDLE; }
         if (fr.in_flight != VK_NULL_HANDLE) { vk.vkDestroyFence(dev, fr.in_flight, nullptr); fr.in_flight = VK_NULL_HANDLE; }
+        fr.query_written = false;
+        fr.fence_submitted = false;
     }
     if (desc_pool_ != VK_NULL_HANDLE) {
         vk.vkDestroyDescriptorPool(dev, desc_pool_, nullptr);

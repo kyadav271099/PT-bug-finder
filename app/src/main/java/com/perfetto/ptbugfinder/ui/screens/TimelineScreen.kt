@@ -1,5 +1,6 @@
 package com.perfetto.ptbugfinder.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -23,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -77,6 +79,9 @@ fun TimelineScreen(
     onHitTest: (Float, Float) -> Unit,
     onSurfaceReady: () -> Unit,
     onViewportChanged: () -> Unit,
+    onViewportSizeChanged: (Float, Float) -> Unit,
+    onDismissDetails: () -> Unit,
+    onResetZoom: () -> Unit,
     onSelectProcess: (Long?) -> Unit,
     onOpenAppPicker: () -> Unit,
     onToggleAppsOnly: (Boolean) -> Unit,
@@ -84,6 +89,8 @@ fun TimelineScreen(
     onCopySlice: (SliceDetailUi) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    BackHandler(enabled = state.detailsDrawerVisible, onBack = onDismissDetails)
+
     Column(modifier = modifier.fillMaxSize()) {
         if (state.summary != null || state.processes.isNotEmpty()) {
             TargetAppPickerBar(
@@ -107,11 +114,19 @@ fun TimelineScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(
+            FilterChip(
+                selected = state.trackSidebarVisible && isExpanded,
                 onClick = onToggleSidebar,
+                leadingIcon = { Icon(Icons.Filled.Menu, contentDescription = null) },
+                label = { Text("Tracks", maxLines = 1) },
                 modifier = Modifier.testTag("toggle_sidebar_button"),
+            )
+            OutlinedButton(
+                onClick = onResetZoom,
+                enabled = state.summary != null,
+                modifier = Modifier.testTag("reset_zoom_button"),
             ) {
-                Icon(Icons.Filled.Menu, contentDescription = "Toggle track sidebar")
+                Text("Fit All", maxLines = 1)
             }
             FilterChip(
                 selected = state.jankOnlyFilter,
@@ -250,15 +265,17 @@ fun TimelineScreen(
                         onSurfaceReady = onSurfaceReady,
                         onTapHitTest = onHitTest,
                         onViewportChanged = onViewportChanged,
+                        onViewportSizeChanged = onViewportSizeChanged,
                     )
                 }
 
-                if (isExpanded) {
+                if (isExpanded && state.detailsDrawerVisible) {
                     SliceDetailsPane(
                         slice = state.selectedSlice,
                         areaSummary = state.areaSummaryText,
                         onAskAi = onAskAiSlice,
                         onCopy = onCopySlice,
+                        onDismiss = onDismissDetails,
                         modifier = Modifier
                             .width(300.dp)
                             .fillMaxHeight(),
@@ -266,18 +283,18 @@ fun TimelineScreen(
                 }
             }
 
-            if (!isExpanded) {
-                state.selectedSlice?.let { slice ->
-                    SliceDetailsPane(
-                        slice = slice,
-                        areaSummary = state.areaSummaryText,
-                        onAskAi = onAskAiSlice,
-                        onCopy = onCopySlice,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(210.dp),
-                    )
-                }
+            if (!isExpanded && state.detailsDrawerVisible) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SliceDetailsPane(
+                    slice = state.selectedSlice,
+                    areaSummary = state.areaSummaryText,
+                    onAskAi = onAskAiSlice,
+                    onCopy = onCopySlice,
+                    onDismiss = onDismissDetails,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 160.dp, max = 230.dp),
+                )
             }
         }
     }
@@ -809,59 +826,110 @@ private fun SliceDetailsPane(
     areaSummary: String?,
     onAskAi: (SliceDetailUi) -> Unit,
     onCopy: (SliceDetailUi) -> Unit,
+    onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
-        modifier = modifier,
+        modifier = modifier.testTag("details_drawer_panel"),
     ) {
         Column(
-            modifier = Modifier.fillMaxSize().padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxSize(),
         ) {
-            if (slice == null) {
-                Text("Inspector", style = MaterialTheme.typography.titleSmall)
-                Text(
-                    text = areaSummary ?: "Tap any slice on the Vulkan timeline to inspect args, duration, thread state, and ask AI for fixes.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+            // Clear drag-handle + Hide tap bar and high-contrast 48.dp Close button.
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .heightIn(min = 48.dp)
+                    .clickable(onClick = onDismiss)
+                    .padding(start = 12.dp, end = 4.dp)
+                    .testTag("hide_details_drawer_bar"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(32.dp)
+                        .height(4.dp)
+                        .background(
+                            color = MaterialTheme.colorScheme.outline,
+                            shape = RoundedCornerShape(2.dp),
+                        ),
                 )
-            } else {
-                Text(slice.name, style = MaterialTheme.typography.titleSmall, maxLines = 2)
                 Text(
-                    text = "${slice.processName} · ${slice.threadName} (tid=${slice.tid})",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = if (slice != null) "Details · Hide" else "Inspector · Hide",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
-                Text(
-                    text = "dur=${slice.durMs.format2()} ms · self=${slice.selfDurMs.format2()} ms · depth=${slice.depth}",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton(
-                        onClick = { onAskAi(slice) },
-                        modifier = Modifier.weight(1f).testTag("ask_ai_slice_button"),
-                    ) {
-                        Text(stringResource(R.string.action_ask_ai_slice), maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = { onCopy(slice) },
-                        modifier = Modifier.testTag("copy_slice_button"),
-                    ) {
-                        Text("Copy")
-                    }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("close_details_drawer_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Close details panel",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
                 }
-                LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    itemsIndexed(slice.args, key = { idx, arg -> "${idx}_${arg.first}" }) { _, (k, v) ->
-                        Text(
-                            text = "$k: $v",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (slice == null) {
+                    Text(
+                        text = areaSummary ?: "Tap any slice on the Vulkan timeline to inspect args, duration, thread state, and ask AI for fixes.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Text(slice.name, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        text = "${slice.processName} · ${slice.threadName} (tid=${slice.tid})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "dur=${slice.durMs.format2()} ms · self=${slice.selfDurMs.format2()} ms · depth=${slice.depth}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = { onAskAi(slice) },
+                            modifier = Modifier.weight(1f).testTag("ask_ai_slice_button"),
+                        ) {
+                            Text(stringResource(R.string.action_ask_ai_slice), maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { onCopy(slice) },
+                            modifier = Modifier.testTag("copy_slice_button"),
+                        ) {
+                            Text("Copy")
+                        }
+                    }
+                    LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        itemsIndexed(slice.args, key = { idx, arg -> "${idx}_${arg.first}" }) { _, (k, v) ->
+                            Text(
+                                text = "$k: $v",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }

@@ -47,6 +47,15 @@ struct HitResult {
     std::int64_t ts_ns = 0;
 };
 
+struct ViewportWindow {
+    std::int64_t view_start_ns = 0;
+    std::int64_t view_end_ns = 0;
+    float scroll_y_px = 0.0f;
+    std::int64_t area_start_ns = 0;
+    std::int64_t area_end_ns = 0;
+    bool needs_refresh = false;
+};
+
 struct FrameGeometry {
     std::vector<cull::GpuRectInstance> rects;
     std::vector<GpuLineVertex> lines;
@@ -101,8 +110,13 @@ public:
         const char** out_detail
     );
 
-    /// Touch pan/zoom/fling physics APIs. Returns true if another frame should be rendered.
+    /// Touch scroll/pan/zoom/fling physics APIs. Returns true if another frame should be rendered.
+    /// `on_scroll` follows Android `GestureDetector.onScroll` (`distanceX = prevX - currX`,
+    /// `distanceY = prevY - currY`): positive values pan right (later time) and scroll down tracks.
     bool on_scroll(float dx_px, float dy_px) noexcept;
+    /// `on_pan` follows raw pointer-delta convention (`dx = currX - prevX`, `dy = currY - prevY`):
+    /// positive `dx` drags content right (pans backward in time), positive `dy` drags content down.
+    bool on_pan(float dx_px, float dy_px) noexcept;
     bool on_pinch_zoom(float focal_x_px, float scale_factor) noexcept;
     bool on_fling(float velocity_x_px_s, float velocity_y_px_s) noexcept;
     bool step_physics(float dt_sec) noexcept;
@@ -116,7 +130,7 @@ public:
     /// Smoothly animates viewport to `[ts_start_ns, ts_end_ns]` and optional track.
     void focus_range(std::int64_t ts_start_ns, std::int64_t ts_end_ns, std::int64_t track_id) noexcept;
 
-    /// Exact screen-space hit-test.
+    /// Exact screen-space hit-test. Returns `kHitNone` when tapping empty space.
     HitResult hit_test(float x_px, float y_px) const;
 
     /// Releases auxiliary caches under Android memory pressure.
@@ -131,6 +145,7 @@ public:
 
     [[nodiscard]] bool has_active_animation() const noexcept;
     [[nodiscard]] bool needs_viewport_refresh() const noexcept;
+    [[nodiscard]] ViewportWindow get_viewport_window() const noexcept;
     [[nodiscard]] std::int64_t view_start_ns() const noexcept;
     [[nodiscard]] std::int64_t view_end_ns() const noexcept;
     [[nodiscard]] float scroll_y_px() const noexcept;
@@ -155,8 +170,10 @@ private:
 
     void rebuild_layout_locked();
     void clamp_horizontal_view_locked() noexcept;
+    float max_vertical_scroll_locked() const noexcept;
     void clamp_vertical_scroll_locked() noexcept;
     void clamp_view_locked() noexcept;
+    [[nodiscard]] bool needs_viewport_refresh_locked() const noexcept;
     [[nodiscard]] bool is_flamegraph_buffer_locked() const noexcept;
     [[nodiscard]] bool is_flamegraph_active_locked() const noexcept;
     [[nodiscard]] float compute_sched_strip_height_locked() const noexcept;
@@ -196,6 +213,7 @@ private:
     float sched_strip_h_ = 0.0f;
     float total_content_h_ = 0.0f;
     float flame_content_h_ = 0.0f;
+    std::uint32_t total_track_count_ = 0u;
 
     std::uint32_t sched_cpu_rows_ = 0u;
     std::array<std::int32_t, kMaxSchedCpuRows> sched_cpu_ids_{};
@@ -209,12 +227,12 @@ private:
     std::int64_t view_end_ns_ = 1'000'000'000LL;
     float scroll_y_ = 0.0f;
 
-    // Cached overscan window supplied by Rust for lock-free 120 FPS pan/zoom/fling.
+    // Exact bounds of the last uploaded buffer from Rust for smooth overscan & refresh gating.
     bool has_cached_window_ = false;
-    std::int64_t cache_start_ns_ = 0;
-    std::int64_t cache_end_ns_ = 0;
-    std::int64_t cache_ref_span_ns_ = 1'000'000'000LL;
-    float cache_scroll_y_ = 0.0f;
+    std::int64_t uploaded_start_ns_ = 0;
+    std::int64_t uploaded_end_ns_ = 0;
+    std::int64_t uploaded_ref_span_ns_ = 1'000'000'000LL;
+    float uploaded_scroll_y_ = 0.0f;
 
     // Input lock flag (e.g., active search keyboard focus).
     std::atomic<bool> input_locked_{ false };

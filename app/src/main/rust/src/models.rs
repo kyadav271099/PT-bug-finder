@@ -8,6 +8,9 @@ use thiserror::Error;
 /// Minimum plausible positive trace timestamp (1 ms) used to ignore stray `ts == 0` / epoch stubs.
 pub const MIN_VALID_TRACE_TS_NS: i64 = 1_000_000;
 
+/// Maximum slice lookback window (10 s) used for B-Tree viewport queries and duration sanity checks.
+pub const MAX_SLICE_LOOKBACK_CAP_NS: i64 = 10_000_000_000;
+
 static RAYON_INIT: Once = Once::new();
 
 /// Initializes a single bounded global Rayon thread pool using POSIX `sysconf(_SC_NPROCESSORS_ONLN)`
@@ -497,6 +500,8 @@ pub struct SliceRecord {
     pub utid: Option<i64>,
     pub upid: Option<i64>,
     pub self_dur: i64,
+    #[serde(default)]
+    pub is_incomplete: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

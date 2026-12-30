@@ -30,25 +30,81 @@ fun VulkanTimelineSurfaceView(
     onSurfaceReady: () -> Unit = {},
     onTapHitTest: (xPx: Float, yPx: Float) -> Unit = { _, _ -> },
     onViewportChanged: () -> Unit = {},
+    onViewportSizeChanged: (widthPx: Float, heightPx: Float) -> Unit = { _, _ -> },
 ) {
     val currentInputLocked by rememberUpdatedState(inputLocked)
     val currentOnSurfaceReady by rememberUpdatedState(onSurfaceReady)
     val currentOnTapHitTest by rememberUpdatedState(onTapHitTest)
     val currentOnViewportChanged by rememberUpdatedState(onViewportChanged)
+    val currentOnViewportSizeChanged by rememberUpdatedState(onViewportSizeChanged)
 
     AndroidView(
         modifier = modifier.testTag("vulkan_timeline_surface"),
         factory = { context ->
             val uiDensity = context.resources.displayMetrics.density.coerceIn(1f, 6f)
             SurfaceView(context).apply {
+                val pollBounds = LongArray(6)
+                var flingTicksRemaining = 0
+                var stableTicks = 0
+                var lastStartNs = Long.MIN_VALUE
+                var lastEndNs = Long.MIN_VALUE
+                var lastScrollBits = Long.MIN_VALUE
+
+                val flingPollRunnable = object : Runnable {
+                    override fun run() {
+                        if (!isAttachedToWindow || !NativeRendererBridge.isLoaded) {
+                            flingTicksRemaining = 0
+                            return
+                        }
+                        NativeRendererBridge.nativeGetViewportWindow(pollBounds)
+                        val startNs = pollBounds[0]
+                        val endNs = pollBounds[1]
+                        val scrollBits = pollBounds[2]
+                        val needsRefresh = pollBounds[5] != 0L
+                        if (needsRefresh || NativeRendererBridge.nativeNeedsViewportRefresh()) {
+                            currentOnViewportChanged()
+                        }
+                        if (startNs == lastStartNs && endNs == lastEndNs && scrollBits == lastScrollBits) {
+                            stableTicks++
+                        } else {
+                            stableTicks = 0
+                            lastStartNs = startNs
+                            lastEndNs = endNs
+                            lastScrollBits = scrollBits
+                        }
+                        flingTicksRemaining--
+                        if (flingTicksRemaining > 0 && stableTicks < 3) {
+                            postDelayed(this, 50L)
+                        } else {
+                            flingTicksRemaining = 0
+                        }
+                    }
+                }
+
+                fun cancelFlingPoll() {
+                    flingTicksRemaining = 0
+                    stableTicks = 0
+                    removeCallbacks(flingPollRunnable)
+                }
+
+                fun startFlingPoll() {
+                    cancelFlingPoll()
+                    lastStartNs = Long.MIN_VALUE
+                    lastEndNs = Long.MIN_VALUE
+                    lastScrollBits = Long.MIN_VALUE
+                    flingTicksRemaining = 40 // Up to 2s at 50ms cadence while momentum coasts.
+                    postDelayed(flingPollRunnable, 50L)
+                }
+
                 val callback = object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
                         if (NativeRendererBridge.isLoaded) {
-                            NativeRendererBridge.nativeSurfaceCreated(
-                                holder.surface,
-                                width.coerceAtLeast(1),
-                                height.coerceAtLeast(1),
-                            )
+                            val w = width.coerceAtLeast(1)
+                            val h = height.coerceAtLeast(1)
+                            if (w > 1 && h > 1) {
+                                currentOnViewportSizeChanged(w.toFloat(), h.toFloat())
+                            }
+                            NativeRendererBridge.nativeSurfaceCreated(holder.surface, w, h)
                             currentOnSurfaceReady()
                         }
                     }
@@ -57,21 +113,24 @@ fun VulkanTimelineSurfaceView(
                         if (!NativeRendererBridge.isLoaded) return
                         if (width <= 1 || height <= 1) return
                         val d = resources.displayMetrics.density.coerceIn(1f, 6f)
+                        currentOnViewportSizeChanged(width.toFloat(), height.toFloat())
                         NativeRendererBridge.nativeSurfaceChanged(width, height, d)
                         currentOnSurfaceReady()
                     }
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
+                        cancelFlingPoll()
                         if (NativeRendererBridge.isLoaded) {
                             NativeRendererBridge.nativeSurfaceDestroyed()
                         }
                     }
                 }
-                tag = callback
+                tag = callback to flingPollRunnable
                 holder.addCallback(callback)
 
                 // If the Activity already owns an active valid surface when factory executes, attach now.
                 if (holder.surface != null && holder.surface.isValid && width > 1 && height > 1 && NativeRendererBridge.isLoaded) {
+                    currentOnViewportSizeChanged(width.toFloat(), height.toFloat())
                     NativeRendererBridge.nativeSurfaceCreated(holder.surface, width, height)
                     NativeRendererBridge.nativeSurfaceChanged(width, height, uiDensity)
                     currentOnSurfaceReady()
@@ -83,6 +142,7 @@ fun VulkanTimelineSurfaceView(
                     object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                         override fun onScale(detector: ScaleGestureDetector): Boolean {
                             if (currentInputLocked || !NativeRendererBridge.isLoaded) return false
+                            cancelFlingPoll()
                             NativeRendererBridge.nativeOnPinchZoom(detector.focusX, detector.scaleFactor)
                             if (NativeRendererBridge.nativeNeedsViewportRefresh()) {
                                 currentOnViewportChanged()
@@ -94,16 +154,33 @@ fun VulkanTimelineSurfaceView(
                 val gestureDetector = GestureDetector(
                     context,
                     object : GestureDetector.SimpleOnGestureListener() {
-                        override fun onDown(e: MotionEvent): Boolean = !currentInputLocked
+                        override fun onDown(e: MotionEvent): Boolean {
+                            if (!currentInputLocked) {
+                                cancelFlingPoll()
+                                return true
+                            }
+                            return false
+                        }
 
-                        override fun onSingleTapUp(e: MotionEvent): Boolean {
+                        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                             if (currentInputLocked) return false
                             currentOnTapHitTest(e.x, e.y)
                             return true
                         }
 
+                        override fun onDoubleTap(e: MotionEvent): Boolean {
+                            if (currentInputLocked || !NativeRendererBridge.isLoaded) return false
+                            cancelFlingPoll()
+                            NativeRendererBridge.nativeOnPinchZoom(e.x, 2.0f)
+                            if (NativeRendererBridge.nativeNeedsViewportRefresh()) {
+                                currentOnViewportChanged()
+                            }
+                            return true
+                        }
+
                         override fun onLongPress(e: MotionEvent) {
                             if (!currentInputLocked && NativeRendererBridge.isLoaded) {
+                                cancelFlingPoll()
                                 areaSelectActive = true
                                 NativeRendererBridge.nativeAreaSelect(
                                     NativeRendererBridge.AREA_SELECT_START,
@@ -127,7 +204,8 @@ fun VulkanTimelineSurfaceView(
                                     e2.y,
                                 )
                             } else {
-                                NativeRendererBridge.nativeOnScroll(distanceX, distanceY)
+                                // Android distanceX/distanceY is opposite finger delta; nativeOnPan expects (dx, dy).
+                                NativeRendererBridge.nativeOnPan(-distanceX, -distanceY)
                                 if (NativeRendererBridge.nativeNeedsViewportRefresh()) {
                                     currentOnViewportChanged()
                                 }
@@ -146,14 +224,18 @@ fun VulkanTimelineSurfaceView(
                                 if (NativeRendererBridge.nativeNeedsViewportRefresh()) {
                                     currentOnViewportChanged()
                                 }
+                                startFlingPoll()
                             }
                             return true
                         }
                     },
                 )
 
-                setOnTouchListener { _, event ->
+                setOnTouchListener { v, event ->
+                    val action = event.actionMasked
                     if (currentInputLocked) {
+                        cancelFlingPoll()
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
                         if (areaSelectActive) {
                             areaSelectActive = false
                             if (NativeRendererBridge.isLoaded) {
@@ -166,11 +248,19 @@ fun VulkanTimelineSurfaceView(
                         }
                         return@setOnTouchListener false
                     }
+                    when (action) {
+                        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                        }
+                    }
                     scaleDetector.onTouchEvent(event)
                     if (!scaleDetector.isInProgress) {
                         gestureDetector.onTouchEvent(event)
                     }
-                    if (areaSelectActive && (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL)) {
+                    if (areaSelectActive && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)) {
                         areaSelectActive = false
                         if (NativeRendererBridge.isLoaded) {
                             NativeRendererBridge.nativeAreaSelect(
@@ -188,22 +278,24 @@ fun VulkanTimelineSurfaceView(
             if (NativeRendererBridge.isLoaded) {
                 NativeRendererBridge.nativeSetInputLocked(currentInputLocked)
             }
-            if (currentInputLocked) {
-                view.isEnabled = false
-            } else {
-                view.isEnabled = true
-            }
+            view.isEnabled = !currentInputLocked
         },
         onRelease = { view ->
+            (view.tag as? Pair<*, *>)?.let { pair ->
+                (pair.second as? Runnable)?.let { runnable ->
+                    view.removeCallbacks(runnable)
+                }
+                (pair.first as? SurfaceHolder.Callback)?.let { cb ->
+                    view.holder.removeCallback(cb)
+                }
+            }
+            view.tag = null
+            view.parent?.requestDisallowInterceptTouchEvent(false)
+            view.setOnTouchListener(null)
             if (NativeRendererBridge.isLoaded) {
                 NativeRendererBridge.nativeSetInputLocked(false)
                 NativeRendererBridge.nativeSurfaceDestroyed()
             }
-            (view.tag as? SurfaceHolder.Callback)?.let { cb ->
-                view.holder.removeCallback(cb)
-            }
-            view.tag = null
-            view.setOnTouchListener(null)
         },
     )
 }

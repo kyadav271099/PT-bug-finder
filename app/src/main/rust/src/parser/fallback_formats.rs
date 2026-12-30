@@ -159,17 +159,15 @@ pub fn parse_systrace_or_ftrace<R: std::io::BufRead>(
         }
     }
 
-    // Close dangling open slices at trace end.
-    let end_ts = sink.max_ts.max(sink.min_ts);
+    // Record dangling open slices with dur = 0 and is_incomplete = true (never fabricate EOF spans).
     for (_, mut stack) in stacks {
         while let Some(open) = stack.pop() {
-            let dur = (end_ts - open.ts).max(0);
             let sid = sink.next_slice_id();
             sink.push_slice(SliceRecord {
                 id: sid,
                 track_id: open.track_id,
                 ts: open.ts,
-                dur,
+                dur: 0,
                 depth: open.depth,
                 name_id: open.name_id,
                 category_id: open.category_id,
@@ -177,7 +175,8 @@ pub fn parse_systrace_or_ftrace<R: std::io::BufRead>(
                 parent_id: open.parent_id,
                 utid: Some(open.utid),
                 upid: Some(open.upid),
-                self_dur: dur,
+                self_dur: 0,
+                is_incomplete: true,
             })?;
         }
     }
@@ -253,6 +252,7 @@ pub fn parse_chrome_trace_json(
                     utid: Some(utid),
                     upid: Some(upid),
                     self_dur: dur_ns.max(0),
+                    is_incomplete: false,
                 })?;
             }
             "B" => {
@@ -289,6 +289,7 @@ pub fn parse_chrome_trace_json(
                         utid: Some(open.utid),
                         upid: Some(open.upid),
                         self_dur: dur,
+                        is_incomplete: false,
                     })?;
                 }
             }
@@ -330,6 +331,7 @@ pub fn parse_chrome_trace_json(
                     utid: Some(utid),
                     upid: Some(upid),
                     self_dur: 0,
+                    is_incomplete: false,
                 })?;
             }
             _ => {}
@@ -399,6 +401,7 @@ pub(crate) fn handle_atrace_line(
                     utid: Some(open.utid),
                     upid: Some(open.upid),
                     self_dur: dur,
+                    is_incomplete: false,
                 })?;
             }
         }
@@ -421,6 +424,7 @@ pub(crate) fn handle_atrace_line(
                 utid: Some(utid),
                 upid: Some(upid),
                 self_dur: 0,
+                is_incomplete: false,
             })?;
         }
         b'C' => {
@@ -471,6 +475,7 @@ pub(crate) fn handle_atrace_line(
                         utid: Some(open.utid),
                         upid: Some(open.upid),
                         self_dur: dur,
+                        is_incomplete: false,
                     })?;
                 }
             }

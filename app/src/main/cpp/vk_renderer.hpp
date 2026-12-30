@@ -34,6 +34,14 @@ struct MappedSsbo {
     std::size_t capacity_bytes = 0;
 };
 
+enum class FrameRenderStatus : std::uint8_t {
+    Presented = 0,
+    TimedOut,
+    SwapchainOutOfDate,
+    Skipped,
+    Error,
+};
+
 struct FrameResources {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkSemaphore image_available = VK_NULL_HANDLE;
@@ -44,6 +52,7 @@ struct FrameResources {
     MappedSsbo line_ssbo{};
     MappedSsbo glyph_ssbo{};
     bool query_written = false;
+    bool fence_submitted = false;
 };
 
 /// Pure Vulkan instanced timeline & flamegraph renderer (<= 3 draw calls/frame).
@@ -70,7 +79,17 @@ public:
     [[nodiscard]] VkFormat pipeline_format() const noexcept { return pipeline_format_; }
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
 
-    /// Uploads geometry and submits one frame. Returns GPU frame duration (ns, or 0 if unavailable).
+    /// Uploads geometry and submits one frame using finite fence/acquire timeouts.
+    FrameRenderStatus render_frame_ex(
+        const timeline::FrameGeometry& geom,
+        float time_sec,
+        float density,
+        std::uint64_t& out_gpu_duration_ns,
+        std::uint32_t& out_draw_calls,
+        bool& out_need_recreate_swapchain
+    );
+
+    /// Convenience wrapper returning true only when a frame was presented.
     bool render_frame(
         const timeline::FrameGeometry& geom,
         float time_sec,

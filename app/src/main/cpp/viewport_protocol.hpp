@@ -102,6 +102,8 @@ struct ViewportHeader {
     std::uint32_t flame_count;
     std::uint32_t string_pool_offset;
     std::uint32_t string_pool_bytes;
+    std::uint32_t total_track_count;
+    float total_content_height_px;
 };
 
 struct BinaryTrack {
@@ -112,6 +114,8 @@ struct BinaryTrack {
     std::uint32_t flags;
     std::int32_t upid;
     std::int32_t utid;
+    std::uint32_t world_index;
+    float y_offset;
 };
 
 struct BinarySlice {
@@ -181,8 +185,8 @@ struct BinaryFlameRect {
 #pragma pack(pop)
 
 // Compile-time 1:1 ABI layout assertions with Rust viewport_bridge.rs.
-static_assert(sizeof(ViewportHeader) == 104, "ViewportHeader must be 104 bytes");
-static_assert(sizeof(BinaryTrack) == 32, "BinaryTrack must be 32 bytes");
+static_assert(sizeof(ViewportHeader) == 112, "ViewportHeader must be 112 bytes");
+static_assert(sizeof(BinaryTrack) == 40, "BinaryTrack must be 40 bytes");
 static_assert(sizeof(BinarySlice) == 48, "BinarySlice must be 48 bytes");
 static_assert(sizeof(BinarySched) == 32, "BinarySched must be 32 bytes");
 static_assert(sizeof(BinaryThreadState) == 24, "BinaryThreadState must be 24 bytes");
@@ -190,6 +194,10 @@ static_assert(sizeof(BinaryCounterPoint) == 24, "BinaryCounterPoint must be 24 b
 static_assert(sizeof(BinaryJankMarker) == 32, "BinaryJankMarker must be 32 bytes");
 static_assert(sizeof(BinaryFlowEdge) == 24, "BinaryFlowEdge must be 24 bytes");
 static_assert(sizeof(BinaryFlameRect) == 32, "BinaryFlameRect must be 32 bytes");
+static_assert(offsetof(ViewportHeader, total_track_count) == 104, "ViewportHeader::total_track_count offset mismatch");
+static_assert(offsetof(ViewportHeader, total_content_height_px) == 108, "ViewportHeader::total_content_height_px offset mismatch");
+static_assert(offsetof(BinaryTrack, world_index) == 32, "BinaryTrack::world_index offset mismatch");
+static_assert(offsetof(BinaryTrack, y_offset) == 36, "BinaryTrack::y_offset offset mismatch");
 
 /// Non-owning validated view into a binary viewport buffer.
 struct ViewportView {
@@ -272,7 +280,7 @@ inline bool parse_viewport_buffer_ex(
         return fail(ParseStatus::NullInput, "buffer_ptr_null");
     }
     if (byte_len < sizeof(ViewportHeader)) {
-        return fail(ParseStatus::TruncatedHeader, "header_lt_104");
+        return fail(ParseStatus::TruncatedHeader, "header_lt_112");
     }
     const auto* bytes = static_cast<const std::uint8_t*>(data);
     ViewportHeader hdr{};

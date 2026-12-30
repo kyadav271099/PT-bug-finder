@@ -967,18 +967,20 @@ fn try_stream_perfetto_mmap(
         .store(read_self_rss_bytes(budget.page_size), Ordering::Relaxed);
 
     decoder.finish(sink)?;
+    let stats = StreamStats {
+        format_label: TraceFormat::PerfettoProtobuf.as_str().to_string(),
+        packets_lost: decoder.packets_lost,
+        packets_decoded: decoder.packets_decoded,
+        compressed_packets_inflated: decoder.compressed_packets_inflated,
+    };
+    drop(decoder);
     sink.flush_all()?;
     if resync_bytes > 0 || malformed_skipped > 0 {
         log::warn!(
             "mmap ingestion recovered from {malformed_skipped} malformed packets / {resync_bytes} resync bytes"
         );
     }
-    Ok(Some(StreamStats {
-        format_label: TraceFormat::PerfettoProtobuf.as_str().to_string(),
-        packets_lost: decoder.packets_lost,
-        packets_decoded: decoder.packets_decoded,
-        compressed_packets_inflated: decoder.compressed_packets_inflated,
-    }))
+    Ok(Some(stats))
 }
 
 /// Streams a Perfetto protobuf trace from any `Read` source (SAF pipe, FUSE stream, gzip, zlib, zip).
@@ -1048,18 +1050,20 @@ fn stream_perfetto_reader(
     }
 
     decoder.finish(sink)?;
+    let stats = StreamStats {
+        format_label: TraceFormat::PerfettoProtobuf.as_str().to_string(),
+        packets_lost: decoder.packets_lost,
+        packets_decoded: decoder.packets_decoded,
+        compressed_packets_inflated: decoder.compressed_packets_inflated,
+    };
+    drop(decoder);
     sink.flush_all()?;
     if resync_bytes > 0 || malformed_skipped > 0 {
         log::warn!(
             "stream ingestion recovered from {malformed_skipped} malformed packets / {resync_bytes} resync bytes"
         );
     }
-    Ok(StreamStats {
-        format_label: TraceFormat::PerfettoProtobuf.as_str().to_string(),
-        packets_lost: decoder.packets_lost,
-        packets_decoded: decoder.packets_decoded,
-        compressed_packets_inflated: decoder.compressed_packets_inflated,
-    })
+    Ok(stats)
 }
 
 fn decode_packet_tolerant(

@@ -21,6 +21,61 @@ use crate::parser::proto_wire::{
 };
 
 const MAX_COMPRESSED_DEPTH: u8 = 4;
+const MAX_PENDING_SLICE_EVENTS: usize = 800_000;
+const MAX_PENDING_ASYNC_EVENTS: usize = 200_000;
+const MAX_PENDING_SCHED_EVENTS: usize = 800_000;
+const REORDER_OVERLAP_NS: i64 = 5_000_000_000;
+const MAX_INTERMEDIATE_SPAN_NS: i64 = 86_400_000_000_000;
+
+const SLICE_KIND_END: u8 = 0;
+const SLICE_KIND_BEGIN: u8 = 1;
+const SLICE_KIND_INSTANT: u8 = 2;
+
+const SCHED_KIND_WAKING: u8 = 0;
+const SCHED_KIND_SWITCH: u8 = 1;
+
+#[inline]
+fn hash_cookie(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+struct PendingSliceEvent {
+    track_id: i64,
+    ts: i64,
+    slice_id: i64,
+    arg_set_id: i64, // -1 = None
+    utid: i64,       // -1 = None
+    upid: i64,       // -1 = None
+    name_id: u32,
+    category_id: u32,
+    kind: u8, // 0 = End, 1 = Begin, 2 = Instant
+}
+
+struct PendingAsyncEvent {
+    track_id: i64,
+    cookie_hash: u64,
+    ts: i64,
+    utid: i64,
+    upid: i64,
+    name_id: u32,
+    category_id: u32,
+    is_start: u8, // 0 = F (end), 1 = S (start)
+}
+
+struct PendingSchedEvent {
+    ts: i64,
+    prev_utid: i64, // waker_utid for Waking, prev_utid for Switch (0 if absent)
+    next_utid: i64, // wakee_utid for Waking, next_utid for Switch (0 if absent)
+    prev_state: u64,
+    cpu: i32,
+    prio: i32,
+    kind: u8, // 0 = Waking, 1 = Switch
+}
 
 #[derive(Default)]
 struct InternedFrame {
@@ -110,7 +165,13 @@ struct ProfileScratch {
 pub struct PerfettoDecoder {
     intern_by_seq: AHashMap<u32, SequenceInternState>,
     slice_stacks: AHashMap<i64, Vec<OpenSlice>>,
-    async_stacks: AHashMap<(i64, String), Vec<OpenSlice>>,
+    async_stacks: AHashMap<(i64, u64), Vec<OpenSlice>>,
+    pending_slice_events: Vec<PendingSliceEvent>,
+    pending_async_events: Vec<PendingAsyncEvent>,
+    pending_sched_events: Vec<PendingSchedEvent>,
+    max_seen_slice_ts: i64,
+    max_seen_async_ts: i64,
+    max_seen_sched_ts: i64,
     open_flows: AHashMap<i64, i64>,
     active_sched: AHashMap<i32, PendingSched>,
     active_state: AHashMap<i64, PendingThreadState>,
@@ -141,6 +202,12 @@ impl PerfettoDecoder {
             intern_by_seq: AHashMap::new(),
             slice_stacks: AHashMap::new(),
             async_stacks: AHashMap::new(),
+            pending_slice_events: Vec::new(),
+            pending_async_events: Vec::new(),
+            pending_sched_events: Vec::new(),
+            max_seen_slice_ts: 0,
+            max_seen_async_ts: 0,
+            max_seen_sched_ts: 0,
             open_flows: AHashMap::new(),
             active_sched: AHashMap::new(),
             active_state: AHashMap::new(),
@@ -287,7 +354,7 @@ impl PerfettoDecoder {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
         self.packets_decoded = self.packets_decoded.saturating_add(1);
-        if pkt_count % 4096 == 0 {
+        if pkt_count % 4000 == 0 {
             progress
                 .slices_ingested
                 .store(sink.total_slices_seen(), std::sync::atomic::Ordering::Relaxed);
@@ -832,7 +899,13 @@ impl PerfettoDecoder {
             _ => None,
         };
         let utid = match (thread_tid, upid) {
-            (Some(tid), Some(u)) if tid > 0 => Some(sink.ensure_thread(tid, u, &thread_name)),
+            (Some(tid), Some(u)) if tid > 0 => {
+                let t = sink.ensure_thread(tid, u, &thread_name);
+                if !thread_name.is_empty() {
+                    sink.update_thread_name(t, &thread_name);
+                }
+                Some(t)
+            }
             _ => None,
         };
 
@@ -950,9 +1023,9 @@ impl PerfettoDecoder {
         match ev_type {
             // TYPE_SLICE_BEGIN
             1 => {
-                let stack = self.slice_stacks.entry(track_id).or_default();
-                let parent_id = stack.last().map(|s| s.id);
-                let depth = stack.len() as i32;
+                if ts_ns < MIN_VALID_TRACE_TS_NS {
+                    return Ok(());
+                }
                 let sid = sink.next_slice_id();
                 for fid in flow_ids {
                     self.open_flows.insert(fid, sid);
@@ -968,65 +1041,63 @@ impl PerfettoDecoder {
                 }
                 let name_id = sink.arena.intern(&name);
                 let category_id = sink.arena.intern(&cat);
-                stack.push(OpenSlice {
-                    id: sid,
-                    track_id,
-                    ts: ts_ns,
-                    depth,
-                    name_id,
-                    category_id,
-                    arg_set_id,
-                    parent_id,
-                    utid,
-                    upid,
-                    child_dur_sum: 0,
-                });
+                self.push_pending_slice(
+                    PendingSliceEvent {
+                        track_id,
+                        ts: ts_ns,
+                        slice_id: sid,
+                        arg_set_id: arg_set_id.unwrap_or(-1),
+                        utid: utid.unwrap_or(-1),
+                        upid: upid.unwrap_or(-1),
+                        name_id,
+                        category_id,
+                        kind: SLICE_KIND_BEGIN,
+                    },
+                    sink,
+                )?;
             }
             // TYPE_SLICE_END
             2 => {
-                if let Some(open) = self.slice_stacks.get_mut(&track_id).and_then(|s| s.pop()) {
-                    let dur = (ts_ns - open.ts).max(0);
-                    let self_dur = (dur - open.child_dur_sum).max(0);
-                    if let Some(parent) = self.slice_stacks.get_mut(&track_id).and_then(|s| s.last_mut()) {
-                        parent.child_dur_sum = parent.child_dur_sum.saturating_add(dur);
-                    }
-                    sink.push_slice(SliceRecord {
-                        id: open.id,
-                        track_id: open.track_id,
-                        ts: open.ts,
-                        dur,
-                        depth: open.depth,
-                        name_id: open.name_id,
-                        category_id: open.category_id,
-                        arg_set_id: open.arg_set_id,
-                        parent_id: open.parent_id,
-                        utid: open.utid,
-                        upid: open.upid,
-                        self_dur,
-                    })?;
+                if ts_ns < MIN_VALID_TRACE_TS_NS {
+                    return Ok(());
                 }
+                self.push_pending_slice(
+                    PendingSliceEvent {
+                        track_id,
+                        ts: ts_ns,
+                        slice_id: 0,
+                        arg_set_id: -1,
+                        utid: utid.unwrap_or(-1),
+                        upid: upid.unwrap_or(-1),
+                        name_id: 0,
+                        category_id: 0,
+                        kind: SLICE_KIND_END,
+                    },
+                    sink,
+                )?;
             }
             // TYPE_INSTANT
             3 => {
+                if ts_ns < MIN_VALID_TRACE_TS_NS {
+                    return Ok(());
+                }
                 let sid = sink.next_slice_id();
-                let depth = self.slice_stacks.get(&track_id).map(|s| s.len() as i32).unwrap_or(0);
-                let parent_id = self.slice_stacks.get(&track_id).and_then(|s| s.last().map(|p| p.id));
                 let name_id = sink.arena.intern(&name);
                 let category_id = sink.arena.intern(&cat);
-                sink.push_slice(SliceRecord {
-                    id: sid,
-                    track_id,
-                    ts: ts_ns,
-                    dur: 0,
-                    depth,
-                    name_id,
-                    category_id,
-                    arg_set_id,
-                    parent_id,
-                    utid,
-                    upid,
-                    self_dur: 0,
-                })?;
+                self.push_pending_slice(
+                    PendingSliceEvent {
+                        track_id,
+                        ts: ts_ns,
+                        slice_id: sid,
+                        arg_set_id: arg_set_id.unwrap_or(-1),
+                        utid: utid.unwrap_or(-1),
+                        upid: upid.unwrap_or(-1),
+                        name_id,
+                        category_id,
+                        kind: SLICE_KIND_INSTANT,
+                    },
+                    sink,
+                )?;
             }
             // TYPE_COUNTER
             4 => {
@@ -1172,6 +1243,9 @@ impl PerfettoDecoder {
                 waking_ts = waking_ts.saturating_add(waking_ts_deltas[i]);
             }
             let ts_ns = (waking_ts as i64).saturating_add(self.clock_offset_ns);
+            if ts_ns < MIN_VALID_TRACE_TS_NS {
+                continue;
+            }
             let pid = waking_pid[i];
             if pid <= 0 {
                 continue;
@@ -1188,29 +1262,18 @@ impl PerfettoDecoder {
             if !comm.is_empty() {
                 sink.update_thread_name(utid, comm);
             }
-            if let Some(prev) = self.active_state.insert(
-                utid,
-                PendingThreadState {
+            self.push_pending_sched(
+                PendingSchedEvent {
                     ts: ts_ns,
-                    state: ThreadStateKind::Runnable,
-                    io_wait: 0,
-                    waker_utid: None,
+                    prev_utid: 0,
+                    next_utid: utid,
+                    prev_state: 0,
+                    cpu: -1,
+                    prio: _prio,
+                    kind: SCHED_KIND_WAKING,
                 },
-            ) {
-                let dur = (ts_ns - prev.ts).max(0);
-                if dur > 0 {
-                    sink.push_thread_state(ThreadStateRecord {
-                        ts: prev.ts,
-                        dur,
-                        utid,
-                        cpu: -1,
-                        state: prev.state,
-                        io_wait: prev.io_wait,
-                        blocked_function_id: 0,
-                        waker_utid: prev.waker_utid,
-                    })?;
-                }
-            }
+                sink,
+            )?;
         }
 
         // Next expand compact sched_switch events (delta-encoded timestamps: first is absolute).
@@ -1223,6 +1286,9 @@ impl PerfettoDecoder {
                 switch_ts = switch_ts.saturating_add(switch_ts_deltas[i]);
             }
             let ts_ns = (switch_ts as i64).saturating_add(self.clock_offset_ns);
+            if ts_ns < MIN_VALID_TRACE_TS_NS {
+                continue;
+            }
             let prev_state_raw = switch_prev_state.get(i).copied().unwrap_or(0) as u64;
             let next_pid = switch_next_pid[i];
             let next_prio = switch_next_prio.get(i).copied().unwrap_or(120);
@@ -1233,77 +1299,27 @@ impl PerfettoDecoder {
                 .unwrap_or("");
 
             sink.observe_ts(ts_ns);
-            let end_kind = ThreadStateKind::from_kernel_prev_state(prev_state_raw);
-
-            if let Some(prev) = self.active_sched.remove(&cpu) {
-                let dur = (ts_ns - prev.ts).max(0);
-                if dur > 0 {
-                    let end_state_id = sink.arena.intern(end_kind.as_str());
-                    sink.push_sched(SchedRecord {
-                        ts: prev.ts,
-                        dur,
-                        cpu,
-                        utid: prev.utid,
-                        end_state_id,
-                        prio: prev.prio,
-                    })?;
-                    sink.push_thread_state(ThreadStateRecord {
-                        ts: prev.ts,
-                        dur,
-                        utid: prev.utid,
-                        cpu,
-                        state: ThreadStateKind::Running,
-                        io_wait: 0,
-                        blocked_function_id: 0,
-                        waker_utid: None,
-                    })?;
-                }
-                self.active_state.insert(
-                    prev.utid,
-                    PendingThreadState {
-                        ts: ts_ns,
-                        state: end_kind,
-                        io_wait: if end_kind == ThreadStateKind::UninterruptibleSleep {
-                            1
-                        } else {
-                            0
-                        },
-                        waker_utid: None,
-                    },
-                );
-            }
-
-            if next_pid > 0 {
+            let next_utid = if next_pid > 0 {
                 let (_n_upid, n_utid) = sink.ensure_thread_unmapped(next_pid, next_comm);
                 if !next_comm.is_empty() {
                     sink.update_thread_name(n_utid, next_comm);
                 }
-                if let Some(wait) = self.active_state.remove(&n_utid) {
-                    let dur = (ts_ns - wait.ts).max(0);
-                    if dur > 0 {
-                        sink.push_thread_state(ThreadStateRecord {
-                            ts: wait.ts,
-                            dur,
-                            utid: n_utid,
-                            cpu,
-                            state: wait.state,
-                            io_wait: wait.io_wait,
-                            blocked_function_id: 0,
-                            waker_utid: wait
-                                .waker_utid
-                                .or_else(|| self.pending_wakers.remove(&n_utid)),
-                        })?;
-                    }
-                }
-                self.active_sched.insert(
+                n_utid
+            } else {
+                0
+            };
+            self.push_pending_sched(
+                PendingSchedEvent {
+                    ts: ts_ns,
+                    prev_utid: 0,
+                    next_utid,
+                    prev_state: prev_state_raw,
                     cpu,
-                    PendingSched {
-                        ts: ts_ns,
-                        utid: n_utid,
-                        prio: next_prio,
-                    },
-                );
-            }
+                    prio: next_prio,
+                    kind: SCHED_KIND_SWITCH,
+                },
+                sink,
+            )?;
         }
         Ok(())
     }
@@ -1405,6 +1421,7 @@ impl PerfettoDecoder {
                         utid: Some(utid),
                         upid: Some(upid),
                         self_dur: 0,
+                        is_incomplete: false,
                     })?;
                 }
                 82 => {
@@ -1461,6 +1478,7 @@ impl PerfettoDecoder {
                         utid: Some(utid),
                         upid: Some(upid),
                         self_dur: 0,
+                        is_incomplete: false,
                     })?;
                 }
                 109 => {
@@ -1524,6 +1542,7 @@ impl PerfettoDecoder {
                         utid: Some(utid),
                         upid: Some(upid),
                         self_dur: 0,
+                        is_incomplete: false,
                     })?;
                 }
                 _ => {}
@@ -1560,81 +1579,72 @@ impl PerfettoDecoder {
 
         match phase {
             b'B' => {
+                if ts_ns < MIN_VALID_TRACE_TS_NS {
+                    return Ok(());
+                }
                 let name = parts.next().unwrap_or("");
                 let track_id = sink.ensure_thread_track(utid, upid, "");
-                let stack = self.slice_stacks.entry(track_id).or_default();
-                let parent_id = stack.last().map(|s| s.id);
-                let depth = stack.len() as i32;
                 let sid = sink.next_slice_id();
                 let name_id = sink.arena.intern(name);
                 let category_id = sink.arena.intern("atrace");
-                stack.push(OpenSlice {
-                    id: sid,
-                    track_id,
-                    ts: ts_ns,
-                    depth,
-                    name_id,
-                    category_id,
-                    arg_set_id: None,
-                    parent_id,
-                    utid: Some(utid),
-                    upid: Some(upid),
-                    child_dur_sum: 0,
-                });
+                self.push_pending_slice(
+                    PendingSliceEvent {
+                        track_id,
+                        ts: ts_ns,
+                        slice_id: sid,
+                        arg_set_id: -1,
+                        utid,
+                        upid,
+                        name_id,
+                        category_id,
+                        kind: SLICE_KIND_BEGIN,
+                    },
+                    sink,
+                )?;
             }
             b'E' => {
-                let track_id = sink.ensure_thread_track(utid, upid, "");
-                if let Some(open) = self.slice_stacks.get_mut(&track_id).and_then(|s| s.pop()) {
-                    let dur = (ts_ns - open.ts).max(0);
-                    let self_dur = (dur - open.child_dur_sum).max(0);
-                    if let Some(parent) = self
-                        .slice_stacks
-                        .get_mut(&track_id)
-                        .and_then(|s| s.last_mut())
-                    {
-                        parent.child_dur_sum = parent.child_dur_sum.saturating_add(dur);
-                    }
-                    sink.push_slice(SliceRecord {
-                        id: open.id,
-                        track_id: open.track_id,
-                        ts: open.ts,
-                        dur,
-                        depth: open.depth,
-                        name_id: open.name_id,
-                        category_id: open.category_id,
-                        arg_set_id: None,
-                        parent_id: open.parent_id,
-                        utid: open.utid,
-                        upid: open.upid,
-                        self_dur,
-                    })?;
+                if ts_ns < MIN_VALID_TRACE_TS_NS {
+                    return Ok(());
                 }
+                let track_id = sink.ensure_thread_track(utid, upid, "");
+                self.push_pending_slice(
+                    PendingSliceEvent {
+                        track_id,
+                        ts: ts_ns,
+                        slice_id: 0,
+                        arg_set_id: -1,
+                        utid,
+                        upid,
+                        name_id: 0,
+                        category_id: 0,
+                        kind: SLICE_KIND_END,
+                    },
+                    sink,
+                )?;
             }
             b'I' | b'N' => {
+                if ts_ns < MIN_VALID_TRACE_TS_NS {
+                    return Ok(());
+                }
                 let name = parts.next().unwrap_or("");
                 let track_id = sink.ensure_thread_track(utid, upid, "");
-                let depth = self
-                    .slice_stacks
-                    .get(&track_id)
-                    .map(|s| s.len() as i32)
-                    .unwrap_or(0);
                 let sid = sink.next_slice_id();
                 let name_id = sink.arena.intern(name);
                 let category_id = sink.arena.intern("atrace");
-                sink.push_slice(SliceRecord {
-                    id: sid,
-                    track_id,
-                    ts: ts_ns,
-                    dur: 0,
-                    depth,
-                    name_id,
-                    category_id,
-                    arg_set_id: None,
-                    parent_id: None,
-                    utid: Some(utid),
-                    upid: Some(upid),
-                    self_dur: 0,
-                })?;
+                self.push_pending_slice(
+                    PendingSliceEvent {
+                        track_id,
+                        ts: ts_ns,
+                        slice_id: sid,
+                        arg_set_id: -1,
+                        utid,
+                        upid,
+                        name_id,
+                        category_id,
+                        kind: SLICE_KIND_INSTANT,
+                    },
+                    sink,
+                )?;
             }
             b'C' => {
                 let name = parts.next().unwrap_or("");
@@ -1651,45 +1661,32 @@ impl PerfettoDecoder {
                 })?;
             }
             b'S' | b'F' => {
+                if ts_ns < MIN_VALID_TRACE_TS_NS {
+                    return Ok(());
+                }
                 let name = parts.next().unwrap_or("");
                 let cookie = parts.next().unwrap_or("0");
                 // Pass bare `name` (never `#{cookie}`) so async tracks deduplicate cleanly.
                 let track_id = sink.ensure_async_track(name, Some(upid));
-                let stack_key = (track_id, cookie.to_string());
-                if phase == b'S' {
-                    let sid = sink.next_slice_id();
-                    let name_id = sink.arena.intern(name);
-                    let category_id = sink.arena.intern("async");
-                    self.async_stacks.entry(stack_key).or_default().push(OpenSlice {
-                        id: sid,
+                let cookie_hash = hash_cookie(cookie);
+                let (name_id, category_id) = if phase == b'S' {
+                    (sink.arena.intern(name), sink.arena.intern("async"))
+                } else {
+                    (0, 0)
+                };
+                self.push_pending_async(
+                    PendingAsyncEvent {
                         track_id,
+                        cookie_hash,
                         ts: ts_ns,
-                        depth: 0,
+                        utid,
+                        upid,
                         name_id,
                         category_id,
-                        arg_set_id: None,
-                        parent_id: None,
-                        utid: Some(utid),
-                        upid: Some(upid),
-                        child_dur_sum: 0,
-                    });
-                } else if let Some(open) = self.async_stacks.get_mut(&stack_key).and_then(|s| s.pop()) {
-                    let dur = (ts_ns - open.ts).max(0);
-                    sink.push_slice(SliceRecord {
-                        id: open.id,
-                        track_id: open.track_id,
-                        ts: open.ts,
-                        dur,
-                        depth: 0,
-                        name_id: open.name_id,
-                        category_id: open.category_id,
-                        arg_set_id: None,
-                        parent_id: None,
-                        utid: open.utid,
-                        upid: open.upid,
-                        self_dur: dur,
-                    })?;
-                }
+                        is_start: if phase == b'S' { 1 } else { 0 },
+                    },
+                    sink,
+                )?;
             }
             _ => {}
         }
@@ -1703,6 +1700,9 @@ impl PerfettoDecoder {
         buf: &[u8],
         sink: &mut IngestSink<'_>,
     ) -> EngineResult<()> {
+        if ts_ns < MIN_VALID_TRACE_TS_NS {
+            return Ok(());
+        }
         let mut r = ProtoReader::new(buf);
         let mut prev_comm = String::new();
         let mut prev_pid = 0i32;
@@ -1714,88 +1714,48 @@ impl PerfettoDecoder {
 
         while let Some(field) = r.next_field()? {
             match field.number {
-                1 => prev_comm = field.as_str().to_string(),
+                1 => prev_comm = clean_proto_str(field.as_str()).to_string(),
                 2 => prev_pid = field.as_i32(),
                 3 => prev_prio = field.as_i32(),
                 4 => prev_state = field.as_u64(),
-                5 => next_comm = field.as_str().to_string(),
+                5 => next_comm = clean_proto_str(field.as_str()).to_string(),
                 6 => next_pid = field.as_i32(),
                 7 => next_prio = field.as_i32(),
                 _ => {}
             }
         }
 
-        let end_kind = ThreadStateKind::from_kernel_prev_state(prev_state);
-        if let Some(prev) = self.active_sched.remove(&cpu) {
-            let dur = (ts_ns - prev.ts).max(0);
-            if dur > 0 {
-                let end_state_id = sink.arena.intern(end_kind.as_str());
-                sink.push_sched(SchedRecord {
-                    ts: prev.ts,
-                    dur,
-                    cpu,
-                    utid: prev.utid,
-                    end_state_id,
-                    prio: prev.prio,
-                })?;
-                sink.push_thread_state(ThreadStateRecord {
-                    ts: prev.ts,
-                    dur,
-                    utid: prev.utid,
-                    cpu,
-                    state: ThreadStateKind::Running,
-                    io_wait: 0,
-                    blocked_function_id: 0,
-                    waker_utid: None,
-                })?;
-            }
-        }
-
-        if prev_pid > 0 {
+        let prev_utid = if prev_pid > 0 {
             let (_p_upid, p_utid) = sink.ensure_thread_unmapped(prev_pid, &prev_comm);
             if !prev_comm.is_empty() {
                 sink.update_thread_name(p_utid, &prev_comm);
             }
-            self.active_state.insert(
-                p_utid,
-                PendingThreadState {
-                    ts: ts_ns,
-                    state: end_kind,
-                    io_wait: if end_kind == ThreadStateKind::UninterruptibleSleep { 1 } else { 0 },
-                    waker_utid: None,
-                },
-            );
-        }
-
-        if next_pid > 0 {
+            p_utid
+        } else {
+            0
+        };
+        let next_utid = if next_pid > 0 {
             let (_n_upid, n_utid) = sink.ensure_thread_unmapped(next_pid, &next_comm);
             if !next_comm.is_empty() {
                 sink.update_thread_name(n_utid, &next_comm);
             }
-            if let Some(wait) = self.active_state.remove(&n_utid) {
-                let dur = (ts_ns - wait.ts).max(0);
-                if dur > 0 {
-                    sink.push_thread_state(ThreadStateRecord {
-                        ts: wait.ts,
-                        dur,
-                        utid: n_utid,
-                        cpu,
-                        state: wait.state,
-                        io_wait: wait.io_wait,
-                        blocked_function_id: 0,
-                        waker_utid: wait.waker_utid.or_else(|| self.pending_wakers.remove(&n_utid)),
-                    })?;
-                }
-            }
-            self.active_sched.insert(
+            n_utid
+        } else {
+            0
+        };
+
+        self.push_pending_sched(
+            PendingSchedEvent {
+                ts: ts_ns,
+                prev_utid,
+                next_utid,
+                prev_state,
                 cpu,
-                PendingSched {
-                    ts: ts_ns,
-                    utid: n_utid,
-                    prio: if next_prio != 0 { next_prio } else { prev_prio },
-                },
-            );
-        }
+                prio: if next_prio != 0 { next_prio } else { prev_prio },
+                kind: SCHED_KIND_SWITCH,
+            },
+            sink,
+        )?;
         Ok(())
     }
 
@@ -1806,43 +1766,41 @@ impl PerfettoDecoder {
         buf: &[u8],
         sink: &mut IngestSink<'_>,
     ) -> EngineResult<()> {
+        if ts_ns < MIN_VALID_TRACE_TS_NS {
+            return Ok(());
+        }
         let mut r = ProtoReader::new(buf);
         let mut wakee_pid = 0i32;
         let mut wakee_comm = String::new();
         while let Some(field) = r.next_field()? {
             match field.number {
-                1 => wakee_comm = field.as_str().to_string(),
+                1 => wakee_comm = clean_proto_str(field.as_str()).to_string(),
                 2 => wakee_pid = field.as_i32(),
                 _ => {}
             }
         }
         if wakee_pid > 0 {
             let (_w_upid, w_utid) = sink.ensure_thread_unmapped(wakee_pid, &wakee_comm);
-            let (_src_upid, src_utid) = sink.ensure_thread_unmapped(waker_pid, "");
-            if let Some(prev) = self.active_state.insert(
-                w_utid,
-                PendingThreadState {
-                    ts: ts_ns,
-                    state: ThreadStateKind::Runnable,
-                    io_wait: 0,
-                    waker_utid: Some(src_utid),
-                },
-            ) {
-                let dur = (ts_ns - prev.ts).max(0);
-                if dur > 0 {
-                    sink.push_thread_state(ThreadStateRecord {
-                        ts: prev.ts,
-                        dur,
-                        utid: w_utid,
-                        cpu: -1,
-                        state: prev.state,
-                        io_wait: prev.io_wait,
-                        blocked_function_id: 0,
-                        waker_utid: prev.waker_utid,
-                    })?;
-                }
+            if !wakee_comm.is_empty() {
+                sink.update_thread_name(w_utid, &wakee_comm);
             }
-            self.pending_wakers.insert(w_utid, src_utid);
+            let src_utid = if waker_pid > 0 {
+                sink.ensure_thread_unmapped(waker_pid, "").1
+            } else {
+                0
+            };
+            self.push_pending_sched(
+                PendingSchedEvent {
+                    ts: ts_ns,
+                    prev_utid: src_utid,
+                    next_utid: w_utid,
+                    prev_state: 0,
+                    cpu: -1,
+                    prio: 120,
+                    kind: SCHED_KIND_WAKING,
+                },
+                sink,
+            )?;
         }
         Ok(())
     }
@@ -2361,19 +2319,409 @@ impl PerfettoDecoder {
         Ok(())
     }
 
-    /// Close all open slices, sched intervals, and thread states at trace EOF.
-    pub fn finish(&mut self, sink: &mut IngestSink<'_>) -> EngineResult<()> {
-        let end_ts = sink.max_ts.max(sink.min_ts);
-        let stacks = std::mem::take(&mut self.slice_stacks);
-        for (_, mut stack) in stacks {
-            while let Some(open) = stack.pop() {
-                let dur = (end_ts - open.ts).max(0);
-                let self_dur = (dur - open.child_dur_sum).max(0);
+    fn push_pending_slice(
+        &mut self,
+        ev: PendingSliceEvent,
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        if ev.ts > self.max_seen_slice_ts {
+            self.max_seen_slice_ts = ev.ts;
+        }
+        self.pending_slice_events.push(ev);
+        if self.pending_slice_events.len() >= MAX_PENDING_SLICE_EVENTS {
+            let cutoff = self.max_seen_slice_ts.saturating_sub(REORDER_OVERLAP_NS);
+            if cutoff > MIN_VALID_TRACE_TS_NS {
+                self.replay_slice_events(Some(cutoff), MAX_INTERMEDIATE_SPAN_NS, sink)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_pending_async(
+        &mut self,
+        ev: PendingAsyncEvent,
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        if ev.ts > self.max_seen_async_ts {
+            self.max_seen_async_ts = ev.ts;
+        }
+        self.pending_async_events.push(ev);
+        if self.pending_async_events.len() >= MAX_PENDING_ASYNC_EVENTS {
+            let cutoff = self.max_seen_async_ts.saturating_sub(REORDER_OVERLAP_NS);
+            if cutoff > MIN_VALID_TRACE_TS_NS {
+                self.replay_async_events(Some(cutoff), MAX_INTERMEDIATE_SPAN_NS, sink)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_pending_sched(
+        &mut self,
+        ev: PendingSchedEvent,
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        if ev.ts > self.max_seen_sched_ts {
+            self.max_seen_sched_ts = ev.ts;
+        }
+        self.pending_sched_events.push(ev);
+        if self.pending_sched_events.len() >= MAX_PENDING_SCHED_EVENTS {
+            let cutoff = self.max_seen_sched_ts.saturating_sub(REORDER_OVERLAP_NS);
+            if cutoff > MIN_VALID_TRACE_TS_NS {
+                self.replay_sched_events(Some(cutoff), MAX_INTERMEDIATE_SPAN_NS, sink)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn replay_slice_events(
+        &mut self,
+        cutoff_ts: Option<i64>,
+        max_allowed_dur: i64,
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut events = std::mem::take(&mut self.pending_slice_events);
+        if events.is_empty() {
+            return Ok(());
+        }
+        events.sort_unstable_by_key(|e| (e.track_id, e.ts, e.kind));
+        let mut deferred: Vec<PendingSliceEvent> = Vec::new();
+        for ev in events {
+            if let Some(cut) = cutoff_ts {
+                if ev.ts > cut {
+                    deferred.push(ev);
+                    continue;
+                }
+            }
+            match ev.kind {
+                SLICE_KIND_BEGIN => {
+                    let stack = self.slice_stacks.entry(ev.track_id).or_default();
+                    let parent_id = stack.last().map(|s| s.id);
+                    let depth = stack.len() as i32;
+                    stack.push(OpenSlice {
+                        id: ev.slice_id,
+                        track_id: ev.track_id,
+                        ts: ev.ts,
+                        depth,
+                        name_id: ev.name_id,
+                        category_id: ev.category_id,
+                        arg_set_id: if ev.arg_set_id >= 0 {
+                            Some(ev.arg_set_id)
+                        } else {
+                            None
+                        },
+                        parent_id,
+                        utid: if ev.utid >= 0 { Some(ev.utid) } else { None },
+                        upid: if ev.upid >= 0 { Some(ev.upid) } else { None },
+                        child_dur_sum: 0,
+                    });
+                }
+                SLICE_KIND_END => {
+                    if let Some(open) = self
+                        .slice_stacks
+                        .get_mut(&ev.track_id)
+                        .and_then(|s| s.pop())
+                    {
+                        let raw_dur = ev.ts.saturating_sub(open.ts);
+                        if raw_dur < 0 || raw_dur > max_allowed_dur {
+                            continue;
+                        }
+                        let self_dur = (raw_dur - open.child_dur_sum).max(0);
+                        if let Some(parent) = self
+                            .slice_stacks
+                            .get_mut(&ev.track_id)
+                            .and_then(|s| s.last_mut())
+                        {
+                            parent.child_dur_sum = parent.child_dur_sum.saturating_add(raw_dur);
+                        }
+                        sink.push_slice(SliceRecord {
+                            id: open.id,
+                            track_id: open.track_id,
+                            ts: open.ts,
+                            dur: raw_dur,
+                            depth: open.depth,
+                            name_id: open.name_id,
+                            category_id: open.category_id,
+                            arg_set_id: open.arg_set_id,
+                            parent_id: open.parent_id,
+                            utid: open.utid,
+                            upid: open.upid,
+                            self_dur,
+                            is_incomplete: false,
+                        })?;
+                    }
+                }
+                _ => {
+                    let depth = self
+                        .slice_stacks
+                        .get(&ev.track_id)
+                        .map(|s| s.len() as i32)
+                        .unwrap_or(0);
+                    let parent_id = self
+                        .slice_stacks
+                        .get(&ev.track_id)
+                        .and_then(|s| s.last().map(|p| p.id));
+                    sink.push_slice(SliceRecord {
+                        id: ev.slice_id,
+                        track_id: ev.track_id,
+                        ts: ev.ts,
+                        dur: 0,
+                        depth,
+                        name_id: ev.name_id,
+                        category_id: ev.category_id,
+                        arg_set_id: if ev.arg_set_id >= 0 {
+                            Some(ev.arg_set_id)
+                        } else {
+                            None
+                        },
+                        parent_id,
+                        utid: if ev.utid >= 0 { Some(ev.utid) } else { None },
+                        upid: if ev.upid >= 0 { Some(ev.upid) } else { None },
+                        self_dur: 0,
+                        is_incomplete: false,
+                    })?;
+                }
+            }
+        }
+        self.pending_slice_events = deferred;
+        Ok(())
+    }
+
+    fn replay_async_events(
+        &mut self,
+        cutoff_ts: Option<i64>,
+        max_allowed_dur: i64,
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut events = std::mem::take(&mut self.pending_async_events);
+        if events.is_empty() {
+            return Ok(());
+        }
+        events.sort_unstable_by_key(|e| (e.track_id, e.cookie_hash, e.ts, e.is_start));
+        let mut deferred: Vec<PendingAsyncEvent> = Vec::new();
+        for ev in events {
+            if let Some(cut) = cutoff_ts {
+                if ev.ts > cut {
+                    deferred.push(ev);
+                    continue;
+                }
+            }
+            let key = (ev.track_id, ev.cookie_hash);
+            if ev.is_start != 0 {
+                let sid = sink.next_slice_id();
+                self.async_stacks.entry(key).or_default().push(OpenSlice {
+                    id: sid,
+                    track_id: ev.track_id,
+                    ts: ev.ts,
+                    depth: 0,
+                    name_id: ev.name_id,
+                    category_id: ev.category_id,
+                    arg_set_id: None,
+                    parent_id: None,
+                    utid: Some(ev.utid),
+                    upid: Some(ev.upid),
+                    child_dur_sum: 0,
+                });
+            } else if let Some(open) = self.async_stacks.get_mut(&key).and_then(|s| s.pop()) {
+                let raw_dur = ev.ts.saturating_sub(open.ts);
+                if raw_dur < 0 || raw_dur > max_allowed_dur {
+                    continue;
+                }
                 sink.push_slice(SliceRecord {
                     id: open.id,
                     track_id: open.track_id,
                     ts: open.ts,
-                    dur,
+                    dur: raw_dur,
+                    depth: 0,
+                    name_id: open.name_id,
+                    category_id: open.category_id,
+                    arg_set_id: None,
+                    parent_id: None,
+                    utid: open.utid,
+                    upid: open.upid,
+                    self_dur: raw_dur,
+                    is_incomplete: false,
+                })?;
+            }
+        }
+        self.pending_async_events = deferred;
+        Ok(())
+    }
+
+    fn replay_sched_events(
+        &mut self,
+        cutoff_ts: Option<i64>,
+        max_allowed_dur: i64,
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut events = std::mem::take(&mut self.pending_sched_events);
+        if events.is_empty() {
+            return Ok(());
+        }
+        events.sort_unstable_by_key(|e| (e.ts, e.kind));
+        let mut deferred: Vec<PendingSchedEvent> = Vec::new();
+        for ev in events {
+            if let Some(cut) = cutoff_ts {
+                if ev.ts > cut {
+                    deferred.push(ev);
+                    continue;
+                }
+            }
+            if ev.ts < MIN_VALID_TRACE_TS_NS {
+                continue;
+            }
+            if ev.kind == SCHED_KIND_WAKING {
+                let wakee_utid = ev.next_utid;
+                if wakee_utid <= 0 {
+                    continue;
+                }
+                let waker = if ev.prev_utid > 0 {
+                    Some(ev.prev_utid)
+                } else {
+                    None
+                };
+                if let Some(prev) = self.active_state.insert(
+                    wakee_utid,
+                    PendingThreadState {
+                        ts: ev.ts,
+                        state: ThreadStateKind::Runnable,
+                        io_wait: 0,
+                        waker_utid: waker,
+                    },
+                ) {
+                    if prev.ts >= MIN_VALID_TRACE_TS_NS && ev.ts > prev.ts {
+                        let dur = ev.ts.saturating_sub(prev.ts);
+                        if dur > 0 && dur <= max_allowed_dur {
+                            sink.push_thread_state(ThreadStateRecord {
+                                ts: prev.ts,
+                                dur,
+                                utid: wakee_utid,
+                                cpu: -1,
+                                state: prev.state,
+                                io_wait: prev.io_wait,
+                                blocked_function_id: 0,
+                                waker_utid: prev.waker_utid,
+                            })?;
+                        }
+                    }
+                }
+                if let Some(src) = waker {
+                    self.pending_wakers.insert(wakee_utid, src);
+                }
+            } else {
+                let end_kind = ThreadStateKind::from_kernel_prev_state(ev.prev_state);
+                if let Some(prev) = self.active_sched.remove(&ev.cpu) {
+                    if prev.ts >= MIN_VALID_TRACE_TS_NS && ev.ts > prev.ts {
+                        let dur = ev.ts.saturating_sub(prev.ts);
+                        if dur > 0 && dur <= max_allowed_dur {
+                            let end_state_id = sink.arena.intern(end_kind.as_str());
+                            sink.push_sched(SchedRecord {
+                                ts: prev.ts,
+                                dur,
+                                cpu: ev.cpu,
+                                utid: prev.utid,
+                                end_state_id,
+                                prio: prev.prio,
+                            })?;
+                            sink.push_thread_state(ThreadStateRecord {
+                                ts: prev.ts,
+                                dur,
+                                utid: prev.utid,
+                                cpu: ev.cpu,
+                                state: ThreadStateKind::Running,
+                                io_wait: 0,
+                                blocked_function_id: 0,
+                                waker_utid: None,
+                            })?;
+                        }
+                    }
+                    if ev.prev_utid <= 0 {
+                        self.active_state.insert(
+                            prev.utid,
+                            PendingThreadState {
+                                ts: ev.ts,
+                                state: end_kind,
+                                io_wait: if end_kind == ThreadStateKind::UninterruptibleSleep {
+                                    1
+                                } else {
+                                    0
+                                },
+                                waker_utid: None,
+                            },
+                        );
+                    }
+                }
+                if ev.prev_utid > 0 {
+                    self.active_state.insert(
+                        ev.prev_utid,
+                        PendingThreadState {
+                            ts: ev.ts,
+                            state: end_kind,
+                            io_wait: if end_kind == ThreadStateKind::UninterruptibleSleep {
+                                1
+                            } else {
+                                0
+                            },
+                            waker_utid: None,
+                        },
+                    );
+                }
+                if ev.next_utid > 0 {
+                    if let Some(wait) = self.active_state.remove(&ev.next_utid) {
+                        if wait.ts >= MIN_VALID_TRACE_TS_NS && ev.ts > wait.ts {
+                            let dur = ev.ts.saturating_sub(wait.ts);
+                            if dur > 0 && dur <= max_allowed_dur {
+                                sink.push_thread_state(ThreadStateRecord {
+                                    ts: wait.ts,
+                                    dur,
+                                    utid: ev.next_utid,
+                                    cpu: ev.cpu,
+                                    state: wait.state,
+                                    io_wait: wait.io_wait,
+                                    blocked_function_id: 0,
+                                    waker_utid: wait
+                                        .waker_utid
+                                        .or_else(|| self.pending_wakers.remove(&ev.next_utid)),
+                                })?;
+                            }
+                        }
+                    }
+                    self.active_sched.insert(
+                        ev.cpu,
+                        PendingSched {
+                            ts: ev.ts,
+                            utid: ev.next_utid,
+                            prio: ev.prio,
+                        },
+                    );
+                }
+            }
+        }
+        self.pending_sched_events = deferred;
+        Ok(())
+    }
+
+    /// Chronologically replays all buffered events, marks unclosed slices with `dur = 0` and
+    /// `is_incomplete = true` (NEVER fabricating `end_ts - open.ts`), drops dangling EOF sched/state
+    /// entries, and releases all temporary scratch buffers.
+    pub fn finish(&mut self, sink: &mut IngestSink<'_>) -> EngineResult<()> {
+        let trace_span = if sink.max_ts > sink.min_ts && sink.min_ts >= MIN_VALID_TRACE_TS_NS {
+            sink.max_ts.saturating_sub(sink.min_ts)
+        } else {
+            MAX_INTERMEDIATE_SPAN_NS
+        };
+
+        self.replay_slice_events(None, trace_span, sink)?;
+        self.replay_async_events(None, trace_span, sink)?;
+        self.replay_sched_events(None, trace_span, sink)?;
+
+        let stacks = std::mem::take(&mut self.slice_stacks);
+        for (_, mut stack) in stacks {
+            while let Some(open) = stack.pop() {
+                sink.push_slice(SliceRecord {
+                    id: open.id,
+                    track_id: open.track_id,
+                    ts: open.ts,
+                    dur: 0,
                     depth: open.depth,
                     name_id: open.name_id,
                     category_id: open.category_id,
@@ -2381,19 +2729,19 @@ impl PerfettoDecoder {
                     parent_id: open.parent_id,
                     utid: open.utid,
                     upid: open.upid,
-                    self_dur,
+                    self_dur: 0,
+                    is_incomplete: true,
                 })?;
             }
         }
         let async_stacks = std::mem::take(&mut self.async_stacks);
         for (_, mut stack) in async_stacks {
             while let Some(open) = stack.pop() {
-                let dur = (end_ts - open.ts).max(0);
                 sink.push_slice(SliceRecord {
                     id: open.id,
                     track_id: open.track_id,
                     ts: open.ts,
-                    dur,
+                    dur: 0,
                     depth: 0,
                     name_id: open.name_id,
                     category_id: open.category_id,
@@ -2401,41 +2749,45 @@ impl PerfettoDecoder {
                     parent_id: None,
                     utid: open.utid,
                     upid: open.upid,
-                    self_dur: dur,
+                    self_dur: 0,
+                    is_incomplete: true,
                 })?;
             }
         }
-        let scheds = std::mem::take(&mut self.active_sched);
-        let end_state_id = sink.arena.intern("?");
-        for (cpu, s) in scheds {
-            let dur = (end_ts - s.ts).max(0);
-            if dur > 0 {
-                sink.push_sched(SchedRecord {
-                    ts: s.ts,
-                    dur,
-                    cpu,
-                    utid: s.utid,
-                    end_state_id,
-                    prio: s.prio,
-                })?;
-            }
-        }
-        let states = std::mem::take(&mut self.active_state);
-        for (utid, st) in states {
-            let dur = (end_ts - st.ts).max(0);
-            if dur > 0 {
-                sink.push_thread_state(ThreadStateRecord {
-                    ts: st.ts,
-                    dur,
-                    utid,
-                    cpu: -1,
-                    state: st.state,
-                    io_wait: st.io_wait,
-                    blocked_function_id: 0,
-                    waker_utid: st.waker_utid,
-                })?;
-            }
-        }
+
+        // Release all temporary scratch memory immediately after EOF replay.
+        self.pending_slice_events.clear();
+        self.pending_slice_events.shrink_to_fit();
+        self.pending_async_events.clear();
+        self.pending_async_events.shrink_to_fit();
+        self.pending_sched_events.clear();
+        self.pending_sched_events.shrink_to_fit();
+        self.active_sched.clear();
+        self.active_sched.shrink_to_fit();
+        self.active_state.clear();
+        self.active_state.shrink_to_fit();
+        self.pending_wakers.clear();
+        self.pending_wakers.shrink_to_fit();
+        self.open_flows.clear();
+        self.open_flows.shrink_to_fit();
+        self.pending_binders.clear();
+        self.pending_binders.shrink_to_fit();
+        self.pending_frames.clear();
+        self.pending_frames.shrink_to_fit();
+        self.intern_by_seq.clear();
+        self.intern_by_seq.shrink_to_fit();
+        self.track_uuid_to_id.clear();
+        self.track_uuid_to_id.shrink_to_fit();
+        self.track_uuid_owner.clear();
+        self.track_uuid_owner.shrink_to_fit();
+        self.heap_scratch.clear();
+        self.heap_scratch.shrink_to_fit();
+        self.profile_scratch.strings.clear();
+        self.profile_scratch.strings.shrink_to_fit();
+        self.profile_scratch.frames.clear();
+        self.profile_scratch.frames.shrink_to_fit();
+        self.profile_scratch.callstacks.clear();
+        self.profile_scratch.callstacks.shrink_to_fit();
         Ok(())
     }
 }

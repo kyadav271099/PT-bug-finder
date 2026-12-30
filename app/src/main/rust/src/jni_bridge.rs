@@ -958,7 +958,7 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
                             args.push(serde_json::json!({ "key": k, "value": v }));
                         }
                     }
-                }
+                };
             }
         }
 

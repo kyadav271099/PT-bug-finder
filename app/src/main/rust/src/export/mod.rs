@@ -809,10 +809,12 @@ fn render_selected_app_bugs_txt(
     ));
     out.push_str("============================================================\n\n");
 
-    if !report.top_improvements.is_empty() {
+    let app_improvements =
+        crate::analyzer::bug_finder::build_top_improvements_from_refs(&filtered);
+    if !app_improvements.is_empty() {
         out.push_str("TOP PRIORITIZED IMPROVEMENT CHECKLIST\n");
         out.push_str("------------------------------------------------------------\n");
-        for item in &report.top_improvements {
+        for item in &app_improvements {
             out.push_str(&format!(
                 "[ ] #{} [{}] {} ({} hits, {:.1} ms total)\n    Action: {}\n",
                 item.rank,

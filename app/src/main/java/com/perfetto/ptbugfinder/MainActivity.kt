@@ -98,7 +98,9 @@ import com.perfetto.ptbugfinder.ui.theme.PTBugFinderTheme
 
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: MainViewModel by viewModels()
+    private val viewModel: MainViewModel by viewModels {
+        MainViewModel.provideFactory(application)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -368,6 +370,9 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                         onHitTest = viewModel::onVulkanHitTest,
                         onSurfaceReady = viewModel::resubmitCurrentViewport,
                         onViewportChanged = viewModel::onViewportGestureMoved,
+                        onViewportSizeChanged = viewModel::updateViewportSizePx,
+                        onDismissDetails = viewModel::dismissDetailsDrawer,
+                        onResetZoom = viewModel::resetZoomFitAll,
                         onSelectProcess = viewModel::selectTargetProcess,
                         onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
                         onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
@@ -418,6 +423,9 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                             onHitTest = viewModel::onVulkanHitTest,
                             onSurfaceReady = viewModel::resubmitCurrentViewport,
                             onViewportChanged = viewModel::onViewportGestureMoved,
+                            onViewportSizeChanged = viewModel::updateViewportSizePx,
+                            onDismissDetails = viewModel::dismissDetailsDrawer,
+                            onResetZoom = viewModel::resetZoomFitAll,
                             onSelectProcess = viewModel::selectTargetProcess,
                             onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
                             onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,

@@ -46,9 +46,7 @@ public:
     /// Finds a memory type matching `type_filter` and `properties`.
     std::uint32_t find_memory_type(std::uint32_t type_filter, VkMemoryPropertyFlags properties) const noexcept;
 
-    /// Returns 2x2 row-major preTransform rotation matrix matching `current_transform_`.
-    /// Maps logical clip coordinates into rotated swapchain clip space so SurfaceFlinger
-    /// skips extra GPU rotation composition.
+    /// Returns column-major 2x2 preTransform rotation matrix matching `current_transform_`.
     void get_pretransform_matrix(float out_mat2x2[4]) const noexcept;
 
     /// Logical viewport dimensions (pre-rotation).
@@ -82,6 +80,7 @@ public:
     bool uses_host_image_copy_ext() const noexcept { return used_hic_ext_; }
     std::uint32_t api_version() const noexcept { return negotiated_version_; }
     bool has_swapchain() const noexcept { return swapchain_ != VK_NULL_HANDLE; }
+    bool is_surface_attached() const noexcept { return surface_attached_.load(std::memory_order_acquire); }
     bool is_device_ready() const noexcept { return device_ != VK_NULL_HANDLE; }
     void mark_swapchain_suboptimal(bool value = true) noexcept {
         swapchain_suboptimal_.store(value, std::memory_order_release);
@@ -135,6 +134,7 @@ private:
     bool use_sync2_ = false;
     bool use_host_image_copy_ = false;
     bool used_hic_ext_ = false;
+    std::atomic<bool> surface_attached_{ false };
     std::atomic<bool> swapchain_suboptimal_{ false };
 };
 
