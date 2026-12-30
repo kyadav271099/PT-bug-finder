@@ -2,6 +2,9 @@ name: Build & Release PT bug finder
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - "v*"
   workflow_dispatch:
@@ -77,6 +80,8 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: current
 
       - name: Setup Release Keystore
         env:
@@ -106,8 +111,13 @@ jobs:
 
       - name: Build Release APK & AAB
         run: |
-          chmod +x ./gradlew
-          ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+          $GRADLE_CMD assembleRelease bundleRelease --no-daemon --stacktrace
 
       - name: Verify 16 KB ELF & APK Alignment
         run: |
