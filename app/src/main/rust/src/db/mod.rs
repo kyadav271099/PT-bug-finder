@@ -988,7 +988,7 @@ impl<'a> IngestSink<'a> {
     }
 
     pub fn finalize(
-        mut self,
+        self,
         format: TraceFormat,
         file_size_bytes: u64,
         packets_lost: i64,

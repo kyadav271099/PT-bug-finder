@@ -536,7 +536,7 @@ pub fn export_viewport_into(
                         reserved: 0,
                     });
                 }
-            }
+            };
         }
     }
 
