@@ -4,6 +4,7 @@
 #include "vk_loader.hpp"
 
 #include <android/native_window.h>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -82,9 +83,20 @@ public:
     std::uint32_t api_version() const noexcept { return negotiated_version_; }
     bool has_swapchain() const noexcept { return swapchain_ != VK_NULL_HANDLE; }
     bool is_device_ready() const noexcept { return device_ != VK_NULL_HANDLE; }
+    void mark_swapchain_suboptimal(bool value = true) noexcept {
+        swapchain_suboptimal_.store(value, std::memory_order_release);
+    }
+    bool is_swapchain_suboptimal() const noexcept {
+        return swapchain_suboptimal_.load(std::memory_order_acquire);
+    }
 
 private:
-    bool create_swapchain_internal(std::uint32_t hint_width, std::uint32_t hint_height, const char* op_label);
+    bool create_swapchain_internal(
+        std::uint32_t hint_width,
+        std::uint32_t hint_height,
+        const char* op_label,
+        const VkSurfaceCapabilitiesKHR* pre_caps = nullptr
+    );
     void destroy_swapchain_internal() noexcept;
     bool create_render_pass_fallback();
     bool create_framebuffers_fallback();
@@ -123,6 +135,7 @@ private:
     bool use_sync2_ = false;
     bool use_host_image_copy_ = false;
     bool used_hic_ext_ = false;
+    std::atomic<bool> swapchain_suboptimal_{ false };
 };
 
 } // namespace ptbf::vk

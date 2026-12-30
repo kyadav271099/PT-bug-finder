@@ -4,12 +4,41 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string_view>
 
 namespace ptbf::proto {
 
 inline constexpr std::uint32_t kViewportMagic = 0x50544246u; // "PTBF"
 inline constexpr std::uint32_t kViewportFormatVersion = 1u;
+inline constexpr std::size_t kMaxViewportBufferBytes = 8u * 1024u * 1024u; // 8 MiB hard cap
+
+enum class ParseStatus : std::uint8_t {
+    Ok = 0,
+    NullInput,
+    TruncatedHeader,
+    MagicMismatch,
+    VersionMismatch,
+    TotalBytesTooSmall,
+    TotalBytesExceedsCap,
+    TotalBytesExceedsInput,
+    SectionOverflow,
+};
+
+inline const char* parse_status_name(ParseStatus status) noexcept {
+    switch (status) {
+        case ParseStatus::Ok: return "ok";
+        case ParseStatus::NullInput: return "null_input";
+        case ParseStatus::TruncatedHeader: return "truncated_header";
+        case ParseStatus::MagicMismatch: return "magic_mismatch";
+        case ParseStatus::VersionMismatch: return "version_mismatch";
+        case ParseStatus::TotalBytesTooSmall: return "total_bytes_too_small";
+        case ParseStatus::TotalBytesExceedsCap: return "total_bytes_exceeds_8mb_cap";
+        case ParseStatus::TotalBytesExceedsInput: return "total_bytes_exceeds_input";
+        case ParseStatus::SectionOverflow: return "section_overflow";
+    }
+    return "unknown";
+}
 
 // Track kinds emitted by Rust viewport_bridge.rs.
 inline constexpr std::uint32_t kTrackKindThread = 0u;
@@ -194,42 +223,104 @@ struct ViewportView {
 
 namespace detail {
 inline bool check_section(std::size_t total_bytes, std::uint32_t offset, std::uint32_t count, std::size_t elem_size) noexcept {
-    if (count == 0) {
-        return offset <= total_bytes;
+    const std::uint64_t total64 = static_cast<std::uint64_t>(total_bytes);
+    const std::uint64_t off64 = static_cast<std::uint64_t>(offset);
+    if (off64 > total64) {
+        return false;
     }
-    const std::uint64_t span = static_cast<std::uint64_t>(count) * static_cast<std::uint64_t>(elem_size);
-    const std::uint64_t end = static_cast<std::uint64_t>(offset) + span;
-    return end <= static_cast<std::uint64_t>(total_bytes);
+    if (count == 0u) {
+        return true;
+    }
+    if (offset < sizeof(ViewportHeader)) {
+        return false;
+    }
+    const std::uint64_t max_u64 = std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t elem64 = static_cast<std::uint64_t>(elem_size);
+    const std::uint64_t cnt64 = static_cast<std::uint64_t>(count);
+    if (elem64 > 0u && cnt64 > max_u64 / elem64) {
+        return false;
+    }
+    const std::uint64_t span = cnt64 * elem64;
+    if (span > max_u64 - off64) {
+        return false;
+    }
+    return (off64 + span) <= total64;
 }
 } // namespace detail
 
-/// Validates magic, version, and every section offset/count against `byte_len`.
-inline bool parse_viewport_buffer(const void* data, std::size_t byte_len, ViewportView& out) noexcept {
-    out = ViewportView{};
-    if (data == nullptr || byte_len < sizeof(ViewportHeader)) {
+/// Validates magic, version, 8 MiB cap, and every section offset/count against `byte_len`,
+/// returning exact failure status and section name when rejected.
+inline bool parse_viewport_buffer_ex(
+    const void* data,
+    std::size_t byte_len,
+    ViewportView& out,
+    ParseStatus* out_status,
+    const char** out_detail
+) noexcept {
+    auto fail = [out_status, out_detail](ParseStatus status, const char* detail) noexcept -> bool {
+        if (out_status != nullptr) {
+            *out_status = status;
+        }
+        if (out_detail != nullptr) {
+            *out_detail = detail;
+        }
         return false;
+    };
+
+    out = ViewportView{};
+    if (data == nullptr) {
+        return fail(ParseStatus::NullInput, "buffer_ptr_null");
+    }
+    if (byte_len < sizeof(ViewportHeader)) {
+        return fail(ParseStatus::TruncatedHeader, "header_lt_104");
     }
     const auto* bytes = static_cast<const std::uint8_t*>(data);
     ViewportHeader hdr{};
     std::memcpy(&hdr, bytes, sizeof(ViewportHeader));
 
-    if (hdr.magic != kViewportMagic || hdr.version != kViewportFormatVersion) {
-        return false;
+    if (hdr.magic != kViewportMagic) {
+        return fail(ParseStatus::MagicMismatch, "expected_PTBF");
     }
-    if (hdr.total_bytes < sizeof(ViewportHeader) || hdr.total_bytes > byte_len) {
-        return false;
+    if (hdr.version != kViewportFormatVersion) {
+        return fail(ParseStatus::VersionMismatch, "expected_v1");
     }
+    if (hdr.total_bytes < sizeof(ViewportHeader)) {
+        return fail(ParseStatus::TotalBytesTooSmall, "total_bytes_lt_header");
+    }
+    if (static_cast<std::size_t>(hdr.total_bytes) > kMaxViewportBufferBytes) {
+        return fail(ParseStatus::TotalBytesExceedsCap, "total_bytes_gt_8mb");
+    }
+    if (static_cast<std::size_t>(hdr.total_bytes) > byte_len) {
+        return fail(ParseStatus::TotalBytesExceedsInput, "total_bytes_gt_byte_len");
+    }
+
     const std::size_t total = hdr.total_bytes;
-    if (!detail::check_section(total, hdr.track_offset, hdr.track_count, sizeof(BinaryTrack)) ||
-        !detail::check_section(total, hdr.slice_offset, hdr.slice_count, sizeof(BinarySlice)) ||
-        !detail::check_section(total, hdr.sched_offset, hdr.sched_count, sizeof(BinarySched)) ||
-        !detail::check_section(total, hdr.state_offset, hdr.state_count, sizeof(BinaryThreadState)) ||
-        !detail::check_section(total, hdr.counter_offset, hdr.counter_count, sizeof(BinaryCounterPoint)) ||
-        !detail::check_section(total, hdr.jank_offset, hdr.jank_count, sizeof(BinaryJankMarker)) ||
-        !detail::check_section(total, hdr.flow_offset, hdr.flow_count, sizeof(BinaryFlowEdge)) ||
-        !detail::check_section(total, hdr.flame_offset, hdr.flame_count, sizeof(BinaryFlameRect)) ||
-        !detail::check_section(total, hdr.string_pool_offset, hdr.string_pool_bytes, 1)) {
-        return false;
+    if (!detail::check_section(total, hdr.track_offset, hdr.track_count, sizeof(BinaryTrack))) {
+        return fail(ParseStatus::SectionOverflow, "tracks");
+    }
+    if (!detail::check_section(total, hdr.slice_offset, hdr.slice_count, sizeof(BinarySlice))) {
+        return fail(ParseStatus::SectionOverflow, "slices");
+    }
+    if (!detail::check_section(total, hdr.sched_offset, hdr.sched_count, sizeof(BinarySched))) {
+        return fail(ParseStatus::SectionOverflow, "scheds");
+    }
+    if (!detail::check_section(total, hdr.state_offset, hdr.state_count, sizeof(BinaryThreadState))) {
+        return fail(ParseStatus::SectionOverflow, "states");
+    }
+    if (!detail::check_section(total, hdr.counter_offset, hdr.counter_count, sizeof(BinaryCounterPoint))) {
+        return fail(ParseStatus::SectionOverflow, "counters");
+    }
+    if (!detail::check_section(total, hdr.jank_offset, hdr.jank_count, sizeof(BinaryJankMarker))) {
+        return fail(ParseStatus::SectionOverflow, "janks");
+    }
+    if (!detail::check_section(total, hdr.flow_offset, hdr.flow_count, sizeof(BinaryFlowEdge))) {
+        return fail(ParseStatus::SectionOverflow, "flows");
+    }
+    if (!detail::check_section(total, hdr.flame_offset, hdr.flame_count, sizeof(BinaryFlameRect))) {
+        return fail(ParseStatus::SectionOverflow, "flames");
+    }
+    if (!detail::check_section(total, hdr.string_pool_offset, hdr.string_pool_bytes, 1u)) {
+        return fail(ParseStatus::SectionOverflow, "string_pool");
     }
 
     out.base = bytes;
@@ -244,7 +335,19 @@ inline bool parse_viewport_buffer(const void* data, std::size_t byte_len, Viewpo
     out.flows = reinterpret_cast<const BinaryFlowEdge*>(bytes + hdr.flow_offset);
     out.flames = reinterpret_cast<const BinaryFlameRect*>(bytes + hdr.flame_offset);
     out.string_pool = reinterpret_cast<const char*>(bytes + hdr.string_pool_offset);
+
+    if (out_status != nullptr) {
+        *out_status = ParseStatus::Ok;
+    }
+    if (out_detail != nullptr) {
+        *out_detail = "ok";
+    }
     return true;
+}
+
+/// Validates magic, version, and every section offset/count against `byte_len`.
+inline bool parse_viewport_buffer(const void* data, std::size_t byte_len, ViewportView& out) noexcept {
+    return parse_viewport_buffer_ex(data, byte_len, out, nullptr, nullptr);
 }
 
 /// Converts Rust ARGB-packed `0xAARRGGBB` u32 into shader-ready float4 RGBA (linearized lightly).

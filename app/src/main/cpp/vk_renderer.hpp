@@ -6,7 +6,10 @@
 #include "vk_context.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <mutex>
+#include <vector>
 
 namespace ptbf::vk {
 
@@ -77,7 +80,17 @@ public:
         bool& out_need_recreate_swapchain
     );
 
-    /// Trims oversized SSBO buffers (> 2x initial capacity) on heavy memory pressure (level >= 40).
+    /// Thread-safe, mutex-serialized double-buffered staging upload into `controller`.
+    /// Supports packets up to `ptbf::proto::kMaxViewportBufferBytes` (8 MiB), logs exact
+    /// rejection reasons on invalid buffers, and rate-limits info logs to <= 1 per 3.0 s
+    /// (except first upload or significant track-count change).
+    bool submit_viewport_buffer(
+        const void* data,
+        std::size_t byte_len,
+        timeline::TimelineController& controller
+    );
+
+    /// Trims oversized SSBO and staging buffers on heavy memory pressure (level >= 40).
     void trim_buffers();
 
 private:
@@ -118,6 +131,14 @@ private:
     std::array<FrameResources, kMaxFramesInFlight> frames_{};
     std::uint32_t frame_index_ = 0;
     bool initialized_ = false;
+
+    mutable std::mutex upload_mutex_;
+    std::array<std::vector<std::uint8_t>, 2> staging_buffers_{};
+    std::size_t staging_index_ = 0;
+    std::chrono::steady_clock::time_point last_upload_log_time_{};
+    bool has_logged_upload_ = false;
+    std::uint32_t last_logged_track_count_ = 0;
+    std::uint32_t last_logged_slice_count_ = 0;
 };
 
 } // namespace ptbf::vk

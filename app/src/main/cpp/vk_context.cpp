@@ -405,9 +405,33 @@ bool VkContext::recreate_swapchain(std::uint32_t hint_width, std::uint32_t hint_
     if (device_ == VK_NULL_HANDLE || surface_ == VK_NULL_HANDLE) {
         return false;
     }
+    VkSurfaceCapabilitiesKHR caps{};
+    if (vk_.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device_, surface_, &caps) != VK_SUCCESS) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to query surface caps (recreate)");
+        return false;
+    }
+
+    std::uint32_t target_w = 0;
+    std::uint32_t target_h = 0;
+    if (caps.currentExtent.width != UINT32_MAX && caps.currentExtent.height != UINT32_MAX) {
+        target_w = caps.currentExtent.width;
+        target_h = caps.currentExtent.height;
+    } else {
+        target_w = std::clamp(hint_width, caps.minImageExtent.width, caps.maxImageExtent.width);
+        target_h = std::clamp(hint_height, caps.minImageExtent.height, caps.maxImageExtent.height);
+    }
+
+    if (swapchain_ != VK_NULL_HANDLE &&
+        target_w == swapchain_extent_.width &&
+        target_h == swapchain_extent_.height &&
+        !swapchain_suboptimal_.load(std::memory_order_acquire) &&
+        caps.currentTransform == current_transform_) {
+        return true;
+    }
+
     const auto t0 = std::chrono::steady_clock::now();
     vk_.vkDeviceWaitIdle(device_);
-    const bool ok = create_swapchain_internal(hint_width, hint_height, "recreated");
+    const bool ok = create_swapchain_internal(hint_width, hint_height, "recreated", &caps);
     if (ok) {
         __android_log_print(
             ANDROID_LOG_INFO, kTag,
@@ -426,10 +450,13 @@ bool VkContext::recreate_swapchain(std::uint32_t hint_width, std::uint32_t hint_
 bool VkContext::create_swapchain_internal(
     std::uint32_t hint_width,
     std::uint32_t hint_height,
-    const char* op_label
+    const char* op_label,
+    const VkSurfaceCapabilitiesKHR* pre_caps
 ) {
     VkSurfaceCapabilitiesKHR caps{};
-    if (vk_.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device_, surface_, &caps) != VK_SUCCESS) {
+    if (pre_caps != nullptr) {
+        caps = *pre_caps;
+    } else if (vk_.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device_, surface_, &caps) != VK_SUCCESS) {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to query surface caps (%s)", op_label);
         return false;
     }
@@ -530,10 +557,12 @@ bool VkContext::create_swapchain_internal(
             return false;
         }
     }
+    swapchain_suboptimal_.store(false, std::memory_order_release);
     return true;
 }
 
 void VkContext::destroy_swapchain_internal() noexcept {
+    swapchain_suboptimal_.store(false, std::memory_order_release);
     if (device_ == VK_NULL_HANDLE) {
         return;
     }

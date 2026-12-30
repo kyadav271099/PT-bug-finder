@@ -1,7 +1,7 @@
 package com.perfetto.ptbugfinder.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -19,31 +20,42 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.perfetto.ptbugfinder.R
 import com.perfetto.ptbugfinder.ui.MainUiState
+import com.perfetto.ptbugfinder.ui.ProcessItem
 import com.perfetto.ptbugfinder.ui.SliceDetailUi
 import com.perfetto.ptbugfinder.ui.components.VulkanTimelineSurfaceView
 import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
@@ -64,12 +76,26 @@ fun TimelineScreen(
     onSurfaceReady: () -> Unit,
     onViewportChanged: () -> Unit,
     onSelectProcess: (Long?) -> Unit,
+    onOpenAppPicker: () -> Unit,
+    onToggleAppsOnly: (Boolean) -> Unit,
     onAskAiSlice: (SliceDetailUi) -> Unit,
     onCopySlice: (SliceDetailUi) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(modifier = modifier.fillMaxSize()) {
-        // Compact flat control ribbon matching ui.perfetto.dev ergonomics (avoids HWUI shadow shaders).
+        if (state.summary != null || state.processes.isNotEmpty()) {
+            TargetAppPickerBar(
+                selectedProcess = state.selectedProcess,
+                totalProcessCount = state.processes.size,
+                androidAppCount = state.processes.count { it.isAndroidApp },
+                onClick = onOpenAppPicker,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+        }
+
+        // Compact flat control ribbon matching ui.perfetto.dev ergonomics (zero HWUI shadow shaders).
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -202,12 +228,15 @@ fun TimelineScreen(
             EmptyTraceHero(onOpenTrace = onOpenTrace, rustAvailable = state.rustAvailable)
         } else {
             Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                AnimatedVisibility(visible = state.trackSidebarVisible && isExpanded) {
+                // Plain conditional avoids HWUI clip/alpha animation layers next to Vulkan SurfaceView.
+                if (state.trackSidebarVisible && isExpanded) {
                     TrackSidebarPane(
                         state = state,
                         onSelectProcess = onSelectProcess,
+                        onOpenAppPicker = onOpenAppPicker,
+                        onToggleAppsOnly = onToggleAppsOnly,
                         modifier = Modifier
-                            .width(220.dp)
+                            .width(260.dp)
                             .fillMaxHeight(),
                     )
                 }
@@ -248,6 +277,371 @@ fun TimelineScreen(
                 }
             }
         }
+    }
+}
+
+/**
+ * Flat, zero-shadow top picker bar highlighting the full Android package name, PID badge,
+ * slice/frame counts, and debuggable warning badge. Opens the searchable [AndroidAppPickerSheet].
+ */
+@Composable
+fun TargetAppPickerBar(
+    selectedProcess: ProcessItem?,
+    totalProcessCount: Int,
+    androidAppCount: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = MaterialTheme.shapes.small,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clickable(onClick = onClick)
+            .testTag("target_app_picker_bar"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = selectedProcess?.primaryLabel ?: "All Processes",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontFamily = if (selectedProcess?.isAndroidApp == true) FontFamily.Monospace else FontFamily.Default,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (selectedProcess != null) {
+                        FlatBadge(
+                            text = "PID ${selectedProcess.pid}",
+                            textColor = MaterialTheme.colorScheme.primary,
+                        )
+                        if (selectedProcess.isDebuggable) {
+                            FlatBadge(
+                                text = "DEBUGGABLE",
+                                textColor = PtSemanticColors.High,
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = if (selectedProcess != null) {
+                        "${selectedProcess.sliceCount} slices · ${selectedProcess.frameCount} frames · ${selectedProcess.threadCount} threads"
+                    } else {
+                        "$androidAppCount Android apps · $totalProcessCount total processes"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = "Switch",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+    }
+}
+
+/**
+ * Full-screen-capable searchable modal bottom sheet listing Android apps by full package name
+ * (`com.example.app`) with an "Android Apps Only" toggle (default ON) vs "All Processes".
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AndroidAppPickerSheet(
+    processes: List<ProcessItem>,
+    selectedUpid: Long?,
+    query: String,
+    appsOnly: Boolean,
+    onQueryChange: (String) -> Unit,
+    onToggleAppsOnly: (Boolean) -> Unit,
+    onSelectProcess: (Long?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val androidAppCount = remember(processes) { processes.count { it.isAndroidApp } }
+    val filtered = remember(processes, query, appsOnly) {
+        val needle = query.trim().lowercase(Locale.US)
+        processes.filter { proc ->
+            if (appsOnly && !proc.isAndroidApp) return@filter false
+            if (needle.isEmpty()) return@filter true
+            proc.packageName.lowercase(Locale.US).contains(needle) ||
+                proc.displayLabel.lowercase(Locale.US).contains(needle) ||
+                proc.processName.lowercase(Locale.US).contains(needle) ||
+                proc.pid.toString().contains(needle) ||
+                proc.uid.toString().contains(needle)
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+        tonalElevation = 0.dp,
+        modifier = Modifier.testTag("android_app_picker_sheet"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 620.dp)
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Select Target Android App", style = MaterialTheme.typography.titleLarge)
+                TextButton(onClick = onDismiss) {
+                    Text(stringResource(R.string.action_close))
+                }
+            }
+
+            OutlinedTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                placeholder = { Text("Search package, process, PID, UID…", maxLines = 1) },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("app_picker_search_input"),
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = appsOnly,
+                    onClick = { onToggleAppsOnly(true) },
+                    label = { Text("Android Apps Only ($androidAppCount)") },
+                    modifier = Modifier.testTag("filter_android_apps_only"),
+                )
+                FilterChip(
+                    selected = !appsOnly,
+                    onClick = { onToggleAppsOnly(false) },
+                    label = { Text("All Processes (incl. System/Kernel, ${processes.size})") },
+                    modifier = Modifier.testTag("filter_all_processes"),
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                item(key = "all_procs_row") {
+                    val isSelected = selectedUpid == null
+                    Surface(
+                        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = MaterialTheme.shapes.small,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clickable { onSelectProcess(null) }
+                            .testTag("picker_all_processes_row"),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "All Processes (Unfiltered)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "${processes.size} processes across trace",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (isSelected) {
+                                Icon(
+                                    Icons.Filled.Check,
+                                    contentDescription = "Selected",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (filtered.isEmpty()) {
+                    item(key = "empty_filter_msg") {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = MaterialTheme.shapes.small,
+                            tonalElevation = 0.dp,
+                            shadowElevation = 0.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = if (appsOnly && androidAppCount == 0) {
+                                        "No Android user app packages detected in this trace."
+                                    } else {
+                                        "No processes match \"$query\"."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (appsOnly) {
+                                    OutlinedButton(onClick = { onToggleAppsOnly(false) }) {
+                                        Text("Show All Processes")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    items(items = filtered, key = { it.upid }) { proc ->
+                        ProcessPickerRow(
+                            proc = proc,
+                            isSelected = selectedUpid == proc.upid,
+                            onClick = { onSelectProcess(proc.upid) },
+                        )
+                    }
+                }
+
+                item(key = "bottom_pad") {
+                    Spacer(Modifier.height(20.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProcessPickerRow(
+    proc: ProcessItem,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = MaterialTheme.shapes.small,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clickable(onClick = onClick)
+            .testTag("picker_proc_${proc.pid}"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = proc.primaryLabel,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontFamily = if (proc.isAndroidApp) FontFamily.Monospace else FontFamily.Default,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                proc.secondaryProcessHint?.let { hint ->
+                    Text(
+                        text = hint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FlatBadge(text = "PID ${proc.pid}", textColor = MaterialTheme.colorScheme.primary)
+                    if (proc.uid > 0) {
+                        FlatBadge(text = "UID ${proc.uid}", textColor = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (proc.isAndroidApp) {
+                        FlatBadge(text = "APP", textColor = PtSemanticColors.Healthy)
+                    }
+                    if (proc.isDebuggable) {
+                        FlatBadge(text = "DEBUGGABLE", textColor = PtSemanticColors.High)
+                    }
+                }
+                Text(
+                    text = buildString {
+                        append("${proc.sliceCount} slices · ${proc.frameCount} frames · ${proc.threadCount} threads")
+                        if (proc.bugCount > 0) append(" · ${proc.bugCount} bugs")
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (isSelected) {
+                Icon(
+                    Icons.Filled.Check,
+                    contentDescription = "Selected",
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FlatBadge(
+    text: String,
+    textColor: androidx.compose.ui.graphics.Color,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        shape = MaterialTheme.shapes.small,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = textColor,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
     }
 }
 
@@ -306,17 +700,52 @@ private fun EmptyTraceHero(
 private fun TrackSidebarPane(
     state: MainUiState,
     onSelectProcess: (Long?) -> Unit,
+    onOpenAppPicker: () -> Unit,
+    onToggleAppsOnly: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val visibleProcesses = remember(state.processes, state.processPickerAppsOnly) {
+        if (state.processPickerAppsOnly) {
+            state.processes.filter { it.isAndroidApp }
+        } else {
+            state.processes
+        }
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
         modifier = modifier,
     ) {
-        Column(modifier = Modifier.fillMaxSize().padding(10.dp)) {
-            Text("Target App / Processes", style = MaterialTheme.typography.titleSmall)
-            Spacer(Modifier.height(6.dp))
+        Column(modifier = Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Target Apps", style = MaterialTheme.typography.titleSmall)
+                IconButton(
+                    onClick = onOpenAppPicker,
+                    modifier = Modifier.testTag("sidebar_search_apps_button"),
+                ) {
+                    Icon(Icons.Filled.Search, contentDescription = "Search apps")
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(
+                    selected = state.processPickerAppsOnly,
+                    onClick = { onToggleAppsOnly(true) },
+                    label = { Text("Apps", maxLines = 1) },
+                    modifier = Modifier.weight(1f),
+                )
+                FilterChip(
+                    selected = !state.processPickerAppsOnly,
+                    onClick = { onToggleAppsOnly(false) },
+                    label = { Text("All", maxLines = 1) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
             LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 item(key = "proc_all") {
                     FilterChip(
@@ -326,14 +755,27 @@ private fun TrackSidebarPane(
                         modifier = Modifier.fillMaxWidth().testTag("proc_all_chip"),
                     )
                 }
-                items(state.processes, key = { it.upid }) { proc ->
+                items(visibleProcesses, key = { it.upid }) { proc ->
                     FilterChip(
                         selected = state.selectedUpid == proc.upid,
                         onClick = { onSelectProcess(proc.upid) },
                         label = {
                             Column {
-                                Text(proc.name.ifEmpty { "pid:${proc.pid}" }, maxLines = 1, style = MaterialTheme.typography.bodySmall)
-                                Text("PID ${proc.pid} · ${proc.sliceCount} slices", style = MaterialTheme.typography.labelSmall)
+                                Text(
+                                    text = proc.primaryLabel,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontFamily = if (proc.isAndroidApp) FontFamily.Monospace else FontFamily.Default,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                Text(
+                                    text = buildString {
+                                        append("PID ${proc.pid} · ${proc.sliceCount}s · ${proc.frameCount}f")
+                                        if (proc.isDebuggable) append(" · DBG")
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                )
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),

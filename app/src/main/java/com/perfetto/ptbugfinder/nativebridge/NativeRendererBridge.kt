@@ -62,6 +62,9 @@ object NativeRendererBridge {
     /** Returns `[viewStartNs, viewEndNs]`. */
     external fun nativeGetViewRange(): LongArray?
 
+    /** Returns true only when pan/zoom/scroll leaves the cached 2.5x overscan window. */
+    external fun nativeNeedsViewportRefresh(): Boolean
+
     /**
      * Returns `[fps, cpuMs, gpuMs, thermalHeadroom, targetHz, drawCalls, visibleRects,
      * coalescedSlices, vkMajor, vkMinor, hostImageCopy, thermallyThrottled]`.

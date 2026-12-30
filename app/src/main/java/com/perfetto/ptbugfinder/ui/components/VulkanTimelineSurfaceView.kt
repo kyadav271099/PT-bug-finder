@@ -86,7 +86,9 @@ fun VulkanTimelineSurfaceView(
                         override fun onScale(detector: ScaleGestureDetector): Boolean {
                             if (NativeRendererBridge.isLoaded) {
                                 NativeRendererBridge.nativeOnPinchZoom(detector.focusX, detector.scaleFactor)
-                                currentOnViewportChanged()
+                                if (NativeRendererBridge.nativeNeedsViewportRefresh()) {
+                                    currentOnViewportChanged()
+                                }
                             }
                             return true
                         }
@@ -128,7 +130,9 @@ fun VulkanTimelineSurfaceView(
                                 )
                             } else {
                                 NativeRendererBridge.nativeOnScroll(distanceX, distanceY)
-                                currentOnViewportChanged()
+                                if (NativeRendererBridge.nativeNeedsViewportRefresh()) {
+                                    currentOnViewportChanged()
+                                }
                             }
                             return true
                         }
@@ -141,7 +145,9 @@ fun VulkanTimelineSurfaceView(
                         ): Boolean {
                             if (NativeRendererBridge.isLoaded && !areaSelectActive) {
                                 NativeRendererBridge.nativeOnFling(velocityX, velocityY)
-                                currentOnViewportChanged()
+                                if (NativeRendererBridge.nativeNeedsViewportRefresh()) {
+                                    currentOnViewportChanged()
+                                }
                             }
                             return true
                         }
@@ -174,6 +180,7 @@ fun VulkanTimelineSurfaceView(
             (view.tag as? SurfaceHolder.Callback)?.let { cb ->
                 view.holder.removeCallback(cb)
             }
+            view.tag = null
             view.setOnTouchListener(null)
         },
     )

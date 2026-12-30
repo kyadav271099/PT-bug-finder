@@ -749,6 +749,7 @@ bool VkRenderer::render_frame(
         dev, ctx_.swapchain(), UINT64_MAX, fr.image_available, VK_NULL_HANDLE, &image_index
     );
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
+        ctx_.mark_swapchain_suboptimal(true);
         out_need_recreate_swapchain = true;
         return false;
     }
@@ -904,6 +905,7 @@ bool VkRenderer::render_frame(
     pi.pImageIndices = &image_index;
     const VkResult pr = vk.vkQueuePresentKHR(ctx_.graphics_queue(), &pi);
     if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
+        ctx_.mark_swapchain_suboptimal(true);
         out_need_recreate_swapchain = true;
     }
 
@@ -911,7 +913,100 @@ bool VkRenderer::render_frame(
     return true;
 }
 
+bool VkRenderer::submit_viewport_buffer(
+    const void* data,
+    std::size_t byte_len,
+    timeline::TimelineController& controller
+) {
+    std::lock_guard<std::mutex> lock(upload_mutex_);
+
+    auto log_reject = [data, byte_len](proto::ParseStatus status, const char* detail) {
+        std::uint32_t magic = 0u;
+        std::uint32_t ver = 0u;
+        std::uint32_t total = 0u;
+        if (data != nullptr && byte_len >= sizeof(proto::ViewportHeader)) {
+            proto::ViewportHeader hdr{};
+            std::memcpy(&hdr, data, sizeof(hdr));
+            magic = hdr.magic;
+            ver = hdr.version;
+            total = hdr.total_bytes;
+        }
+        __android_log_print(
+            ANDROID_LOG_WARN, kTag,
+            "Viewport upload rejected: reason=%s detail=%s byte_len=%zu magic=0x%08x ver=%u total=%u",
+            proto::parse_status_name(status),
+            detail != nullptr ? detail : "unknown",
+            byte_len,
+            magic,
+            ver,
+            total
+        );
+    };
+
+    proto::ViewportView pre_view{};
+    proto::ParseStatus status = proto::ParseStatus::Ok;
+    const char* detail = "ok";
+    if (!proto::parse_viewport_buffer_ex(data, byte_len, pre_view, &status, &detail)) {
+        log_reject(status, detail);
+        return false;
+    }
+
+    // Copy validated packet into the inactive staging slot before handing it to TimelineController.
+    const std::size_t next_idx = staging_index_ ^ 1u;
+    auto& stage = staging_buffers_[next_idx];
+    stage.resize(pre_view.size);
+    std::memcpy(stage.data(), data, pre_view.size);
+
+    if (!controller.upload_viewport_buffer_checked(stage.data(), stage.size(), &status, &detail)) {
+        log_reject(status, detail);
+        return false;
+    }
+    staging_index_ = next_idx;
+
+    // Rate-limit info log: first upload, significant track-count change, or >= 3.0s elapsed.
+    const auto now = std::chrono::steady_clock::now();
+    const std::uint32_t tracks = pre_view.header.track_count;
+    const std::uint32_t slices = pre_view.header.slice_count;
+    const std::uint32_t prev_tracks = last_logged_track_count_;
+    const std::uint32_t track_delta = (tracks >= prev_tracks) ? (tracks - prev_tracks) : (prev_tracks - tracks);
+    const bool significant_track_change = has_logged_upload_ && (
+        (prev_tracks == 0u && tracks > 0u) ||
+        (track_delta >= 4u && track_delta * 8u >= prev_tracks)
+    );
+    const bool interval_elapsed = has_logged_upload_ &&
+        ((now - last_upload_log_time_) >= std::chrono::milliseconds(3000));
+
+    if (!has_logged_upload_ || significant_track_change || interval_elapsed) {
+        has_logged_upload_ = true;
+        last_upload_log_time_ = now;
+        last_logged_track_count_ = tracks;
+        last_logged_slice_count_ = slices;
+        __android_log_print(
+            ANDROID_LOG_INFO, kTag,
+            "Viewport uploaded: tracks=%u slices=%u scheds=%u states=%u counters=%u janks=%u flows=%u flames=%u bytes=%zu",
+            tracks,
+            slices,
+            pre_view.header.sched_count,
+            pre_view.header.state_count,
+            pre_view.header.counter_count,
+            pre_view.header.jank_count,
+            pre_view.header.flow_count,
+            pre_view.header.flame_count,
+            pre_view.size
+        );
+    }
+    return true;
+}
+
 void VkRenderer::trim_buffers() {
+    {
+        std::lock_guard<std::mutex> lock(upload_mutex_);
+        for (auto& buf : staging_buffers_) {
+            if (buf.capacity() > proto::kMaxViewportBufferBytes) {
+                std::vector<std::uint8_t>().swap(buf);
+            }
+        }
+    }
     if (!initialized_) return;
     ctx_.loader().vkDeviceWaitIdle(ctx_.device());
     for (auto& fr : frames_) {

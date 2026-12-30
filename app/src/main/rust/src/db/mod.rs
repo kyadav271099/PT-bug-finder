@@ -1,4 +1,5 @@
-//! Tuned WAL SQLite + R-Tree PerfettoSQL storage engine with dynamic runtime memory caps.
+//! High-throughput bulk SQLite + deferred R-Tree PerfettoSQL storage engine
+//! with Android App Package resolution, strict track deduplication, and bounded 16 MiB cache.
 
 use std::path::{Path, PathBuf};
 
@@ -7,11 +8,16 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection};
 
 use crate::models::{
-    AndroidLogRecord, ArgRecord, BinderTxnRecord, CallstackSampleRecord, CounterRecord,
-    EngineResult, FlowRecord, FrameTimelineRecord, HeapGraphObjectRecord,
-    HeapGraphReferenceRecord, ProcessRecord, RuntimeMemoryBudget, SchedRecord, SliceRecord,
-    StringArena, ThreadRecord, ThreadStateRecord, TraceFormat, TraceSummary,
+    clean_proto_str, extract_package_from_cmdline, extract_package_from_layer,
+    is_android_package_name, AndroidLogRecord, ArgRecord, BinderTxnRecord, CallstackSampleRecord,
+    CounterRecord, EngineResult, FlowRecord, FrameTimelineRecord, HeapGraphObjectRecord,
+    HeapGraphReferenceRecord, PackageRecord, ProcessOverviewItem, ProcessRecord,
+    RuntimeMemoryBudget, SchedRecord, SliceRecord, StringArena, ThreadRecord, ThreadStateRecord,
+    TraceFormat, TraceSummary, MIN_VALID_TRACE_TS_NS,
 };
+
+const BULK_TX_COMMIT_ROWS: usize = 50_000;
+const ANDROID_APP_UID_MOD: u64 = 100_000;
 
 pub struct TraceDatabase {
     pub conn: Connection,
@@ -25,23 +31,24 @@ impl TraceDatabase {
     pub fn create_or_reset(cache_dir: &Path, budget: RuntimeMemoryBudget) -> EngineResult<Self> {
         std::fs::create_dir_all(cache_dir)?;
         let db_path = cache_dir.join("pt_active_trace.db");
-        // Clean prior WAL/SHM artifacts so we start with zero stale pages.
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(cache_dir.join("pt_active_trace.db-wal"));
         let _ = std::fs::remove_file(cache_dir.join("pt_active_trace.db-shm"));
+        let _ = std::fs::remove_file(cache_dir.join("pt_active_trace.db-journal"));
 
         let conn = Connection::open(&db_path)?;
         let sql_page = budget.page_size.clamp(512, 65536);
+        // Fast bulk-ingest mode with strictly bounded 16 MiB page cache for Android 17 safety.
+        // Switched back to WAL + NORMAL once indexes and slice_rtree are built in `finalize_with_meta`.
         let pragmas = format!(
             "PRAGMA page_size = {sql_page};
-             PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = {};
-             PRAGMA mmap_size = {};
+             PRAGMA journal_mode = OFF;
+             PRAGMA synchronous = OFF;
+             PRAGMA locking_mode = EXCLUSIVE;
+             PRAGMA temp_store = FILE;
+             PRAGMA cache_size = -16384;
              PRAGMA foreign_keys = OFF;
-             PRAGMA busy_timeout = 5000;",
-            budget.sqlite_cache_kb, budget.sqlite_mmap_bytes
+             PRAGMA busy_timeout = 5000;"
         );
         conn.execute_batch(&pragmas)?;
         init_schema(&conn)?;
@@ -68,7 +75,6 @@ impl TraceDatabase {
     }
 
     /// Deeper cache release suitable for `TRIM_MEMORY_BACKGROUND` and higher (`level >= 40`).
-    /// Still preserves open trace handles, metadata, and track tables cleanly.
     pub fn trim_background_caches(&self) {
         let _ = self
             .conn
@@ -76,7 +82,7 @@ impl TraceDatabase {
     }
 
     pub fn begin_ingest(&mut self, budget: RuntimeMemoryBudget) -> EngineResult<IngestSink<'_>> {
-        self.conn.execute_batch("PRAGMA synchronous = OFF;")?;
+        self.conn.execute_batch("BEGIN;")?;
         Ok(IngestSink {
             db: self,
             budget,
@@ -88,9 +94,9 @@ impl TraceDatabase {
             next_arg_set_id: 1,
             pid_to_upid: AHashMap::new(),
             tid_to_utid: AHashMap::new(),
-            thread_track_map: AHashMap::new(),
-            counter_track_map: AHashMap::new(),
-            async_track_map: AHashMap::new(),
+            uid_to_package: AHashMap::new(),
+            track_dedup_map: AHashMap::new(),
+            track_idx_by_id: AHashMap::new(),
             processes: Vec::new(),
             threads: Vec::new(),
             tracks: Vec::new(),
@@ -110,6 +116,8 @@ impl TraceDatabase {
             max_ts: i64::MIN,
             slices_flushed: 0,
             scheds_flushed: 0,
+            rows_in_tx: 0,
+            tx_open: true,
         })
     }
 }
@@ -126,10 +134,10 @@ pub fn open_readonly_at(
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let pragmas = format!(
-        "PRAGMA cache_size = {};
+        "PRAGMA cache_size = -16384;
          PRAGMA mmap_size = {};
+         PRAGMA temp_store = FILE;
          PRAGMA busy_timeout = 5000;",
-        budget.sqlite_cache_kb / 2,
         budget.sqlite_mmap_bytes / 2
     );
     conn.execute_batch(&pragmas)?;
@@ -146,7 +154,10 @@ fn init_schema(conn: &Connection) -> EngineResult<()> {
             ppid INTEGER NOT NULL DEFAULT 0,
             uid INTEGER NOT NULL DEFAULT 0,
             name TEXT NOT NULL DEFAULT '',
-            cmdline TEXT NOT NULL DEFAULT ''
+            cmdline TEXT NOT NULL DEFAULT '',
+            package_name TEXT NOT NULL DEFAULT '',
+            is_android_app INTEGER NOT NULL DEFAULT 0,
+            is_debuggable INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS thread (
@@ -323,6 +334,9 @@ fn init_schema(conn: &Connection) -> EngineResult<()> {
 fn create_secondary_indexes(conn: &Connection) -> EngineResult<()> {
     conn.execute_batch(
         "
+        CREATE INDEX IF NOT EXISTS idx_process_app ON process(is_android_app DESC, pid ASC);
+        CREATE INDEX IF NOT EXISTS idx_thread_upid ON thread(upid);
+        CREATE INDEX IF NOT EXISTS idx_track_upid_kind ON track(upid, track_type, id);
         CREATE INDEX IF NOT EXISTS idx_slice_track_ts ON slice(track_id, ts);
         CREATE INDEX IF NOT EXISTS idx_slice_utid_ts ON slice(utid, ts);
         CREATE INDEX IF NOT EXISTS idx_slice_upid_dur ON slice(upid, dur DESC);
@@ -333,7 +347,9 @@ fn create_secondary_indexes(conn: &Connection) -> EngineResult<()> {
         CREATE INDEX IF NOT EXISTS idx_counter_track_ts ON counter(track_id, ts);
         CREATE INDEX IF NOT EXISTS idx_args_set_key ON args(arg_set_id, key);
         CREATE INDEX IF NOT EXISTS idx_logs_ts ON android_logs(ts);
+        CREATE INDEX IF NOT EXISTS idx_logs_upid_prio ON android_logs(upid, prio);
         CREATE INDEX IF NOT EXISTS idx_frame_ts_upid ON frame_timeline(ts, upid);
+        CREATE INDEX IF NOT EXISTS idx_frame_upid ON frame_timeline(upid);
         CREATE INDEX IF NOT EXISTS idx_binder_client_ts ON binder_txns(client_utid, ts);
         CREATE INDEX IF NOT EXISTS idx_heap_obj_upid ON heap_graph_object(upid, graph_object_id);
         CREATE INDEX IF NOT EXISTS idx_heap_ref_owner ON heap_graph_reference(upid, owner_object_id);
@@ -359,7 +375,6 @@ pub fn register_custom_functions(
         let ts: i64 = ctx.get(0)?;
         Ok((ts - start_ts) as f64 / 1_000_000.0)
     })?;
-    // EXTRACT_ARG(arg_set_id, key) — returns stringified arg value for the matching arg_set_id & key.
     conn.create_scalar_function("EXTRACT_ARG", 2, FunctionFlags::SQLITE_UTF8, |ctx| {
         let arg_set_id: Option<i64> = ctx.get(0)?;
         let key: String = ctx.get(1)?;
@@ -380,45 +395,211 @@ pub fn register_custom_functions(
     Ok(())
 }
 
-/// Queries accurate `(min_ts, max_ts)` across every populated trace table so camera bounds
-/// are never `(0, 0)` when a trace contains only `sched`, `counter`, `android_logs`, etc.
-pub fn query_table_bounds(conn: &Connection) -> (i64, i64) {
+fn query_bounds_with_floor(conn: &Connection, sqls: &[&str]) -> (i64, i64) {
     let mut min_ts = i64::MAX;
     let mut max_ts = i64::MIN;
 
-    let mut fold = |sql: &str| {
+    for sql in sqls {
         if let Ok((lo, hi)) = conn.query_row(sql, [], |r| {
             Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
         }) {
             if let Some(v) = lo {
-                if v < min_ts {
+                if v > 0 && v < min_ts {
                     min_ts = v;
                 }
             }
             if let Some(v) = hi {
-                if v > max_ts {
+                if v > 0 && v > max_ts {
                     max_ts = v;
                 }
             }
         }
-    };
+    }
 
-    fold("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM slice");
-    fold("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM sched");
-    fold("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM thread_state");
-    fold("SELECT MIN(ts), MAX(ts) FROM counter");
-    fold("SELECT MIN(ts), MAX(ts) FROM android_logs");
-    fold("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM frame_timeline");
-    fold("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM binder_txns");
-    fold("SELECT MIN(ts), MAX(ts) FROM callstack_sample");
-
-    if min_ts == i64::MAX {
+    if min_ts == i64::MAX || max_ts == i64::MIN {
         (0, 0)
     } else if max_ts < min_ts {
         (min_ts, min_ts)
     } else {
         (min_ts, max_ts)
     }
+}
+
+/// Queries accurate `(min_ts, max_ts)` ignoring `ts <= 1_000_000` (1 ms) epoch/metadata stubs
+/// so the timeline zooms directly onto the real trace span instead of `0..33 days`.
+pub fn query_table_bounds(conn: &Connection) -> (i64, i64) {
+    let primary_gt_1ms = [
+        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM slice WHERE ts > 1000000",
+        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM sched WHERE ts > 1000000",
+        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM frame_timeline WHERE ts > 1000000",
+    ];
+    let (p_lo, p_hi) = query_bounds_with_floor(conn, &primary_gt_1ms);
+    if p_hi > p_lo && p_lo > 0 {
+        return (p_lo, p_hi);
+    }
+
+    let secondary_gt_1ms = [
+        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM thread_state WHERE ts > 1000000",
+        "SELECT MIN(ts), MAX(ts) FROM counter WHERE ts > 1000000",
+        "SELECT MIN(ts), MAX(ts) FROM android_logs WHERE ts > 1000000",
+        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM binder_txns WHERE ts > 1000000",
+        "SELECT MIN(ts), MAX(ts) FROM callstack_sample WHERE ts > 1000000",
+    ];
+    let (s_lo, s_hi) = query_bounds_with_floor(conn, &secondary_gt_1ms);
+    if s_hi > s_lo && s_lo > 0 {
+        return (s_lo, s_hi);
+    }
+
+    let any_positive = [
+        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM slice WHERE ts > 0",
+        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM sched WHERE ts > 0",
+        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM frame_timeline WHERE ts > 0",
+        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM thread_state WHERE ts > 0",
+        "SELECT MIN(ts), MAX(ts) FROM counter WHERE ts > 0",
+        "SELECT MIN(ts), MAX(ts) FROM android_logs WHERE ts > 0",
+    ];
+    query_bounds_with_floor(conn, &any_positive)
+}
+
+/// Fast subquery-based process overview sorted with Android apps FIRST, ordered by
+/// `(is_android_app DESC, bug_count DESC, slice_count + frame_count DESC, pid ASC)`.
+pub fn list_processes_rich(
+    conn: &Connection,
+    bug_counts: &AHashMap<i64, usize>,
+) -> EngineResult<Vec<ProcessOverviewItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT
+             p.upid,
+             p.pid,
+             p.uid,
+             COALESCE(p.name, ''),
+             COALESCE(p.package_name, ''),
+             p.is_android_app,
+             p.is_debuggable,
+             COALESCE(sc.cnt, 0) AS slice_cnt,
+             COALESCE(fc.cnt, 0) AS frame_cnt,
+             COALESCE(tc.cnt, 0) AS thread_cnt
+         FROM process p
+         LEFT JOIN (SELECT upid, COUNT(*) AS cnt FROM slice WHERE upid IS NOT NULL GROUP BY upid) sc
+             ON sc.upid = p.upid
+         LEFT JOIN (SELECT upid, COUNT(*) AS cnt FROM frame_timeline WHERE upid IS NOT NULL GROUP BY upid) fc
+             ON fc.upid = p.upid
+         LEFT JOIN (SELECT upid, COUNT(*) AS cnt FROM thread GROUP BY upid) tc
+             ON tc.upid = p.upid",
+    )?;
+    let mut items = Vec::new();
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let upid: i64 = r.get(0)?;
+        let pid: i32 = r.get(1)?;
+        let uid: i32 = r.get(2)?;
+        let raw_name: String = r.get(3)?;
+        let package_name: String = r.get(4)?;
+        let is_android_app: bool = r.get::<_, i32>(5)? != 0;
+        let is_debuggable: bool = r.get::<_, i32>(6)? != 0;
+        let slice_count: i64 = r.get(7)?;
+        let frame_count: i64 = r.get(8)?;
+        let thread_count: i64 = r.get(9)?;
+        let bug_count = bug_counts.get(&upid).copied().unwrap_or(0);
+
+        let process_name = if !raw_name.is_empty() && !raw_name.starts_with("pid_") {
+            raw_name
+        } else if !package_name.is_empty() {
+            package_name.clone()
+        } else {
+            format!("pid_{pid}")
+        };
+        let display_label = format!("{process_name} (PID {pid})");
+        items.push(ProcessOverviewItem {
+            upid,
+            pid,
+            uid,
+            package_name,
+            name: process_name.clone(),
+            process_name,
+            display_label,
+            is_android_app,
+            is_debuggable,
+            slice_count,
+            frame_count,
+            thread_count,
+            bug_count,
+            slice_count_snake: slice_count,
+        });
+    }
+
+    items.sort_by(|a, b| {
+        b.is_android_app
+            .cmp(&a.is_android_app)
+            .then_with(|| b.bug_count.cmp(&a.bug_count))
+            .then_with(|| (b.slice_count + b.frame_count).cmp(&(a.slice_count + a.frame_count)))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    items.truncate(300);
+    Ok(items)
+}
+
+#[inline]
+fn is_placeholder_name(name: &str) -> bool {
+    name.is_empty() || name.starts_with("pid_")
+}
+
+#[inline]
+fn should_replace_process_name(existing: &str, candidate: &str) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    if is_placeholder_name(existing) {
+        return true;
+    }
+    let existing_is_pkg = existing.contains('.');
+    let candidate_is_pkg = candidate.contains('.');
+    // Never let a short non-package kernel `comm` overwrite a full Android package/process name.
+    if existing_is_pkg && !candidate_is_pkg {
+        return false;
+    }
+    if !existing_is_pkg && candidate_is_pkg {
+        return true;
+    }
+    // Never replace a longer name with a 15-byte truncated kernel comm.
+    if candidate.len() <= 15 && existing.len() > candidate.len() {
+        return false;
+    }
+    candidate.len() > existing.len()
+}
+
+/// Normalizes track names and strips ephemeral async cookie suffixes (`#12345`, ` (async 12345)`)
+/// so a 1.15 GB trace produces ~1.5k–4k clean tracks instead of 80k+ duplicates.
+fn normalize_track_name(track_type: u8, raw: &str) -> String {
+    let cleaned = clean_proto_str(raw);
+    if cleaned.is_empty() {
+        return match track_type {
+            1 => String::from("counter"),
+            2 => String::from("async"),
+            _ => String::from("thread"),
+        };
+    }
+    if track_type == 2 {
+        if let Some((prefix, suffix)) = cleaned.rsplit_once('#') {
+            if !prefix.is_empty()
+                && !suffix.is_empty()
+                && suffix.chars().all(|c| c.is_ascii_digit() || c == '-')
+            {
+                return prefix.trim().to_string();
+            }
+        }
+        if let Some((prefix, rest)) = cleaned.rsplit_once(" (async ") {
+            if let Some(num) = rest.strip_suffix(')') {
+                if !prefix.is_empty()
+                    && !num.is_empty()
+                    && num.chars().all(|c| c.is_ascii_digit() || c == '-')
+                {
+                    return prefix.trim().to_string();
+                }
+            }
+        }
+    }
+    cleaned.to_string()
 }
 
 pub struct IngestSink<'a> {
@@ -432,9 +613,9 @@ pub struct IngestSink<'a> {
     next_arg_set_id: i64,
     pid_to_upid: AHashMap<i32, i64>,
     tid_to_utid: AHashMap<i32, i64>,
-    thread_track_map: AHashMap<i64, i64>,
-    counter_track_map: AHashMap<(Option<i64>, Option<i64>, String), i64>,
-    async_track_map: AHashMap<(Option<i64>, String), i64>,
+    uid_to_package: AHashMap<u64, PackageRecord>,
+    track_dedup_map: AHashMap<(Option<i64>, Option<i64>, u8, String), i64>,
+    track_idx_by_id: AHashMap<i64, usize>,
     processes: Vec<ProcessRecord>,
     threads: Vec<ThreadRecord>,
     tracks: Vec<crate::models::TrackRecord>,
@@ -454,11 +635,16 @@ pub struct IngestSink<'a> {
     pub max_ts: i64,
     pub slices_flushed: u64,
     pub scheds_flushed: u64,
+    rows_in_tx: usize,
+    tx_open: bool,
 }
 
 impl<'a> IngestSink<'a> {
     #[inline]
     pub fn observe_ts(&mut self, ts: i64) {
+        if ts <= MIN_VALID_TRACE_TS_NS {
+            return;
+        }
         if ts < self.min_ts {
             self.min_ts = ts;
         }
@@ -496,35 +682,161 @@ impl<'a> IngestSink<'a> {
         id
     }
 
-    pub fn ensure_process(&mut self, pid: i32, name: &str, cmdline: &str) -> i64 {
+    /// Registers an Android `PackageInfo` from `TracePacket.packages_list` (field 34),
+    /// keyed by Android App ID (`uid % 100_000`) to handle multi-user profiles seamlessly.
+    pub fn register_package_info(&mut self, pkg: PackageRecord) {
+        let clean_name = clean_proto_str(&pkg.name);
+        if clean_name.is_empty() {
+            return;
+        }
+        let app_id = pkg.uid % ANDROID_APP_UID_MOD;
+        let rec = PackageRecord {
+            name: clean_name.to_string(),
+            uid: pkg.uid,
+            debuggable: pkg.debuggable,
+            profileable_from_shell: pkg.profileable_from_shell,
+            version_code: pkg.version_code,
+        };
+        self.uid_to_package
+            .entry(app_id)
+            .and_modify(|existing| {
+                // Prefer exact primary-user entry or richer debuggable flag.
+                if rec.debuggable {
+                    existing.debuggable = true;
+                }
+                if rec.profileable_from_shell {
+                    existing.profileable_from_shell = true;
+                }
+                if existing.name.is_empty() || (pkg.uid < ANDROID_APP_UID_MOD && existing.uid >= ANDROID_APP_UID_MOD) {
+                    existing.name = rec.name.clone();
+                    existing.uid = rec.uid;
+                    existing.version_code = rec.version_code;
+                }
+            })
+            .or_insert(rec);
+    }
+
+    /// Ensures a process entry strictly from a kernel 15-byte `comm` name.
+    /// NEVER writes `comm` into `cmdline` and NEVER overwrites a full Android package name.
+    pub fn ensure_process_comm(&mut self, pid: i32, comm: &str) -> i64 {
+        let clean_comm = clean_proto_str(comm);
         if let Some(&upid) = self.pid_to_upid.get(&pid) {
-            if !name.is_empty() {
-                self.update_process_name(upid, name);
+            if let Some(p) = self.processes.get_mut((upid - 1) as usize) {
+                if is_placeholder_name(&p.name) && !clean_comm.is_empty() {
+                    p.name = clean_comm.to_string();
+                }
             }
             return upid;
         }
         let upid = self.next_upid;
         self.next_upid += 1;
         self.pid_to_upid.insert(pid, upid);
+        let name = if clean_comm.is_empty() {
+            format!("pid_{pid}")
+        } else {
+            clean_comm.to_string()
+        };
         self.processes.push(ProcessRecord {
             upid,
             pid,
             ppid: 0,
             uid: 0,
-            name: if name.is_empty() {
-                format!("pid_{pid}")
-            } else {
-                name.to_string()
-            },
-            cmdline: cmdline.to_string(),
+            name,
+            cmdline: String::new(),
+            package_name: String::new(),
+            is_android_app: false,
+            is_debuggable: false,
+        });
+        upid
+    }
+
+    pub fn ensure_process(&mut self, pid: i32, name: &str, cmdline: &str) -> i64 {
+        let clean_name = clean_proto_str(name);
+        let clean_cmd = clean_proto_str(cmdline);
+        // Never treat a bare <= 15-byte non-package string copied as both `name` and `cmdline` as authoritative cmdline.
+        let effective_cmd = if !clean_cmd.is_empty()
+            && !(clean_cmd == clean_name
+                && clean_cmd.len() <= 15
+                && !clean_cmd.contains('.')
+                && !clean_cmd.contains(':')
+                && !clean_cmd.contains('/'))
+        {
+            clean_cmd
+        } else {
+            ""
+        };
+
+        if let Some(&upid) = self.pid_to_upid.get(&pid) {
+            if !effective_cmd.is_empty() {
+                self.update_process_meta(upid, 0, 0, clean_name, effective_cmd);
+            } else if !clean_name.is_empty() {
+                self.update_process_name(upid, clean_name);
+            }
+            return upid;
+        }
+        let upid = self.next_upid;
+        self.next_upid += 1;
+        self.pid_to_upid.insert(pid, upid);
+
+        let pkg = extract_package_from_cmdline(effective_cmd)
+            .or_else(|| {
+                if is_android_package_name(clean_name) {
+                    Some(clean_name)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or("")
+            .to_string();
+
+        let chosen_name = if !clean_name.is_empty() {
+            clean_name.to_string()
+        } else if !pkg.is_empty() {
+            pkg.clone()
+        } else {
+            format!("pid_{pid}")
+        };
+        let is_app = !pkg.is_empty();
+        self.processes.push(ProcessRecord {
+            upid,
+            pid,
+            ppid: 0,
+            uid: 0,
+            name: chosen_name,
+            cmdline: effective_cmd.to_string(),
+            package_name: pkg,
+            is_android_app: is_app,
+            is_debuggable: false,
         });
         upid
     }
 
     pub fn update_process_name(&mut self, upid: i64, name: &str) {
+        let clean = clean_proto_str(name);
+        if clean.is_empty() {
+            return;
+        }
         if let Some(p) = self.processes.get_mut((upid - 1) as usize) {
-            if p.name.starts_with("pid_") || p.name.is_empty() {
-                p.name = name.to_string();
+            if should_replace_process_name(&p.name, clean) {
+                p.name = clean.to_string();
+            }
+            if p.package_name.is_empty() && is_android_package_name(clean) {
+                p.package_name = clean.to_string();
+                p.is_android_app = true;
+            }
+        }
+    }
+
+    pub fn update_process_uid(&mut self, upid: i64, uid: i32) {
+        if uid <= 0 {
+            return;
+        }
+        if let Some(p) = self.processes.get_mut((upid - 1) as usize) {
+            if p.uid <= 0 {
+                p.uid = uid;
+                if uid >= 10_000 {
+                    p.is_android_app = true;
+                }
             }
         }
     }
@@ -537,26 +849,71 @@ impl<'a> IngestSink<'a> {
         name: &str,
         cmdline: &str,
     ) {
+        let clean_name = clean_proto_str(name);
+        let clean_cmd = clean_proto_str(cmdline);
+        let Some(p) = self.processes.get_mut((upid - 1) as usize) else {
+            return;
+        };
+        if ppid > 0 {
+            p.ppid = ppid;
+        }
+        if uid > 0 {
+            p.uid = uid;
+            if uid >= 10_000 {
+                p.is_android_app = true;
+            }
+        }
+        if !clean_cmd.is_empty() && (p.cmdline.is_empty() || clean_cmd.len() >= p.cmdline.len() || clean_cmd.contains('.')) {
+            p.cmdline = clean_cmd.to_string();
+        }
+        let cmd_first = extract_package_from_cmdline(clean_cmd);
+        if let Some(pkg) = cmd_first {
+            if p.package_name.is_empty() || !is_android_package_name(&p.package_name) {
+                p.package_name = pkg.to_string();
+            }
+            p.is_android_app = true;
+        } else if p.package_name.is_empty() && is_android_package_name(clean_name) {
+            p.package_name = clean_name.to_string();
+            p.is_android_app = true;
+        }
+        if !clean_name.is_empty() && should_replace_process_name(&p.name, clean_name) {
+            p.name = clean_name.to_string();
+        }
+    }
+
+    pub fn update_process_descriptor(&mut self, upid: i64, process_name: &str, cmdline: &str) {
+        let clean_name = clean_proto_str(process_name);
+        let clean_cmd = clean_proto_str(cmdline);
+        let cmd0 = clean_cmd
+            .split(|c: char| c == '\0' || c.is_ascii_whitespace())
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+        let preferred = if !cmd0.is_empty() { cmd0 } else { clean_name };
+        self.update_process_meta(upid, 0, 0, preferred, clean_cmd);
+    }
+
+    /// Secondary fallback resolving Android package name from SurfaceFlinger `layer_name`
+    /// (e.g. `com.foo.bar/com.foo.bar.MainActivity#0`) when `cmdline` is absent.
+    pub fn update_process_from_layer(&mut self, upid: i64, layer_name: &str) {
+        let Some(pkg) = extract_package_from_layer(layer_name) else {
+            return;
+        };
         if let Some(p) = self.processes.get_mut((upid - 1) as usize) {
-            if ppid > 0 {
-                p.ppid = ppid;
+            if p.package_name.is_empty() {
+                p.package_name = pkg.to_string();
+                p.is_android_app = true;
             }
-            if uid > 0 {
-                p.uid = uid;
-            }
-            if !name.is_empty() {
-                p.name = name.to_string();
-            }
-            if !cmdline.is_empty() {
-                p.cmdline = cmdline.to_string();
+            if should_replace_process_name(&p.name, pkg) {
+                p.name = pkg.to_string();
             }
         }
     }
 
     pub fn ensure_thread(&mut self, tid: i32, upid: i64, name: &str) -> i64 {
+        let clean = clean_proto_str(name);
         if let Some(&utid) = self.tid_to_utid.get(&tid) {
-            if !name.is_empty() {
-                self.update_thread_name(utid, name);
+            if !clean.is_empty() {
+                self.update_thread_name(utid, clean);
             }
             return utid;
         }
@@ -572,10 +929,10 @@ impl<'a> IngestSink<'a> {
             utid,
             tid,
             upid,
-            name: if name.is_empty() {
+            name: if clean.is_empty() {
                 format!("tid_{tid}")
             } else {
-                name.to_string()
+                clean.to_string()
             },
             is_main_thread: tid == pid,
         });
@@ -583,28 +940,44 @@ impl<'a> IngestSink<'a> {
     }
 
     pub fn update_thread_name(&mut self, utid: i64, name: &str) {
+        let clean = clean_proto_str(name);
+        if clean.is_empty() {
+            return;
+        }
         if let Some(t) = self.threads.get_mut((utid - 1) as usize) {
-            if !name.is_empty() && (t.name.starts_with("tid_") || t.name.is_empty()) {
-                t.name = name.to_string();
+            if t.name.starts_with("tid_") || t.name.is_empty() {
+                t.name = clean.to_string();
             }
         }
     }
 
+    /// Deduplicates strictly to ONE thread track per `(upid, utid)`.
     pub fn ensure_thread_track(&mut self, utid: i64, upid: i64, name: &str) -> i64 {
-        if let Some(&id) = self.thread_track_map.get(&utid) {
+        let key = (Some(upid), Some(utid), 0u8, String::new());
+        let clean = clean_proto_str(name);
+        if let Some(&id) = self.track_dedup_map.get(&key) {
+            if !clean.is_empty() {
+                if let Some(&idx) = self.track_idx_by_id.get(&id) {
+                    if let Some(tr) = self.tracks.get_mut(idx) {
+                        if tr.name.is_empty() || tr.name.starts_with("tid_") || tr.name.starts_with("Thread ") {
+                            tr.name = clean.to_string();
+                        }
+                    }
+                }
+            }
             return id;
         }
         let id = self.next_track_id;
         self.next_track_id += 1;
-        self.thread_track_map.insert(utid, id);
-        let tname = if name.is_empty() {
+        let tname = if clean.is_empty() {
             self.threads
                 .get((utid - 1) as usize)
                 .map(|t| t.name.clone())
                 .unwrap_or_else(|| format!("Thread {utid}"))
         } else {
-            name.to_string()
+            clean.to_string()
         };
+        let idx = self.tracks.len();
         self.tracks.push(crate::models::TrackRecord {
             id,
             name: tname,
@@ -614,9 +987,12 @@ impl<'a> IngestSink<'a> {
             parent_id: None,
             unit: String::new(),
         });
+        self.track_dedup_map.insert(key, id);
+        self.track_idx_by_id.insert(id, idx);
         id
     }
 
+    /// Deduplicates counter tracks strictly by `(upid, utid, "counter", normalized_name)`.
     pub fn ensure_counter_track(
         &mut self,
         name: &str,
@@ -624,42 +1000,50 @@ impl<'a> IngestSink<'a> {
         utid: Option<i64>,
         unit: &str,
     ) -> i64 {
-        let key = (upid, utid, name.to_string());
-        if let Some(&id) = self.counter_track_map.get(&key) {
+        let norm = normalize_track_name(1, name);
+        let key = (upid, utid, 1u8, norm.clone());
+        if let Some(&id) = self.track_dedup_map.get(&key) {
             return id;
         }
         let id = self.next_track_id;
         self.next_track_id += 1;
-        self.counter_track_map.insert(key, id);
+        let idx = self.tracks.len();
         self.tracks.push(crate::models::TrackRecord {
             id,
-            name: name.to_string(),
+            name: norm,
             track_type: String::from("counter"),
             upid,
             utid,
             parent_id: None,
             unit: unit.to_string(),
         });
+        self.track_dedup_map.insert(key, id);
+        self.track_idx_by_id.insert(id, idx);
         id
     }
 
+    /// Deduplicates async tracks strictly by `(upid, None, "async", normalized_name)`
+    /// (stripping ephemeral cookie suffixes like `#12345`).
     pub fn ensure_async_track(&mut self, name: &str, upid: Option<i64>) -> i64 {
-        let key = (upid, name.to_string());
-        if let Some(&id) = self.async_track_map.get(&key) {
+        let norm = normalize_track_name(2, name);
+        let key = (upid, None, 2u8, norm.clone());
+        if let Some(&id) = self.track_dedup_map.get(&key) {
             return id;
         }
         let id = self.next_track_id;
         self.next_track_id += 1;
-        self.async_track_map.insert(key, id);
+        let idx = self.tracks.len();
         self.tracks.push(crate::models::TrackRecord {
             id,
-            name: name.to_string(),
+            name: norm,
             track_type: String::from("async"),
             upid,
             utid: None,
             parent_id: None,
             unit: String::new(),
         });
+        self.track_dedup_map.insert(key, id);
+        self.track_idx_by_id.insert(id, idx);
         id
     }
 
@@ -709,7 +1093,7 @@ impl<'a> IngestSink<'a> {
     #[inline]
     pub fn push_flow(&mut self, rec: FlowRecord) -> EngineResult<()> {
         self.flows.push(rec);
-        Ok(())
+        self.flush_if_needed()
     }
 
     #[inline]
@@ -765,6 +1149,7 @@ impl<'a> IngestSink<'a> {
             || self.thread_states.len() >= cap
             || self.counters.len() >= cap
             || self.args.len() >= cap
+            || self.flows.len() >= cap
             || self.logs.len() >= cap
             || self.frames.len() >= cap
             || self.binders.len() >= cap
@@ -777,17 +1162,35 @@ impl<'a> IngestSink<'a> {
         Ok(())
     }
 
+    fn ensure_tx_open(&mut self) -> EngineResult<()> {
+        if !self.tx_open {
+            self.db.conn.execute_batch("BEGIN;")?;
+            self.tx_open = true;
+            self.rows_in_tx = 0;
+        }
+        Ok(())
+    }
+
+    fn commit_tx(&mut self) -> EngineResult<()> {
+        if self.tx_open {
+            self.db.conn.execute_batch("COMMIT;")?;
+            self.tx_open = false;
+            self.rows_in_tx = 0;
+        }
+        Ok(())
+    }
+
+    /// Flushes in-memory 10k-row Vec batches into unindexed flat SQLite tables (deferring
+    /// ALL secondary indexes and `slice_rtree` to `finalize_with_meta`), committing every 50k rows.
     pub fn flush_all(&mut self) -> EngineResult<()> {
-        let tx = self.db.conn.transaction()?;
+        let mut flushed_now = 0usize;
+        self.ensure_tx_open()?;
 
         if !self.slices.is_empty() {
-            let flushed = self.slices.len() as u64;
-            let mut stmt_s = tx.prepare_cached(
+            let cnt = self.slices.len();
+            let mut stmt_s = self.db.conn.prepare_cached(
                 "INSERT INTO slice(id, track_id, ts, dur, depth, name, category, arg_set_id, parent_id, utid, upid, self_dur)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            )?;
-            let mut stmt_r = tx.prepare_cached(
-                "INSERT INTO slice_rtree(id, ts_start, ts_end) VALUES (?1, ?2, ?3)",
             )?;
             for s in self.slices.drain(..) {
                 let name = self.arena.resolve(s.name_id);
@@ -806,26 +1209,27 @@ impl<'a> IngestSink<'a> {
                     s.upid,
                     s.self_dur
                 ])?;
-                let end_ts = s.ts.saturating_add(s.dur.max(0));
-                stmt_r.execute(params![s.id, s.ts as f64, end_ts as f64])?;
             }
-            self.slices_flushed = self.slices_flushed.saturating_add(flushed);
+            self.slices_flushed = self.slices_flushed.saturating_add(cnt as u64);
+            flushed_now = flushed_now.saturating_add(cnt);
         }
 
         if !self.scheds.is_empty() {
-            let flushed = self.scheds.len() as u64;
-            let mut stmt = tx.prepare_cached(
+            let cnt = self.scheds.len();
+            let mut stmt = self.db.conn.prepare_cached(
                 "INSERT INTO sched(ts, dur, cpu, utid, end_state, prio) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for r in self.scheds.drain(..) {
                 let state = self.arena.resolve(r.end_state_id);
                 stmt.execute(params![r.ts, r.dur, r.cpu, r.utid, state, r.prio])?;
             }
-            self.scheds_flushed = self.scheds_flushed.saturating_add(flushed);
+            self.scheds_flushed = self.scheds_flushed.saturating_add(cnt as u64);
+            flushed_now = flushed_now.saturating_add(cnt);
         }
 
         if !self.thread_states.is_empty() {
-            let mut stmt = tx.prepare_cached(
+            let cnt = self.thread_states.len();
+            let mut stmt = self.db.conn.prepare_cached(
                 "INSERT INTO thread_state(ts, dur, utid, cpu, state, io_wait, blocked_function, waker_utid)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
@@ -842,19 +1246,23 @@ impl<'a> IngestSink<'a> {
                     r.waker_utid
                 ])?;
             }
+            flushed_now = flushed_now.saturating_add(cnt);
         }
 
         if !self.counters.is_empty() {
-            let mut stmt = tx.prepare_cached(
+            let cnt = self.counters.len();
+            let mut stmt = self.db.conn.prepare_cached(
                 "INSERT INTO counter(ts, track_id, value, arg_set_id) VALUES (?1, ?2, ?3, ?4)",
             )?;
             for r in self.counters.drain(..) {
                 stmt.execute(params![r.ts, r.track_id, r.value, r.arg_set_id])?;
             }
+            flushed_now = flushed_now.saturating_add(cnt);
         }
 
         if !self.args.is_empty() {
-            let mut stmt = tx.prepare_cached(
+            let cnt = self.args.len();
+            let mut stmt = self.db.conn.prepare_cached(
                 "INSERT INTO args(arg_set_id, key, value_type, int_value, real_value, string_value)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
@@ -868,19 +1276,23 @@ impl<'a> IngestSink<'a> {
                     r.string_value
                 ])?;
             }
+            flushed_now = flushed_now.saturating_add(cnt);
         }
 
         if !self.flows.is_empty() {
-            let mut stmt = tx.prepare_cached(
+            let cnt = self.flows.len();
+            let mut stmt = self.db.conn.prepare_cached(
                 "INSERT INTO flow(flow_id, slice_out, slice_in) VALUES (?1, ?2, ?3)",
             )?;
             for r in self.flows.drain(..) {
                 stmt.execute(params![r.flow_id, r.slice_out, r.slice_in])?;
             }
+            flushed_now = flushed_now.saturating_add(cnt);
         }
 
         if !self.logs.is_empty() {
-            let mut stmt = tx.prepare_cached(
+            let cnt = self.logs.len();
+            let mut stmt = self.db.conn.prepare_cached(
                 "INSERT INTO android_logs(ts, upid, utid, pid, tid, prio, tag, msg)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
@@ -889,10 +1301,12 @@ impl<'a> IngestSink<'a> {
                     r.ts, r.upid, r.utid, r.pid, r.tid, r.prio, r.tag, r.msg
                 ])?;
             }
+            flushed_now = flushed_now.saturating_add(cnt);
         }
 
         if !self.frames.is_empty() {
-            let mut stmt = tx.prepare_cached(
+            let cnt = self.frames.len();
+            let mut stmt = self.db.conn.prepare_cached(
                 "INSERT INTO frame_timeline(ts, dur, upid, pid, layer_name, display_frame_token, surface_frame_token, is_expected, is_display_frame, present_type, jank_type, jank_label, on_time_finish, gpu_composition)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?;
@@ -914,10 +1328,12 @@ impl<'a> IngestSink<'a> {
                     if r.gpu_composition { 1 } else { 0 },
                 ])?;
             }
+            flushed_now = flushed_now.saturating_add(cnt);
         }
 
         if !self.binders.is_empty() {
-            let mut stmt = tx.prepare_cached(
+            let cnt = self.binders.len();
+            let mut stmt = self.db.conn.prepare_cached(
                 "INSERT INTO binder_txns(debug_id, ts, dur, client_utid, client_upid, server_pid, server_tid, code, flags, is_reply, interface_name)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
@@ -936,10 +1352,12 @@ impl<'a> IngestSink<'a> {
                     r.interface_name
                 ])?;
             }
+            flushed_now = flushed_now.saturating_add(cnt);
         }
 
         if !self.heap_objects.is_empty() {
-            let mut stmt = tx.prepare_cached(
+            let cnt = self.heap_objects.len();
+            let mut stmt = self.db.conn.prepare_cached(
                 "INSERT INTO heap_graph_object(upid, graph_object_id, class_name, self_size, root_type)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
@@ -952,10 +1370,12 @@ impl<'a> IngestSink<'a> {
                     r.root_type
                 ])?;
             }
+            flushed_now = flushed_now.saturating_add(cnt);
         }
 
         if !self.heap_refs.is_empty() {
-            let mut stmt = tx.prepare_cached(
+            let cnt = self.heap_refs.len();
+            let mut stmt = self.db.conn.prepare_cached(
                 "INSERT INTO heap_graph_reference(upid, owner_object_id, owned_object_id, field_name)
                  VALUES (?1, ?2, ?3, ?4)",
             )?;
@@ -963,10 +1383,12 @@ impl<'a> IngestSink<'a> {
                 let fname = self.arena.resolve(r.field_name_id);
                 stmt.execute(params![r.upid, r.owner_object_id, r.owned_object_id, fname])?;
             }
+            flushed_now = flushed_now.saturating_add(cnt);
         }
 
         if !self.samples.is_empty() {
-            let mut stmt = tx.prepare_cached(
+            let cnt = self.samples.len();
+            let mut stmt = self.db.conn.prepare_cached(
                 "INSERT INTO callstack_sample(ts, upid, utid, source_type, callstack_key, self_count, self_bytes)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
@@ -981,10 +1403,82 @@ impl<'a> IngestSink<'a> {
                     r.self_bytes
                 ])?;
             }
+            flushed_now = flushed_now.saturating_add(cnt);
         }
 
-        tx.commit()?;
+        self.rows_in_tx = self.rows_in_tx.saturating_add(flushed_now);
+        if self.rows_in_tx >= BULK_TX_COMMIT_ROWS {
+            self.commit_tx()?;
+            self.ensure_tx_open()?;
+        }
         Ok(())
+    }
+
+    fn resolve_android_packages(&mut self) {
+        let mut resolved_apps = 0usize;
+        for p in &mut self.processes {
+            let app_id = if p.uid > 0 {
+                Some((p.uid as u64) % ANDROID_APP_UID_MOD)
+            } else {
+                None
+            };
+            let pkg_info = app_id.and_then(|aid| self.uid_to_package.get(&aid));
+
+            let cmd0 = p
+                .cmdline
+                .split(|c: char| c == '\0' || c.is_ascii_whitespace())
+                .find(|s| !s.is_empty())
+                .unwrap_or("");
+            let pkg_from_cmd = extract_package_from_cmdline(&p.cmdline);
+
+            let best_pkg = pkg_info
+                .map(|info| info.name.as_str())
+                .or(pkg_from_cmd)
+                .or_else(|| {
+                    if is_android_package_name(&p.package_name) {
+                        Some(p.package_name.as_str())
+                    } else if is_android_package_name(&p.name) {
+                        Some(p.name.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or("")
+                .to_string();
+
+            if let Some(info) = pkg_info {
+                if info.debuggable {
+                    p.is_debuggable = true;
+                }
+            }
+
+            // Priority: cmdline[0] (full package or package:service) > ProcessDescriptor/existing full name > package_name > pid_<pid>.
+            let best_name = if !cmd0.is_empty() && (cmd0.contains('.') || should_replace_process_name(&p.name, cmd0)) {
+                cmd0.to_string()
+            } else if !p.name.is_empty() && !p.name.starts_with("pid_") && (p.name.contains('.') || best_pkg.is_empty()) {
+                p.name.clone()
+            } else if !best_pkg.is_empty() {
+                best_pkg.clone()
+            } else if !p.name.is_empty() {
+                p.name.clone()
+            } else {
+                format!("pid_{}", p.pid)
+            };
+
+            p.is_android_app = !best_pkg.is_empty() || p.uid >= 10_000 || is_android_package_name(cmd0);
+            p.package_name = best_pkg;
+            p.name = best_name;
+            if p.is_android_app {
+                resolved_apps += 1;
+            }
+        }
+        log::info!(
+            "Resolved {} Android app packages across {} processes ({} packages_list entries, {} deduplicated tracks)",
+            resolved_apps,
+            self.processes.len(),
+            self.uid_to_package.len(),
+            self.tracks.len()
+        );
     }
 
     pub fn finalize(
@@ -993,7 +1487,15 @@ impl<'a> IngestSink<'a> {
         file_size_bytes: u64,
         packets_lost: i64,
     ) -> EngineResult<TraceSummary> {
-        self.finalize_with_meta(format, format.as_str(), "unknown", 0, 0, file_size_bytes, packets_lost)
+        self.finalize_with_meta(
+            format,
+            format.as_str(),
+            "unknown",
+            0,
+            0,
+            file_size_bytes,
+            packets_lost,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1008,21 +1510,35 @@ impl<'a> IngestSink<'a> {
         packets_lost: i64,
     ) -> EngineResult<TraceSummary> {
         self.flush_all()?;
+        self.commit_tx()?;
+        self.resolve_android_packages();
 
-        // Commit entity tables first so bounds queries reflect every row.
+        // Commit entity tables in one transaction.
         {
             let tx = self.db.conn.transaction()?;
             {
                 let mut stmt = tx.prepare(
-                    "INSERT OR REPLACE INTO process(upid, pid, ppid, uid, name, cmdline) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT OR REPLACE INTO process(upid, pid, ppid, uid, name, cmdline, package_name, is_android_app, is_debuggable)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?;
                 for p in &self.processes {
-                    stmt.execute(params![p.upid, p.pid, p.ppid, p.uid, p.name, p.cmdline])?;
+                    stmt.execute(params![
+                        p.upid,
+                        p.pid,
+                        p.ppid,
+                        p.uid,
+                        p.name,
+                        p.cmdline,
+                        p.package_name,
+                        if p.is_android_app { 1 } else { 0 },
+                        if p.is_debuggable { 1 } else { 0 }
+                    ])?;
                 }
             }
             {
                 let mut stmt = tx.prepare(
-                    "INSERT OR REPLACE INTO thread(utid, tid, upid, name, is_main_thread) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT OR REPLACE INTO thread(utid, tid, upid, name, is_main_thread)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
                 )?;
                 for t in &self.threads {
                     stmt.execute(params![
@@ -1054,25 +1570,34 @@ impl<'a> IngestSink<'a> {
             tx.commit()?;
         }
 
-        // Compute bounds across ALL tables AND observed packet timestamps so Vulkan camera
-        // never receives (0, 0) when a trace contains only sched/counter/log/frame rows.
+        // Release interning & dedup maps before building indexes and R-Tree to keep RSS low.
+        self.arena.clear_and_shrink();
+        self.track_dedup_map.clear();
+        self.track_dedup_map.shrink_to_fit();
+        self.track_idx_by_id.clear();
+        self.track_idx_by_id.shrink_to_fit();
+        self.uid_to_package.clear();
+        self.uid_to_package.shrink_to_fit();
+
+        // Build ALL secondary B-Tree indexes and populate `slice_rtree` ONCE at end of ingest.
+        create_secondary_indexes(&self.db.conn)?;
+        self.db.conn.execute_batch(
+            "DELETE FROM slice_rtree;
+             INSERT INTO slice_rtree(id, ts_start, ts_end)
+             SELECT id, ts, ts + MAX(dur, 0) FROM slice;",
+        )?;
+
+        // Compute clean bounds ignoring `ts <= 1_000_000` epoch/stub records.
         let (tbl_min, tbl_max) = query_table_bounds(&self.db.conn);
-        let mut start_ts = i64::MAX;
-        let mut end_ts = i64::MIN;
-        if self.min_ts != i64::MAX {
-            start_ts = start_ts.min(self.min_ts);
+        let mut start_ts = tbl_min;
+        let mut end_ts = tbl_max;
+        if start_ts == 0 && end_ts == 0 {
+            if self.min_ts != i64::MAX && self.max_ts != i64::MIN && self.max_ts >= self.min_ts {
+                start_ts = self.min_ts;
+                end_ts = self.max_ts;
+            }
         }
-        if self.max_ts != i64::MIN {
-            end_ts = end_ts.max(self.max_ts);
-        }
-        if tbl_min != 0 || tbl_max != 0 {
-            start_ts = start_ts.min(tbl_min);
-            end_ts = end_ts.max(tbl_max);
-        }
-        if start_ts == i64::MAX {
-            start_ts = 0;
-        }
-        if end_ts == i64::MIN || end_ts < start_ts {
+        if end_ts < start_ts {
             end_ts = start_ts;
         }
 
@@ -1120,11 +1645,19 @@ impl<'a> IngestSink<'a> {
             self.db.end_ts_ns = end_ts;
         }
 
-        self.arena.clear_and_shrink();
-        create_secondary_indexes(&self.db.conn)?;
-        self.db
+        // Restore concurrent WAL read mode and release EXCLUSIVE lock for read-only workers.
+        self.db.conn.execute_batch(
+            "PRAGMA locking_mode = NORMAL;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -16384;
+             ANALYZE;",
+        )?;
+        let _ = self
+            .db
             .conn
-            .execute_batch("PRAGMA synchronous = NORMAL; ANALYZE;")?;
+            .query_row("SELECT COUNT(*) FROM trace_bounds", [], |r| r.get::<_, i64>(0));
+
         register_custom_functions(&self.db.conn, self.db.start_ts_ns, self.db.end_ts_ns)?;
 
         let count = |table: &str| -> i64 {

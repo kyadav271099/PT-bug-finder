@@ -1,5 +1,8 @@
 package com.perfetto.ptbugfinder
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -11,7 +14,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -34,8 +36,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -55,11 +55,10 @@ import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -74,6 +73,7 @@ import com.perfetto.ptbugfinder.ui.MainViewModel
 import com.perfetto.ptbugfinder.ui.SearchHitUi
 import com.perfetto.ptbugfinder.ui.components.CopyExportBottomSheet
 import com.perfetto.ptbugfinder.ui.screens.AiAssistantScreen
+import com.perfetto.ptbugfinder.ui.screens.AndroidAppPickerSheet
 import com.perfetto.ptbugfinder.ui.screens.BugFinderScreen
 import com.perfetto.ptbugfinder.ui.screens.FlamegraphInfoScreen
 import com.perfetto.ptbugfinder.ui.screens.SqlPivotScreen
@@ -138,6 +138,7 @@ class MainActivity : ComponentActivity() {
 private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val snackbarHost = remember { SnackbarHostState() }
+    val uiContext = LocalContext.current
     val windowInfo = currentWindowAdaptiveInfoV2()
     val isExpanded = windowInfo.windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND)
 
@@ -154,6 +155,14 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
     ) { granted ->
         if (granted) {
             viewModel.clearLocalNetworkBanner()
+        }
+    }
+
+    // Use Activity UI Context for ClipboardManager to avoid Android 17 UiContextUtils non-UI warnings.
+    LaunchedEffect(viewModel, uiContext) {
+        viewModel.copyEvents.collect { (label, text) ->
+            val cm = uiContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText(label, text))
         }
     }
 
@@ -184,7 +193,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                 state = state,
                 onOpenTrace = openTracePicker,
                 onSearchChange = viewModel::searchTrace,
-                onSelectProcess = viewModel::selectTargetProcess,
+                onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
                 onOpenCommands = { viewModel.setShowCommandPalette(true) },
                 onOpenExport = { viewModel.setShowCopyExportSheet(true) },
                 onSelectSearchHit = { hit ->
@@ -250,8 +259,10 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                     onJumpWorstJank = viewModel::jumpToWorstJank,
                     onHitTest = viewModel::onVulkanHitTest,
                     onSurfaceReady = viewModel::resubmitCurrentViewport,
-                    onViewportChanged = { viewModel.refreshViewportBuffer(false) },
+                    onViewportChanged = viewModel::onViewportGestureMoved,
                     onSelectProcess = viewModel::selectTargetProcess,
+                    onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
+                    onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
                     onAskAiSlice = { s ->
                         viewModel.startAiAnalysis(
                             mode = "explain_slice",
@@ -266,6 +277,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                 BugFinderScreen(
                     state = state,
                     onRescan = viewModel::runBugScan,
+                    onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
                     onSeverityFilter = viewModel::setSeverityFilter,
                     onCategoryFilter = viewModel::setCategoryFilter,
                     onJumpToBug = { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) },
@@ -293,8 +305,10 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                         onJumpWorstJank = viewModel::jumpToWorstJank,
                         onHitTest = viewModel::onVulkanHitTest,
                         onSurfaceReady = viewModel::resubmitCurrentViewport,
-                        onViewportChanged = { viewModel.refreshViewportBuffer(false) },
+                        onViewportChanged = viewModel::onViewportGestureMoved,
                         onSelectProcess = viewModel::selectTargetProcess,
+                        onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
+                        onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
                         onAskAiSlice = { s ->
                             viewModel.startAiAnalysis(
                                 mode = "explain_slice",
@@ -308,6 +322,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                     AppTab.BUG_FINDER -> BugFinderScreen(
                         state = state,
                         onRescan = viewModel::runBugScan,
+                        onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
                         onSeverityFilter = viewModel::setSeverityFilter,
                         onCategoryFilter = viewModel::setCategoryFilter,
                         onJumpToBug = { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) },
@@ -380,6 +395,19 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
         )
     }
 
+    if (state.showProcessPickerSheet) {
+        AndroidAppPickerSheet(
+            processes = state.processes,
+            selectedUpid = state.selectedUpid,
+            query = state.processPickerQuery,
+            appsOnly = state.processPickerAppsOnly,
+            onQueryChange = viewModel::setProcessPickerQuery,
+            onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
+            onSelectProcess = viewModel::selectTargetProcess,
+            onDismiss = { viewModel.setShowProcessPickerSheet(false) },
+        )
+    }
+
     if (state.showCopyExportSheet) {
         CopyExportBottomSheet(
             onDismiss = { viewModel.setShowCopyExportSheet(false) },
@@ -395,13 +423,11 @@ private fun WorkspaceOmnibox(
     state: MainUiState,
     onOpenTrace: () -> Unit,
     onSearchChange: (String) -> Unit,
-    onSelectProcess: (Long?) -> Unit,
+    onOpenAppPicker: () -> Unit,
     onOpenCommands: () -> Unit,
     onOpenExport: () -> Unit,
     onSelectSearchHit: (SearchHitUi) -> Unit,
 ) {
-    var procMenuOpen by remember { mutableStateOf(false) }
-
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 0.dp,
@@ -429,31 +455,11 @@ private fun WorkspaceOmnibox(
                     singleLine = true,
                     modifier = Modifier.weight(1f).testTag("omnibox_search_input"),
                 )
-                Box {
-                    IconButton(
-                        onClick = { procMenuOpen = true },
-                        modifier = Modifier.testTag("process_picker_button"),
-                    ) {
-                        Icon(Icons.Filled.Info, contentDescription = "Pick target app process")
-                    }
-                    DropdownMenu(expanded = procMenuOpen, onDismissRequest = { procMenuOpen = false }) {
-                        DropdownMenuItem(
-                            text = { Text("All processes") },
-                            onClick = {
-                                procMenuOpen = false
-                                onSelectProcess(null)
-                            },
-                        )
-                        state.processes.take(20).forEach { p ->
-                            DropdownMenuItem(
-                                text = { Text("${p.name.ifEmpty { "pid:${p.pid}" }} (${p.pid})") },
-                                onClick = {
-                                    procMenuOpen = false
-                                    onSelectProcess(p.upid)
-                                },
-                            )
-                        }
-                    }
+                IconButton(
+                    onClick = onOpenAppPicker,
+                    modifier = Modifier.testTag("process_picker_button"),
+                ) {
+                    Icon(Icons.Filled.Info, contentDescription = "Pick target Android app")
                 }
                 IconButton(
                     onClick = onOpenCommands,

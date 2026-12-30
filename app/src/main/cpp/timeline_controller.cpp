@@ -79,31 +79,59 @@ void TimelineController::set_search_highlight_slice_id(std::int64_t slice_id) no
 }
 
 bool TimelineController::upload_viewport_buffer(const void* data, std::size_t byte_len) {
-    if (data == nullptr || byte_len < sizeof(proto::ViewportHeader)) {
-        return false;
-    }
+    return upload_viewport_buffer_checked(data, byte_len, nullptr, nullptr);
+}
+
+bool TimelineController::upload_viewport_buffer_checked(
+    const void* data,
+    std::size_t byte_len,
+    proto::ParseStatus* out_status,
+    const char** out_detail
+) {
     proto::ViewportView parsed{};
-    if (!proto::parse_viewport_buffer(data, byte_len, parsed)) {
+    if (!proto::parse_viewport_buffer_ex(data, byte_len, parsed, out_status, out_detail)) {
         return false;
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
     raw_buffer_.resize(parsed.size);
     std::memcpy(raw_buffer_.data(), data, parsed.size);
-    if (!proto::parse_viewport_buffer(raw_buffer_.data(), raw_buffer_.size(), view_)) {
+    if (!proto::parse_viewport_buffer_ex(raw_buffer_.data(), raw_buffer_.size(), view_, out_status, out_detail)) {
         raw_buffer_.clear();
         view_ = proto::ViewportView{};
+        has_cached_window_ = false;
         return false;
     }
 
-    trace_start_ns_ = view_.header.ts_start_ns;
-    trace_end_ns_ = std::max(trace_start_ns_ + kMinZoomSpanNs, view_.header.ts_end_ns);
-    if (view_end_ns_ <= view_start_ns_ || (view_start_ns_ == 0 && view_end_ns_ == 1'000'000'000LL)) {
-        view_start_ns_ = trace_start_ns_;
-        view_end_ns_ = trace_end_ns_;
+    const std::int64_t pkt_start = view_.header.ts_start_ns;
+    const std::int64_t pkt_end = std::max(pkt_start + kMinZoomSpanNs, view_.header.ts_end_ns);
+    const bool uninitialized_view =
+        !has_cached_window_ ||
+        view_end_ns_ <= view_start_ns_ ||
+        (view_start_ns_ == 0 && view_end_ns_ == 1'000'000'000LL);
+    const bool disjoint_from_trace =
+        has_cached_window_ && (pkt_end < trace_start_ns_ || pkt_start > trace_end_ns_);
+
+    if (uninitialized_view || disjoint_from_trace) {
+        trace_start_ns_ = pkt_start;
+        trace_end_ns_ = pkt_end;
+        view_start_ns_ = pkt_start;
+        view_end_ns_ = pkt_end;
+        scroll_y_ = 0.0f;
+    } else {
+        // Expand known trace bounds monotonically across overlapping overscan fetches.
+        trace_start_ns_ = std::min(trace_start_ns_, pkt_start);
+        trace_end_ns_ = std::max(trace_end_ns_, pkt_end);
     }
+
     rebuild_layout_locked();
     clamp_view_locked();
+
+    cache_start_ns_ = pkt_start;
+    cache_end_ns_ = pkt_end;
+    cache_ref_span_ns_ = std::max<std::int64_t>(kMinZoomSpanNs, view_end_ns_ - view_start_ns_);
+    cache_scroll_y_ = scroll_y_;
+    has_cached_window_ = true;
     dirty_ = true;
     return true;
 }
@@ -838,6 +866,42 @@ void TimelineController::build_frame_geometry(
 bool TimelineController::has_active_animation() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     return flinging_ || focusing_ || area_dragging_;
+}
+
+bool TimelineController::needs_viewport_refresh() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!has_cached_window_ || !view_.valid()) {
+        return true;
+    }
+    if (view_mode_ != proto::kViewModeTimeline) {
+        return false;
+    }
+
+    // 1. Horizontal overscan edge check (within 20% of cached window edge).
+    const std::int64_t cache_span = std::max<std::int64_t>(kMinZoomSpanNs, cache_end_ns_ - cache_start_ns_);
+    const std::int64_t edge_margin = cache_span / 5;
+    const bool near_left_edge = (view_start_ns_ <= cache_start_ns_ + edge_margin) && (cache_start_ns_ > trace_start_ns_);
+    const bool near_right_edge = (view_end_ns_ >= cache_end_ns_ - edge_margin) && (cache_end_ns_ < trace_end_ns_);
+    if (near_left_edge || near_right_edge) {
+        return true;
+    }
+
+    // 2. Zoom scale change check (> 1.35x or < 0.74x relative to cached span).
+    const std::int64_t cur_span = std::max<std::int64_t>(kMinZoomSpanNs, view_end_ns_ - view_start_ns_);
+    const std::int64_t ref_span = std::max<std::int64_t>(kMinZoomSpanNs, cache_ref_span_ns_);
+    const double ratio = static_cast<double>(cur_span) / static_cast<double>(ref_span);
+    const bool covers_full_trace = (cache_start_ns_ <= trace_start_ns_) && (cache_end_ns_ >= trace_end_ns_);
+    if (ratio < 0.74 || (ratio > 1.35 && !covers_full_trace)) {
+        return true;
+    }
+
+    // 3. Vertical scroll check (> 50% of content viewport height).
+    const float content_h = std::max(1.0f, viewport_h_ - ruler_h_ - jank_strip_h_);
+    if (total_content_h_ > content_h && std::fabs(scroll_y_ - cache_scroll_y_) > 0.5f * content_h) {
+        return true;
+    }
+
+    return false;
 }
 
 std::int64_t TimelineController::view_start_ns() const noexcept {

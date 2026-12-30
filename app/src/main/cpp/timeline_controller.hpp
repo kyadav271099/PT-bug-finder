@@ -23,7 +23,7 @@ struct GpuLineVertex {
 };
 static_assert(sizeof(GpuLineVertex) == 24, "GpuLineVertex must be 24 bytes");
 
-/// GPU glyph instance record (32 bytes, matches `shaders/text.vert`).
+/// GPU glyph instance record (40 bytes, matches `shaders/text.vert`).
 struct GpuGlyphInstance {
     float x;
     float y;
@@ -83,6 +83,14 @@ public:
     /// Copies & validates a binary viewport packet emitted by Rust `viewport_bridge.rs`.
     bool upload_viewport_buffer(const void* data, std::size_t byte_len);
 
+    /// Copies & validates a binary viewport packet, returning exact parse status/detail on failure.
+    bool upload_viewport_buffer_checked(
+        const void* data,
+        std::size_t byte_len,
+        proto::ParseStatus* out_status,
+        const char** out_detail
+    );
+
     /// Touch pan/zoom/fling physics APIs. Returns true if another frame should be rendered.
     bool on_scroll(float dx_px, float dy_px) noexcept;
     bool on_pinch_zoom(float focal_x_px, float scale_factor) noexcept;
@@ -112,6 +120,7 @@ public:
     );
 
     [[nodiscard]] bool has_active_animation() const noexcept;
+    [[nodiscard]] bool needs_viewport_refresh() const noexcept;
     [[nodiscard]] std::int64_t view_start_ns() const noexcept;
     [[nodiscard]] std::int64_t view_end_ns() const noexcept;
     [[nodiscard]] float scroll_y_px() const noexcept;
@@ -173,6 +182,13 @@ private:
     std::int64_t view_start_ns_ = 0;
     std::int64_t view_end_ns_ = 1'000'000'000LL;
     float scroll_y_ = 0.0f;
+
+    // Cached overscan window supplied by Rust for lock-free 120 FPS pan/zoom/fling.
+    bool has_cached_window_ = false;
+    std::int64_t cache_start_ns_ = 0;
+    std::int64_t cache_end_ns_ = 0;
+    std::int64_t cache_ref_span_ns_ = 1'000'000'000LL;
+    float cache_scroll_y_ = 0.0f;
 
     // Fling inertia state.
     float vel_x_px_s_ = 0.0f;

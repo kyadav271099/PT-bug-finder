@@ -1,8 +1,108 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::Once;
 
 use ahash::AHashMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Minimum plausible positive trace timestamp (1 ms) used to ignore stray `ts == 0` / epoch stubs.
+pub const MIN_VALID_TRACE_TS_NS: i64 = 1_000_000;
+
+static RAYON_INIT: Once = Once::new();
+
+/// Initializes a single bounded global Rayon thread pool using POSIX `sysconf(_SC_NPROCESSORS_ONLN)`
+/// (clamped to `[2, 4]`) so Android 17 never hits `/sys/fs/cgroup` SELinux denials via `available_parallelism()`.
+pub fn init_rayon_pool() {
+    RAYON_INIT.call_once(|| {
+        // SAFETY: `sysconf` with `_SC_NPROCESSORS_ONLN` is thread-safe and pure POSIX.
+        let raw_cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+        let num_threads = if raw_cpus > 0 {
+            (raw_cpus as usize).clamp(2, 4)
+        } else {
+            2
+        };
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .thread_name(|i| format!("ptbf-work-{i}"))
+            .build_global();
+    });
+}
+
+/// Returns true if `s` looks like a canonical Android package name (`com.foo.bar`).
+#[inline]
+pub fn is_android_package_name(s: &str) -> bool {
+    let trimmed = s.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if trimmed.len() < 3 || !trimmed.contains('.') {
+        return false;
+    }
+    let mut parts = trimmed.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let mut first_chars = first.chars();
+    let Some(c0) = first_chars.next() else {
+        return false;
+    };
+    if !c0.is_ascii_alphabetic() {
+        return false;
+    }
+    if !first_chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    let mut count = 1usize;
+    for part in parts {
+        if part.is_empty() {
+            return false;
+        }
+        if !part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+/// Strips NUL bytes and leading/trailing ASCII whitespace from protobuf strings.
+#[inline]
+pub fn clean_proto_str(s: &str) -> &str {
+    s.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
+}
+
+/// Extracts an Android package name from `cmdline[0]` (e.g. `com.foo.bar:service` -> `com.foo.bar`).
+#[inline]
+pub fn extract_package_from_cmdline(cmdline: &str) -> Option<&str> {
+    let first = cmdline
+        .split(|c: char| c == '\0' || c.is_ascii_whitespace())
+        .find(|part| !part.is_empty())?;
+    let base = first.split(':').next().unwrap_or(first);
+    if is_android_package_name(base) {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+/// Extracts an Android package name from a SurfaceFlinger `FrameTimelineEvent.layer_name`
+/// (e.g. `com.foo.bar/com.foo.bar.MainActivity#0` -> `com.foo.bar`).
+#[inline]
+pub fn extract_package_from_layer(layer_name: &str) -> Option<&str> {
+    let trimmed = clean_proto_str(layer_name);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let before_slash = trimmed.split('/').next().unwrap_or(trimmed);
+    let before_hash = before_slash.split('#').next().unwrap_or(before_slash);
+    let before_colon = before_hash.split(':').next().unwrap_or(before_hash);
+    let candidate = before_colon
+        .strip_prefix("SurfaceView[")
+        .unwrap_or(before_colon)
+        .trim_end_matches(']');
+    if is_android_package_name(candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
 
 /// Unified error type for the Rust trace engine (no panic/unwrap paths).
 #[derive(Debug, Error)]
@@ -29,7 +129,7 @@ pub enum EngineError {
 
 pub type EngineResult<T> = Result<T, EngineError>;
 
-/// Runtime memory budget queried strictly via POSIX `sysconf` (never hardcoded 4096).
+/// Runtime memory budget queried strictly via POSIX `sysconf` (never hardcoded page sizes).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct RuntimeMemoryBudget {
     pub page_size: usize,
@@ -51,36 +151,30 @@ impl RuntimeMemoryBudget {
         let total_ram_bytes = if raw_phys > 0 {
             (raw_phys as u64).saturating_mul(page_size as u64)
         } else {
-            // Conservative fallback if sysconf reports unavailable.
             4u64 * 1024 * 1024 * 1024
         };
 
-        // Target strictly bounded footprint under Android 17 per-app memory limits:
-        //  - mmap window: 1.5% of RAM, clamped to [16 MiB, 64 MiB], rounded to page boundary.
-        //  - SQLite page cache: ~0.75% of RAM, clamped to [8 MiB, 64 MiB].
-        //  - SQLite mmap: ~1% of RAM, clamped to [0, 128 MiB] (disabled under low RAM < 3 GiB).
+        // Fallback streaming mmap window aligned strictly to runtime page size.
         let raw_window = (total_ram_bytes / 66) as usize;
         let clamped_window = raw_window.clamp(16 * 1024 * 1024, 64 * 1024 * 1024);
         let mmap_window_bytes = ((clamped_window + page_size - 1) / page_size) * page_size;
 
-        let cache_bytes = (total_ram_bytes / 133).clamp(8 * 1024 * 1024, 64 * 1024 * 1024);
-        let sqlite_cache_kb = -((cache_bytes / 1024) as i64);
+        // Strictly bounded 16 MiB SQLite cache for safe Android 17 memory limits during bulk ingest.
+        let sqlite_cache_kb = -16_384i64;
 
         let sqlite_mmap_bytes = if total_ram_bytes >= 3u64 * 1024 * 1024 * 1024 {
-            (total_ram_bytes / 100).clamp(16 * 1024 * 1024, 128 * 1024 * 1024) as i64
+            (total_ram_bytes / 128).clamp(16 * 1024 * 1024, 64 * 1024 * 1024) as i64
         } else {
             0
         };
 
-        // Warn when a traced app's RSS approaches ~22% of total device RAM (Android 17 risk threshold).
-        let app_warning_rss_bytes = (total_ram_bytes / 45).saturating_mul(10)
+        // Warn when a traced app's RSS approaches ~22% of total device RAM.
+        let app_warning_rss_bytes = (total_ram_bytes / 45)
+            .saturating_mul(10)
             .clamp(512 * 1024 * 1024, 4u64 * 1024 * 1024 * 1024);
 
-        let batch_size = if total_ram_bytes >= 6u64 * 1024 * 1024 * 1024 {
-            8_000
-        } else {
-            4_000
-        };
+        // Flush Vec buffers every 10,000 rows so scudo allocator arenas stay compact.
+        let batch_size = 10_000usize;
 
         Self {
             page_size,
@@ -93,6 +187,7 @@ impl RuntimeMemoryBudget {
         }
     }
 
+    #[inline]
     pub fn align_down(&self, offset: u64) -> u64 {
         let p = self.page_size as u64;
         (offset / p) * p
@@ -219,7 +314,12 @@ impl StringArena {
             bytes: Vec::with_capacity(byte_cap),
             offsets: Vec::with_capacity(string_cap),
             lookup: AHashMap::with_capacity(string_cap),
-            hasher: ahash::RandomState::with_seeds(0x9e37_79b9, 0x7f4a_7c15, 0xbf58_476d, 0x94d0_49bb),
+            hasher: ahash::RandomState::with_seeds(
+                0x9e37_79b9,
+                0x7f4a_7c15,
+                0xbf58_476d,
+                0x94d0_49bb,
+            ),
         };
         // Reserve id 0 as empty string.
         arena.offsets.push((0, 0));
@@ -317,6 +417,15 @@ impl TraceFormat {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageRecord {
+    pub name: String,
+    pub uid: u64,
+    pub debuggable: bool,
+    pub profileable_from_shell: bool,
+    pub version_code: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessRecord {
     pub upid: i64,
     pub pid: i32,
@@ -324,6 +433,34 @@ pub struct ProcessRecord {
     pub uid: i32,
     pub name: String,
     pub cmdline: String,
+    #[serde(default)]
+    pub package_name: String,
+    #[serde(default)]
+    pub is_android_app: bool,
+    #[serde(default)]
+    pub is_debuggable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessOverviewItem {
+    pub upid: i64,
+    pub pid: i32,
+    pub uid: i32,
+    pub package_name: String,
+    pub process_name: String,
+    pub display_label: String,
+    pub is_android_app: bool,
+    pub is_debuggable: bool,
+    pub slice_count: i64,
+    pub frame_count: i64,
+    pub thread_count: i64,
+    pub bug_count: usize,
+    // Backward-compatible aliases consumed by existing thin Kotlin shell.
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "slice_count")]
+    pub slice_count_snake: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -19,7 +19,9 @@ use crate::models::{
 };
 use crate::parser::fallback_formats::{parse_chrome_trace_json, parse_systrace_or_ftrace};
 use crate::parser::perfetto_decoder::PerfettoDecoder;
-use crate::parser::proto_wire::{peek_trace_packet_frame, MAX_PACKET_FRAME_BYTES};
+use crate::parser::proto_wire::{find_next_packet_tag, peek_trace_packet_frame};
+
+const MMAP_EVICT_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 
 /// Safe streaming packet carry ceiling (64 MiB), independent of low-RAM `mmap_window_bytes`,
 /// so large `CompressedPackets` (field 50) and `HeapGraph` packets never fail mid-stream.
@@ -818,9 +820,11 @@ fn ingest_zip_archive(
     }
 }
 
-/// Attempts page-aligned `mmap` streaming with `MADV_SEQUENTIAL` + `MADV_DONTNEED`.
+/// Full-file read-only sequential `mmap` parser with periodic 16 MiB page-aligned
+/// `MADV_DONTNEED` eviction on already-consumed prefixes (zero cross-chunk packet splits!).
 /// Returns `Ok(None)` if the OS rejects `mmap` (e.g. FUSE/virtual SAF FD returning
-/// `EINVAL`/`ENODEV`/`EACCES`/`ENOMEM`) so the caller transparently falls back to `BufReader`.
+/// `EINVAL`/`ENODEV`/`EACCES`/`ENOMEM`) or file size exceeds addressable `usize` so the caller
+/// transparently falls back to `BufReader`.
 fn try_stream_perfetto_mmap(
     file: &File,
     file_size: u64,
@@ -828,148 +832,125 @@ fn try_stream_perfetto_mmap(
     sink: &mut IngestSink<'_>,
     progress: &ParseProgress,
 ) -> EngineResult<Option<StreamStats>> {
+    if file_size == 0 || file_size > (usize::MAX as u64) {
+        return Ok(None);
+    }
+    let map_len = file_size as usize;
+
+    // SAFETY: Read-only mmap on valid immutable regular file descriptor covering [0, file_size].
+    let mmap = match unsafe { MmapOptions::new().len(map_len).map(file) } {
+        Ok(m) => m,
+        Err(e) => {
+            log::warn!("Full-file mmap failed ({e}); switching to stream reader");
+            return Ok(None);
+        }
+    };
+
+    // Hint kernel for linear read-ahead across the whole trace.
+    unsafe {
+        let _ = libc::madvise(
+            mmap.as_ptr() as *mut libc::c_void,
+            mmap.len(),
+            libc::MADV_SEQUENTIAL,
+        );
+    }
+
+    let data: &[u8] = &mmap[..];
     let mut decoder = PerfettoDecoder::new();
-    let mut carry: Vec<u8> = Vec::new();
-    let mut offset: u64 = 0;
+    let mut cursor: usize = 0;
+    let mut last_evicted: usize = 0;
+    let mut iter_count: u64 = 0;
     let mut malformed_skipped: u64 = 0;
     let mut resync_bytes: u64 = 0;
 
-    while offset < file_size {
-        if progress.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let aligned_off = budget.align_down(offset);
-        let skip_in_map = (offset - aligned_off) as usize;
-        let remaining = file_size - aligned_off;
-        let map_len = (remaining as usize).min(budget.mmap_window_bytes);
-        if map_len == 0 {
-            break;
-        }
-
-        // SAFETY: Read-only mmap on valid immutable regular file descriptor within [0, file_size].
-        let mmap = match unsafe {
-            MmapOptions::new()
-                .offset(aligned_off)
-                .len(map_len)
-                .map(file)
-        } {
-            Ok(m) => m,
-            Err(e) => {
-                if offset == 0 {
-                    log::warn!("Initial mmap failed ({e}); switching to stream reader");
-                    return Ok(None);
+    while cursor < data.len() {
+        if (iter_count & 0x0FFF) == 0 {
+            if progress.is_cancelled() {
+                unsafe {
+                    let _ = libc::madvise(
+                        mmap.as_ptr() as *mut libc::c_void,
+                        mmap.len(),
+                        libc::MADV_DONTNEED,
+                    );
                 }
-                return Err(EngineError::Io(e));
+                return Err(EngineError::Cancelled);
             }
-        };
-
-        // Hint kernel for linear read-ahead across trace window.
-        unsafe {
-            let _ = libc::madvise(
-                mmap.as_ptr() as *mut libc::c_void,
-                mmap.len(),
-                libc::MADV_SEQUENTIAL,
-            );
+            if cursor.saturating_sub(last_evicted) >= MMAP_EVICT_CHUNK_BYTES {
+                let evict_end = budget.align_down(cursor as u64) as usize;
+                if evict_end > last_evicted {
+                    // SAFETY: `last_evicted < evict_end <= mmap.len()`, page-aligned via runtime `sysconf(_SC_PAGESIZE)`.
+                    unsafe {
+                        let _ = libc::madvise(
+                            mmap.as_ptr().add(last_evicted) as *mut libc::c_void,
+                            evict_end - last_evicted,
+                            libc::MADV_DONTNEED,
+                        );
+                    }
+                    last_evicted = evict_end;
+                }
+            }
+            progress
+                .bytes_read
+                .store(cursor as u64, Ordering::Relaxed);
+            progress
+                .rss_bytes
+                .store(read_self_rss_bytes(budget.page_size), Ordering::Relaxed);
+            sink.flush_if_needed()?;
         }
+        iter_count = iter_count.saturating_add(1);
 
-        let chunk = &mmap[skip_in_map..];
-        let mut cursor = 0usize;
-
-        if !carry.is_empty() {
-            while !carry.is_empty() && cursor < chunk.len() {
-                let take = (chunk.len() - cursor).min(1024 * 1024);
-                carry.extend_from_slice(&chunk[cursor..cursor + take]);
-                cursor += take;
-
-                match peek_trace_packet_frame(&carry) {
-                    Ok(Some((start, end))) => {
-                        decode_packet_tolerant(
-                            &mut decoder,
-                            &carry[start..end],
-                            sink,
-                            progress,
-                            &mut malformed_skipped,
-                        )?;
-                        carry.drain(..end);
+        match peek_trace_packet_frame(&data[cursor..]) {
+            Ok(Some((start, end))) => {
+                decode_packet_tolerant(
+                    &mut decoder,
+                    &data[cursor + start..cursor + end],
+                    sink,
+                    progress,
+                    &mut malformed_skipped,
+                )?;
+                cursor = cursor.saturating_add(end);
+            }
+            Ok(None) => {
+                let rem = data.len().saturating_sub(cursor);
+                if rem > 0 {
+                    log::warn!("mmap ingestion stopped at truncated trailing packet ({rem} B remaining)");
+                }
+                break;
+            }
+            Err(_) => {
+                // O(N) jump directly to next `0x0A` top-level `Trace.packet` tag candidate.
+                match find_next_packet_tag(data, cursor.saturating_add(1)) {
+                    Some(next) => {
+                        resync_bytes = resync_bytes.saturating_add((next - cursor) as u64);
+                        cursor = next;
+                    }
+                    None => {
+                        resync_bytes = resync_bytes.saturating_add((data.len() - cursor) as u64);
                         break;
                     }
-                    Ok(None) => {
-                        if carry.len() > MAX_PACKET_FRAME_BYTES {
-                            log::warn!("Dropping oversized carry buffer ({} B)", carry.len());
-                            carry.clear();
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        // Drop one byte and attempt resync on next iteration.
-                        carry.remove(0);
-                        resync_bytes = resync_bytes.saturating_add(1);
-                    }
-                }
-            }
-            while !carry.is_empty() {
-                match peek_trace_packet_frame(&carry) {
-                    Ok(Some((start, end))) => {
-                        decode_packet_tolerant(
-                            &mut decoder,
-                            &carry[start..end],
-                            sink,
-                            progress,
-                            &mut malformed_skipped,
-                        )?;
-                        carry.drain(..end);
-                    }
-                    Ok(None) => break,
-                    Err(_) => {
-                        carry.remove(0);
-                        resync_bytes = resync_bytes.saturating_add(1);
-                    }
                 }
             }
         }
+    }
 
-        while cursor < chunk.len() {
-            match peek_trace_packet_frame(&chunk[cursor..]) {
-                Ok(Some((start, end))) => {
-                    decode_packet_tolerant(
-                        &mut decoder,
-                        &chunk[cursor + start..cursor + end],
-                        sink,
-                        progress,
-                        &mut malformed_skipped,
-                    )?;
-                    cursor += end;
-                }
-                Ok(None) => {
-                    carry.extend_from_slice(&chunk[cursor..]);
-                    cursor = chunk.len();
-                }
-                Err(_) => {
-                    cursor += 1;
-                    resync_bytes = resync_bytes.saturating_add(1);
-                }
-            }
-        }
-
-        // Immediately release ingested file-backed pages from app RSS.
+    // Release any remaining file-backed pages from app RSS before dropping mapping.
+    if last_evicted < mmap.len() {
         unsafe {
             let _ = libc::madvise(
-                mmap.as_ptr() as *mut libc::c_void,
-                mmap.len(),
+                mmap.as_ptr().add(last_evicted) as *mut libc::c_void,
+                mmap.len() - last_evicted,
                 libc::MADV_DONTNEED,
             );
         }
-        drop(mmap);
-
-        offset = aligned_off.saturating_add(map_len as u64);
-        progress
-            .bytes_read
-            .store(offset.min(file_size), Ordering::Relaxed);
-        progress
-            .rss_bytes
-            .store(read_self_rss_bytes(budget.page_size), Ordering::Relaxed);
-        sink.flush_if_needed()?;
     }
+    drop(mmap);
+
+    progress
+        .bytes_read
+        .store(file_size, Ordering::Relaxed);
+    progress
+        .rss_bytes
+        .store(read_self_rss_bytes(budget.page_size), Ordering::Relaxed);
 
     decoder.finish(sink)?;
     sink.flush_all()?;
@@ -1024,10 +1005,16 @@ fn stream_perfetto_reader(
                     cursor += end;
                 }
                 Ok(None) => break,
-                Err(_) => {
-                    cursor += 1;
-                    resync_bytes = resync_bytes.saturating_add(1);
-                }
+                Err(_) => match find_next_packet_tag(&carry, cursor.saturating_add(1)) {
+                    Some(next) => {
+                        resync_bytes = resync_bytes.saturating_add((next - cursor) as u64);
+                        cursor = next;
+                    }
+                    None => {
+                        resync_bytes = resync_bytes.saturating_add((carry.len() - cursor) as u64);
+                        cursor = carry.len();
+                    }
+                },
             }
         }
         if cursor > 0 {

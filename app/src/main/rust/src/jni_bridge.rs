@@ -7,7 +7,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use ahash::AHashMap;
@@ -19,16 +19,21 @@ use serde::Deserialize;
 
 use crate::ai::{cancel_job, fetch_models_blocking, spawn_ai_analysis, AiAnalysisRequest, StreamSink};
 use crate::analyzer::bug_finder::analyze_trace;
-use crate::db::{open_readonly_at, TraceDatabase};
+use crate::db::{list_processes_rich, open_readonly_at, TraceDatabase};
 use crate::export::{export_to_fd, generate_copy_payload, ExportOptions};
 use crate::flamegraph::build_flamegraph;
 use crate::models::{
-    AnalysisReport, FlamegraphRequest, ParseProgress, PivotRequest, RuntimeMemoryBudget,
-    TraceSummary,
+    init_rayon_pool, AnalysisReport, FlamegraphRequest, ParseProgress, PivotRequest,
+    RuntimeMemoryBudget, TraceSummary,
 };
 use crate::parser::{ingest_from_fd_named, ingest_from_path_named};
-use crate::query::{compute_pivot, list_presets, list_processes, run_sql};
-use crate::viewport_bridge::export_viewport_into;
+use crate::query::{compute_pivot, list_presets, run_sql};
+use crate::viewport_bridge::{export_viewport_culled, ViewportFilter};
+
+const BUG_SCAN_IDLE: u8 = 0;
+const BUG_SCAN_RUNNING: u8 = 1;
+const BUG_SCAN_DONE: u8 = 2;
+const BUG_SCAN_ERROR: u8 = 3;
 
 static LOGGER_INIT: Once = Once::new();
 static CACHE_DIR: OnceLock<Mutex<PathBuf>> = OnceLock::new();
@@ -40,6 +45,7 @@ struct TraceHandle {
     db_path: PathBuf,
     budget: RuntimeMemoryBudget,
     progress: Arc<ParseProgress>,
+    bug_scan_state: AtomicU8,
     meta: Mutex<TraceMeta>,
 }
 
@@ -47,6 +53,7 @@ struct TraceMeta {
     db: Option<TraceDatabase>,
     summary: Option<TraceSummary>,
     last_report: Option<AnalysisReport>,
+    bug_counts: AHashMap<i64, usize>,
     format_label: Option<String>,
     load_error: Option<String>,
 }
@@ -59,6 +66,7 @@ fn init_logger() {
                 .with_tag("PTBugFinderRust"),
         );
     });
+    init_rayon_pool();
 }
 
 fn cache_dir_store() -> &'static Mutex<PathBuf> {
@@ -99,6 +107,53 @@ fn to_jstring(env: &mut JNIEnv, res: Result<String, String>) -> jstring {
     }
 }
 
+fn compute_bug_counts(
+    db_path: &std::path::Path,
+    budget: RuntimeMemoryBudget,
+    report: &AnalysisReport,
+) -> AHashMap<i64, usize> {
+    let mut counts: AHashMap<i64, usize> = AHashMap::new();
+    if report.findings.is_empty() {
+        return counts;
+    }
+    let Ok(conn) = open_readonly_at(db_path, budget, 0, 0) else {
+        return counts;
+    };
+    let mut tid_to_upid: AHashMap<i32, i64> = AHashMap::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT tid, upid FROM thread") {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(tid), Ok(upid)) = (r.get::<_, i32>(0), r.get::<_, i64>(1)) {
+                    tid_to_upid.insert(tid, upid);
+                }
+            }
+        };
+    }
+    let mut pid_to_upid: AHashMap<i32, i64> = AHashMap::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT pid, upid FROM process") {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(pid), Ok(upid)) = (r.get::<_, i32>(0), r.get::<_, i64>(1)) {
+                    pid_to_upid.insert(pid, upid);
+                }
+            }
+        };
+    }
+    for f in &report.findings {
+        if f.tid <= 0 {
+            continue;
+        }
+        let upid_opt = tid_to_upid
+            .get(&f.tid)
+            .or_else(|| pid_to_upid.get(&f.tid))
+            .copied();
+        if let Some(upid) = upid_opt {
+            *counts.entry(upid).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
 fn ensure_report(
     handle: &TraceHandle,
     target_upid: Option<i64>,
@@ -127,9 +182,14 @@ fn ensure_report(
     )
     .map_err(|e| e.to_string())?;
     if target_upid.is_none() && t0.is_none() && t1.is_none() {
+        let counts = compute_bug_counts(&handle.db_path, handle.budget, &report);
         if let Ok(mut m) = handle.meta.lock() {
             m.last_report = Some(report.clone());
+            m.bug_counts = counts;
         }
+        handle
+            .bug_scan_state
+            .store(BUG_SCAN_DONE, Ordering::Release);
     }
     Ok(report)
 }
@@ -154,10 +214,12 @@ fn spawn_load_job(display_name: String, source: LoadSource) -> Result<i64, Strin
         db_path,
         budget,
         progress: progress.clone(),
+        bug_scan_state: AtomicU8::new(BUG_SCAN_IDLE),
         meta: Mutex::new(TraceMeta {
             db: None,
             summary: None,
             last_report: None,
+            bug_counts: AHashMap::new(),
             format_label: None,
             load_error: None,
         }),
@@ -204,23 +266,12 @@ fn spawn_load_job(display_name: String, source: LoadSource) -> Result<i64, Strin
 
             match res {
                 Ok(outcome) => {
-                    progress
-                        .stage
-                        .store(ParseProgress::STAGE_ANALYZE, Ordering::Release);
-                    let report = analyze_trace(
-                        &db.db_path,
-                        budget,
-                        db.start_ts_ns,
-                        db.end_ts_ns,
-                        None,
-                        None,
-                        None,
-                    )
-                    .ok();
-                    let bug_count = report.as_ref().map(|r| r.total_findings).unwrap_or(0);
-                    let s = &outcome.summary;
+                    let s = outcome.summary.clone();
+                    let db_path = db.db_path.clone();
+                    let start_ts = db.start_ts_ns;
+                    let end_ts = db.end_ts_ns;
                     log::info!(
-                        "Loaded trace[{handle_id}] '{}' ok in {} ms: format={} mode={} st_size={}B read={}B packets={} comp_inflated={} tracks={} slices={} sched={} counters={} frames={} logs={} bugs={} bounds={}..{}",
+                        "Loaded trace[{handle_id}] '{}' ok in {} ms: format={} mode={} st_size={}B read={}B packets={} comp_inflated={} tracks={} slices={} sched={} counters={} frames={} logs={} bounds={}..{} (async bug scan starting)",
                         display_name,
                         outcome.elapsed_ms,
                         outcome.format_label,
@@ -235,19 +286,69 @@ fn spawn_load_job(display_name: String, source: LoadSource) -> Result<i64, Strin
                         s.counter_count,
                         s.frame_count,
                         s.log_count,
-                        bug_count,
                         s.start_ts_ns,
                         s.end_ts_ns
                     );
                     if let Ok(mut m) = handle.meta.lock() {
                         m.format_label = Some(outcome.format_label);
                         m.summary = Some(outcome.summary);
-                        m.last_report = report;
                         m.db = Some(db);
                     }
+                    // Progressive instant READY: timeline renders immediately while bugs scan in background.
+                    handle
+                        .bug_scan_state
+                        .store(BUG_SCAN_RUNNING, Ordering::Release);
                     progress
                         .stage
                         .store(ParseProgress::STAGE_DONE, Ordering::Release);
+
+                    let scan_handle = handle.clone();
+                    let scan_name = display_name.clone();
+                    let scan_spawn = std::thread::Builder::new()
+                        .name(format!("ptbf-scan-{handle_id}"))
+                        .spawn(move || {
+                            if scan_handle.progress.is_cancelled() {
+                                scan_handle
+                                    .bug_scan_state
+                                    .store(BUG_SCAN_IDLE, Ordering::Release);
+                                return;
+                            }
+                            match analyze_trace(
+                                &db_path, budget, start_ts, end_ts, None, None, None,
+                            ) {
+                                Ok(report) => {
+                                    let total = report.total_findings;
+                                    let score = report.health_score;
+                                    let counts = compute_bug_counts(&db_path, budget, &report);
+                                    if let Ok(mut m) = scan_handle.meta.lock() {
+                                        m.last_report = Some(report);
+                                        m.bug_counts = counts;
+                                    }
+                                    scan_handle
+                                        .bug_scan_state
+                                        .store(BUG_SCAN_DONE, Ordering::Release);
+                                    log::info!(
+                                        "Async bug scan[{handle_id}] '{}' done: findings={total} health={score}",
+                                        scan_name
+                                    );
+                                }
+                                Err(e) => {
+                                    scan_handle
+                                        .bug_scan_state
+                                        .store(BUG_SCAN_ERROR, Ordering::Release);
+                                    log::warn!(
+                                        "Async bug scan[{handle_id}] '{}' failed: {e}",
+                                        scan_name
+                                    );
+                                }
+                            }
+                        });
+                    if let Err(e) = scan_spawn {
+                        handle
+                            .bug_scan_state
+                            .store(BUG_SCAN_ERROR, Ordering::Release);
+                        log::warn!("Failed to spawn async bug scanner[{handle_id}]: {e}");
+                    }
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -280,20 +381,58 @@ enum LoadSource {
     Path(PathBuf),
 }
 
+/// RAII wrapper ensuring a JNI `GlobalRef` is always deleted on an attached thread,
+/// eliminating ART "detached thread drop" warnings on Tokio worker teardown.
+struct SafeGlobalRef {
+    vm: Arc<JavaVM>,
+    inner: Option<GlobalRef>,
+}
+
+impl SafeGlobalRef {
+    fn new(vm: Arc<JavaVM>, inner: GlobalRef) -> Self {
+        Self {
+            vm,
+            inner: Some(inner),
+        }
+    }
+
+    fn as_obj(&self) -> Option<&JObject<'_>> {
+        self.inner.as_ref().map(|g| g.as_obj())
+    }
+}
+
+impl Drop for SafeGlobalRef {
+    fn drop(&mut self) {
+        let Some(g) = self.inner.take() else {
+            return;
+        };
+        match self.vm.attach_current_thread() {
+            Ok(_guard) => drop(g),
+            Err(_) => {
+                // VM is shutting down or refuses attach; leak rather than trigger UB.
+                std::mem::forget(g);
+            }
+        }
+    }
+}
+
 struct JniStreamSink {
-    vm: JavaVM,
-    callback: GlobalRef,
+    vm: Arc<JavaVM>,
+    callback: SafeGlobalRef,
 }
 
 impl JniStreamSink {
     fn invoke_str(&self, method: &str, arg: &str) {
+        let Some(cb_obj) = self.callback.as_obj() else {
+            return;
+        };
         let Ok(mut env) = self.vm.attach_current_thread() else {
             return;
         };
         let _ = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
             let js = env.new_string(arg)?;
             let _ = env.call_method(
-                self.callback.as_obj(),
+                cb_obj,
                 method,
                 "(Ljava/lang/String;)V",
                 &[JValue::Object(&js)],
@@ -313,6 +452,9 @@ impl StreamSink for JniStreamSink {
     }
 
     fn on_error(&self, code: &str, message: &str) {
+        let Some(cb_obj) = self.callback.as_obj() else {
+            return;
+        };
         let Ok(mut env) = self.vm.attach_current_thread() else {
             return;
         };
@@ -320,7 +462,7 @@ impl StreamSink for JniStreamSink {
             let jc = env.new_string(code)?;
             let jm = env.new_string(message)?;
             let _ = env.call_method(
-                self.callback.as_obj(),
+                cb_obj,
                 "onError",
                 "(Ljava/lang/String;Ljava/lang/String;)V",
                 &[JValue::Object(&jc), JValue::Object(&jm)],
@@ -338,6 +480,14 @@ struct ViewportRequest {
     max_slices: usize,
     #[serde(default)]
     include_flamegraph: bool,
+    #[serde(default, alias = "targetUpid")]
+    target_upid: Option<i64>,
+    #[serde(default, alias = "scrollY")]
+    scroll_y: f32,
+    #[serde(default, alias = "viewportHeightPx")]
+    viewport_height_px: f32,
+    #[serde(default, alias = "trackHeightPx")]
+    track_height_px: f32,
 }
 
 fn default_max_slices() -> usize {
@@ -505,6 +655,7 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
             .map(|s| s.end_ts_ns)
             .unwrap_or(snap.max_ts_ns);
 
+        let scan_state = handle.bug_scan_state.load(Ordering::Acquire);
         serde_json::to_string(&serde_json::json!({
             "handle": handle_id,
             "display_name": handle.display_name,
@@ -512,6 +663,7 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
             "percent": percent,
             "stage": snap.stage,
             "stage_name": stage_name,
+            "bug_scan_state": scan_state,
             "format": fmt_label.unwrap_or_default(),
             "packets": snap.packets_parsed,
             "compressed_packets": snap.compressed_packets,
@@ -531,6 +683,43 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
         .map_err(|e| e.to_string())
     }))
     .unwrap_or_else(|_| Err("Panic in nativeGetLoadProgress".into()));
+    to_jstring(&mut env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeGetBugScanStatus(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let handle = get_handle(handle_id)?;
+        let code = handle.bug_scan_state.load(Ordering::Acquire);
+        let state = match code {
+            BUG_SCAN_RUNNING => "RUNNING",
+            BUG_SCAN_DONE => "DONE",
+            BUG_SCAN_ERROR => "ERROR",
+            _ => "IDLE",
+        };
+        let report_opt = handle
+            .meta
+            .lock()
+            .ok()
+            .and_then(|m| m.last_report.clone());
+        serde_json::to_string(&serde_json::json!({
+            "handle": handle_id,
+            "bug_scan_state": code,
+            "state": state,
+            "total_findings": report_opt.as_ref().map(|r| r.total_findings).unwrap_or(0),
+            "health_score": report_opt.as_ref().map(|r| r.health_score).unwrap_or(100),
+            "critical_count": report_opt.as_ref().map(|r| r.critical_count).unwrap_or(0),
+            "high_count": report_opt.as_ref().map(|r| r.high_count).unwrap_or(0),
+            "medium_count": report_opt.as_ref().map(|r| r.medium_count).unwrap_or(0),
+            "low_count": report_opt.as_ref().map(|r| r.low_count).unwrap_or(0),
+        }))
+        .map_err(|e| e.to_string())
+    }))
+    .unwrap_or_else(|_| Err("Panic in nativeGetBugScanStatus".into()));
     to_jstring(&mut env, out)
 }
 
@@ -560,12 +749,12 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
 ) -> jstring {
     let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
         let handle = get_handle(handle_id)?;
-        let (summary, report) = {
+        let (summary, report, bug_counts) = {
             let m = handle
                 .meta
                 .lock()
                 .map_err(|_| "Meta lock poisoned".to_string())?;
-            (m.summary.clone(), m.last_report.clone())
+            (m.summary.clone(), m.last_report.clone(), m.bug_counts.clone())
         };
         let conn = open_readonly_at(
             &handle.db_path,
@@ -574,13 +763,7 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
             summary.as_ref().map(|s| s.end_ts_ns).unwrap_or(0),
         )
         .map_err(|e| e.to_string())?;
-        let procs: Vec<serde_json::Value> = list_processes(&conn)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(upid, pid, name, slice_count)| {
-                serde_json::json!({ "upid": upid, "pid": pid, "name": name, "slice_count": slice_count })
-            })
-            .collect();
+        let procs = list_processes_rich(&conn, &bug_counts).unwrap_or_default();
         let presets: Vec<serde_json::Value> = list_presets()
             .into_iter()
             .map(|(id, label)| serde_json::json!({ "id": id, "label": label }))
@@ -589,6 +772,7 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
             "display_name": handle.display_name,
             "summary": summary,
             "health_score": report.as_ref().map(|r| r.health_score).unwrap_or(100),
+            "bug_scan_state": handle.bug_scan_state.load(Ordering::Acquire),
             "processes": procs,
             "presets": presets,
         }))
@@ -952,18 +1136,25 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
         } else {
             None
         };
-        match export_viewport_into(
+        let filter = ViewportFilter {
+            target_upid: req.target_upid.filter(|&u| u > 0),
+            scroll_y: req.scroll_y,
+            viewport_height_px: req.viewport_height_px,
+            track_height_px: req.track_height_px,
+        };
+        match export_viewport_culled(
             &conn,
             req.ts_start_ns,
             req.ts_end_ns,
             req.max_slices,
             fg.as_ref(),
+            &filter,
             dst,
         ) {
             Ok(n) => n as i32,
             Err(crate::models::EngineError::BufferTooSmall { needed, .. }) => -(needed as i32),
             Err(e) => {
-                log::error!("export_viewport_into failed for handle {handle_id}: {e}");
+                log::error!("export_viewport_culled failed for handle {handle_id}: {e}");
                 -6
             }
         }
@@ -1032,9 +1223,10 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
         };
         let s0 = summary.as_ref().map(|s| s.start_ts_ns).unwrap_or(0);
         let s1 = summary.as_ref().map(|s| s.end_ts_ns).unwrap_or(0);
+        let vm = Arc::new(vm);
         let sink = Arc::new(JniStreamSink {
-            vm,
-            callback: global_cb,
+            vm: vm.clone(),
+            callback: SafeGlobalRef::new(vm, global_cb),
         });
         spawn_ai_analysis(
             handle.db_path.clone(),

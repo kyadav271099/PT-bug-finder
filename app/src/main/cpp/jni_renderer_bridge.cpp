@@ -15,8 +15,10 @@
 #include <android/log.h>
 #include <android/looper.h>
 #include <android/native_window_jni.h>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <jni.h>
@@ -26,6 +28,7 @@
 #include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -93,11 +96,15 @@ public:
 
     void surface_changed(std::uint32_t width, std::uint32_t height, float density) {
         std::lock_guard<std::mutex> lock(state_mu_);
+        const float clamped_density = (density >= 1.0f && density <= 6.0f) ? density : density_;
+        const bool size_same = (width == pending_width_ && height == pending_height_);
+        const bool density_same = (std::fabs(clamped_density - density_) < 0.001f);
+        if (size_same && density_same && vk_ctx_.has_swapchain() && !vk_ctx_.is_swapchain_suboptimal()) {
+            return;
+        }
         pending_width_ = width;
         pending_height_ = height;
-        if (density >= 1.0f && density <= 6.0f) {
-            density_ = density;
-        }
+        density_ = clamped_density;
         if (surface_op_ == SurfaceOp::None) {
             surface_op_ = SurfaceOp::Resize;
         }
@@ -139,15 +146,21 @@ public:
     }
 
     bool upload_viewport(const void* data, std::size_t len) {
-        const bool ok = controller_.upload_viewport_buffer(data, len);
-        if (ok) {
-            viewport_upload_rev_.fetch_add(1, std::memory_order_release);
-            request_render();
+        std::shared_ptr<ptbf::vk::VkRenderer> local_renderer;
+        {
+            std::lock_guard<std::mutex> lock(renderer_ptr_mu_);
+            local_renderer = renderer_;
+        }
+
+        bool ok = false;
+        if (local_renderer != nullptr) {
+            ok = local_renderer->submit_viewport_buffer(data, len, controller_);
         } else {
-            __android_log_print(
-                ANDROID_LOG_WARN, kRendTag,
-                "Viewport upload rejected (byte_len=%zu)", len
-            );
+            ok = submit_viewport_fallback(data, len);
+        }
+
+        if (ok) {
+            request_render();
         }
         return ok;
     }
@@ -165,6 +178,14 @@ public:
             return;
         }
         controller_.trim_memory(level);
+        {
+            std::lock_guard<std::mutex> lock(fallback_upload_mutex_);
+            for (auto& buf : fallback_staging_) {
+                if (buf.capacity() > ptbf::proto::kMaxViewportBufferBytes) {
+                    std::vector<std::uint8_t>().swap(buf);
+                }
+            }
+        }
         std::lock_guard<std::mutex> lock(state_mu_);
         trim_pending_level_ = level;
         wake_locked();
@@ -179,6 +200,76 @@ public:
 
 private:
     enum class SurfaceOp { None, Attach, Resize, Detach };
+
+    bool submit_viewport_fallback(const void* data, std::size_t byte_len) {
+        std::lock_guard<std::mutex> lock(fallback_upload_mutex_);
+
+        auto log_reject = [data, byte_len](ptbf::proto::ParseStatus status, const char* detail) {
+            std::uint32_t magic = 0u;
+            std::uint32_t ver = 0u;
+            std::uint32_t total = 0u;
+            if (data != nullptr && byte_len >= sizeof(ptbf::proto::ViewportHeader)) {
+                ptbf::proto::ViewportHeader hdr{};
+                std::memcpy(&hdr, data, sizeof(hdr));
+                magic = hdr.magic;
+                ver = hdr.version;
+                total = hdr.total_bytes;
+            }
+            __android_log_print(
+                ANDROID_LOG_WARN, kRendTag,
+                "Viewport upload rejected: reason=%s detail=%s byte_len=%zu magic=0x%08x ver=%u total=%u",
+                ptbf::proto::parse_status_name(status),
+                detail != nullptr ? detail : "unknown",
+                byte_len,
+                magic,
+                ver,
+                total
+            );
+        };
+
+        ptbf::proto::ViewportView pre_view{};
+        ptbf::proto::ParseStatus status = ptbf::proto::ParseStatus::Ok;
+        const char* detail = "ok";
+        if (!ptbf::proto::parse_viewport_buffer_ex(data, byte_len, pre_view, &status, &detail)) {
+            log_reject(status, detail);
+            return false;
+        }
+
+        const std::size_t next_idx = fallback_staging_index_ ^ 1u;
+        auto& stage = fallback_staging_[next_idx];
+        stage.resize(pre_view.size);
+        std::memcpy(stage.data(), data, pre_view.size);
+
+        if (!controller_.upload_viewport_buffer_checked(stage.data(), stage.size(), &status, &detail)) {
+            log_reject(status, detail);
+            return false;
+        }
+        fallback_staging_index_ = next_idx;
+
+        const auto now = std::chrono::steady_clock::now();
+        const std::uint32_t tracks = pre_view.header.track_count;
+        const std::uint32_t prev_tracks = fallback_last_track_count_;
+        const std::uint32_t track_delta = (tracks >= prev_tracks) ? (tracks - prev_tracks) : (prev_tracks - tracks);
+        const bool sig_change = fallback_has_logged_ && (
+            (prev_tracks == 0u && tracks > 0u) ||
+            (track_delta >= 4u && track_delta * 8u >= prev_tracks)
+        );
+        const bool elapsed = fallback_has_logged_ &&
+            ((now - fallback_last_log_time_) >= std::chrono::milliseconds(3000));
+        if (!fallback_has_logged_ || sig_change || elapsed) {
+            fallback_has_logged_ = true;
+            fallback_last_log_time_ = now;
+            fallback_last_track_count_ = tracks;
+            __android_log_print(
+                ANDROID_LOG_INFO, kRendTag,
+                "Viewport uploaded (staged pre-surface): tracks=%u slices=%u bytes=%zu",
+                tracks,
+                pre_view.header.slice_count,
+                pre_view.size
+            );
+        }
+        return true;
+    }
 
     void wake_locked() noexcept {
         ALooper* looper = render_looper_.load(std::memory_order_acquire);
@@ -235,11 +326,18 @@ private:
             }
             active_window_ = new_win;
             if (vk_ctx_.is_device_ready() && vk_ctx_.attach_surface(active_window_)) {
-                if (renderer_ == nullptr) {
-                    renderer_ = std::make_unique<ptbf::vk::VkRenderer>(vk_ctx_, atlas_);
-                    renderer_->init();
-                } else if (renderer_->needs_pipeline_rebuild(vk_ctx_.swapchain_format())) {
-                    renderer_->rebuild_pipelines();
+                std::shared_ptr<ptbf::vk::VkRenderer> local_renderer;
+                {
+                    std::lock_guard<std::mutex> lock(renderer_ptr_mu_);
+                    local_renderer = renderer_;
+                }
+                if (local_renderer == nullptr) {
+                    local_renderer = std::make_shared<ptbf::vk::VkRenderer>(vk_ctx_, atlas_);
+                    local_renderer->init();
+                    std::lock_guard<std::mutex> lock(renderer_ptr_mu_);
+                    renderer_ = local_renderer;
+                } else if (local_renderer->needs_pipeline_rebuild(vk_ctx_.swapchain_format())) {
+                    local_renderer->rebuild_pipelines();
                 }
                 float lw = static_cast<float>(w), lh = static_cast<float>(h);
                 vk_ctx_.get_logical_extent(lw, lh);
@@ -249,15 +347,25 @@ private:
                 adpf_.request_vsync(&RendererEngine::vsync_callback, this);
             }
         } else if (op == SurfaceOp::Resize && active_window_ != nullptr && vk_ctx_.is_device_ready()) {
+            const VkExtent2D prev_ext = vk_ctx_.swapchain_extent();
+            const VkSurfaceTransformFlagBitsKHR prev_tx = vk_ctx_.current_transform();
+            const bool was_suboptimal = vk_ctx_.is_swapchain_suboptimal();
             if (vk_ctx_.recreate_swapchain(w, h)) {
+                const VkExtent2D new_ext = vk_ctx_.swapchain_extent();
+                const bool changed = was_suboptimal ||
+                    new_ext.width != prev_ext.width ||
+                    new_ext.height != prev_ext.height ||
+                    vk_ctx_.current_transform() != prev_tx;
                 if (renderer_ != nullptr && renderer_->needs_pipeline_rebuild(vk_ctx_.swapchain_format())) {
                     renderer_->rebuild_pipelines();
                 }
-                float lw = static_cast<float>(w), lh = static_cast<float>(h);
-                vk_ctx_.get_logical_extent(lw, lh);
-                controller_.set_viewport_size(lw, lh, density_);
-                controller_.mark_dirty();
-                adpf_.request_vsync(&RendererEngine::vsync_callback, this);
+                if (changed) {
+                    float lw = static_cast<float>(w), lh = static_cast<float>(h);
+                    vk_ctx_.get_logical_extent(lw, lh);
+                    controller_.set_viewport_size(lw, lh, density_);
+                    controller_.mark_dirty();
+                    adpf_.request_vsync(&RendererEngine::vsync_callback, this);
+                }
             }
         } else if (op == SurfaceOp::Detach) {
             // Keep VkInstance, VkDevice, VkPipelineCache, VkRenderer (pipelines, descriptor sets,
@@ -291,20 +399,7 @@ private:
         adpf_.apply_frame_rate_hint(active_window_, desired_hz, animating);
 
         const std::int64_t cpu_start_ns = now_monotonic_ns();
-        const std::uint64_t upload_rev = viewport_upload_rev_.load(std::memory_order_acquire);
         controller_.build_frame_geometry(atlas_, throttled, geom_);
-
-        if (upload_rev != last_logged_upload_rev_) {
-            last_logged_upload_rev_ = upload_rev;
-            __android_log_print(
-                ANDROID_LOG_INFO, kRendTag,
-                "Viewport uploaded: tracks=%u slices=%u lines=%zu glyphs=%zu",
-                controller_.track_count(),
-                controller_.slice_count(),
-                geom_.lines.size(),
-                geom_.glyphs.size()
-            );
-        }
 
         std::uint64_t gpu_ns = 0;
         std::uint32_t draw_calls = 0;
@@ -372,9 +467,14 @@ private:
         }
 
         // Full teardown strictly on nativeDestroy / process exit.
-        if (renderer_ != nullptr) {
-            renderer_->shutdown();
-            renderer_.reset();
+        std::shared_ptr<ptbf::vk::VkRenderer> local_renderer;
+        {
+            std::lock_guard<std::mutex> lock(renderer_ptr_mu_);
+            local_renderer = std::move(renderer_);
+        }
+        if (local_renderer != nullptr) {
+            local_renderer->shutdown();
+            local_renderer.reset();
         }
         vk_ctx_.shutdown();
         if (active_window_ != nullptr) {
@@ -390,8 +490,16 @@ private:
     ptbf::timeline::TimelineController controller_;
     ptbf::timeline::FrameGeometry geom_;
     ptbf::vk::VkContext vk_ctx_;
-    std::unique_ptr<ptbf::vk::VkRenderer> renderer_;
+    mutable std::mutex renderer_ptr_mu_;
+    std::shared_ptr<ptbf::vk::VkRenderer> renderer_;
     ptbf::pacing::AdpfArrManager adpf_;
+
+    mutable std::mutex fallback_upload_mutex_;
+    std::array<std::vector<std::uint8_t>, 2> fallback_staging_{};
+    std::size_t fallback_staging_index_ = 0;
+    std::chrono::steady_clock::time_point fallback_last_log_time_{};
+    bool fallback_has_logged_ = false;
+    std::uint32_t fallback_last_track_count_ = 0;
 
     std::mutex state_mu_;
     std::condition_variable wake_cv_;
@@ -411,9 +519,6 @@ private:
     std::uint64_t surface_ack_target_ = 0;
     std::uint64_t surface_ack_done_ = 0;
     int trim_pending_level_ = -1;
-
-    std::atomic<std::uint64_t> viewport_upload_rev_{ 0 };
-    std::uint64_t last_logged_upload_rev_ = 0;
 
     std::int64_t start_ns_ = 0;
     std::int64_t last_frame_ns_ = 0;
@@ -684,6 +789,21 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeGetViewRan
         return arr;
     } catch (...) {
         return nullptr;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeNeedsViewportRefresh(
+    JNIEnv* /*env*/, jobject /*thiz*/
+) {
+    try {
+        std::lock_guard<std::mutex> lock(g_engine_mu);
+        if (!g_engine) {
+            return JNI_FALSE;
+        }
+        return g_engine->controller().needs_viewport_refresh() ? JNI_TRUE : JNI_FALSE;
+    } catch (...) {
+        return JNI_FALSE;
     }
 }
 

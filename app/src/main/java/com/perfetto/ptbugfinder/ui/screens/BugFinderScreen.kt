@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -36,6 +35,7 @@ import com.perfetto.ptbugfinder.R
 import com.perfetto.ptbugfinder.ui.BugFindingUi
 import com.perfetto.ptbugfinder.ui.MainUiState
 import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
+import java.util.Locale
 
 private val BUG_CATEGORIES = listOf(
     "ANR", "Jank", "Binder", "IO", "Memory", "Startup", "Crash", "CPU",
@@ -45,6 +45,7 @@ private val BUG_CATEGORIES = listOf(
 fun BugFinderScreen(
     state: MainUiState,
     onRescan: () -> Unit,
+    onOpenAppPicker: () -> Unit,
     onSeverityFilter: (String?) -> Unit,
     onCategoryFilter: (String?) -> Unit,
     onJumpToBug: (BugFindingUi) -> Unit,
@@ -71,10 +72,26 @@ fun BugFinderScreen(
             .padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item {
-            Spacer(Modifier.padding(top = 8.dp))
+        if (state.summary != null || state.processes.isNotEmpty()) {
+            item(key = "target_app_bar") {
+                Spacer(Modifier.padding(top = 8.dp))
+                TargetAppPickerBar(
+                    selectedProcess = state.selectedProcess,
+                    totalProcessCount = state.processes.size,
+                    androidAppCount = state.processes.count { it.isAndroidApp },
+                    onClick = onOpenAppPicker,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        item(key = "health_score") {
+            if (state.summary == null && state.processes.isEmpty()) {
+                Spacer(Modifier.padding(top = 8.dp))
+            }
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                 modifier = Modifier.fillMaxWidth().testTag("health_score_card"),
             ) {
                 Row(
@@ -110,21 +127,28 @@ fun BugFinderScreen(
         }
 
         if (report.improvements.isNotEmpty()) {
-            item {
+            item(key = "top_improvements") {
+                // Opaque flat container color avoids Adreno HWUI alpha-blend & shadow shader churn.
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                     modifier = Modifier.fillMaxWidth().testTag("top_improvements_card"),
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("Top App Improvements", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = "Top App Improvements",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
                         report.improvements.take(5).forEach { imp ->
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = "#${imp.rank} ${imp.title} (${imp.findingCount}× · ${String.format(java.util.Locale.US, "%.1f", imp.totalImpactMs)} ms)",
+                                    text = "#${imp.rank} ${imp.title} (${imp.findingCount}× · ${String.format(Locale.US, "%.1f", imp.totalImpactMs)} ms)",
                                     style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 )
                                 Text(
                                     text = imp.action,
@@ -138,7 +162,7 @@ fun BugFinderScreen(
             }
         }
 
-        item {
+        item(key = "sev_filters") {
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -148,13 +172,13 @@ fun BugFinderScreen(
                         selected = state.severityFilter == key,
                         onClick = { onSeverityFilter(key) },
                         label = { Text(label) },
-                        modifier = Modifier.testTag("sev_filter_${label.lowercase()}"),
+                        modifier = Modifier.testTag("sev_filter_${label.lowercase(Locale.US)}"),
                     )
                 }
             }
         }
 
-        item {
+        item(key = "cat_filters") {
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -175,9 +199,10 @@ fun BugFinderScreen(
         }
 
         if (filtered.isEmpty()) {
-            item {
+            item(key = "empty_findings") {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
@@ -203,7 +228,7 @@ fun BugFinderScreen(
             }
         }
 
-        item { Spacer(Modifier.padding(bottom = 16.dp)) }
+        item(key = "bottom_spacer") { Spacer(Modifier.padding(bottom = 16.dp)) }
     }
 }
 
@@ -223,6 +248,7 @@ private fun BugFindingCard(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         modifier = Modifier.fillMaxWidth().testTag("bug_card_${bug.id}"),
     ) {
         Column(
@@ -235,18 +261,20 @@ private fun BugFindingCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Surface(
-                    color = badgeColor.copy(alpha = 0.2f),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
                     shape = MaterialTheme.shapes.small,
+                    tonalElevation = 0.dp,
+                    shadowElevation = 0.dp,
                 ) {
                     Text(
-                        text = "${bug.severity.uppercase()} · ${bug.category}",
+                        text = "${bug.severity.uppercase(Locale.US)} · ${bug.category}",
                         color = badgeColor,
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
                 Text(
-                    text = String.format(java.util.Locale.US, "%.2f ms @ %.1f ms", bug.durNs / 1_000_000.0, bug.tsNs / 1_000_000.0),
+                    text = String.format(Locale.US, "%.2f ms @ %.1f ms", bug.durNs / 1_000_000.0, bug.tsNs / 1_000_000.0),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

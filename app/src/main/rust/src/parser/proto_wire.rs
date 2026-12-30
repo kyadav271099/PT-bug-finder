@@ -17,6 +17,13 @@ pub enum WireType {
     Fixed32 = 5,
 }
 
+impl WireType {
+    #[inline]
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Field<'a> {
     pub number: u32,
@@ -70,17 +77,23 @@ impl<'a> Field<'a> {
 
     #[inline]
     pub fn as_str(&self) -> &'a str {
+        if self.wire_type != WireType::LengthDelimited {
+            return "";
+        }
         std::str::from_utf8(self.bytes).unwrap_or("")
     }
 
     #[inline]
     pub fn as_bytes(&self) -> &'a [u8] {
+        if self.wire_type != WireType::LengthDelimited {
+            return &[];
+        }
         self.bytes
     }
 
     #[inline]
     pub fn reader(&self) -> ProtoReader<'a> {
-        ProtoReader::new(self.bytes)
+        ProtoReader::new(self.as_bytes())
     }
 }
 
@@ -118,20 +131,23 @@ impl<'a> ProtoReader<'a> {
         while self.pos < self.data.len() {
             let b = self.data[self.pos];
             self.pos += 1;
-            if shift < 64 {
+            if shift < 63 {
                 result |= ((b & 0x7F) as u64) << shift;
-            } else if (b & 0x7F) > 1 {
-                return Err(EngineError::CorruptTrace("varint overflows u64".into()));
+            } else if shift == 63 {
+                // 10th byte for signed 64-bit negative varints only carries bit 63 in bit 0.
+                if (b & 0x7F) > 1 {
+                    return Err(EngineError::CorruptTrace("varint overflows u64".into()));
+                }
+                result |= ((b & 0x01) as u64) << 63;
+            } else {
+                return Err(EngineError::CorruptTrace("varint exceeds 10 bytes".into()));
             }
             if (b & 0x80) == 0 {
                 return Ok(result);
             }
             shift = shift.saturating_add(7);
-            if shift > 63 {
-                // Allow standard 10-byte negative int64/int32 sign-extended varints (bit 63 = b & 1).
-                if shift >= 70 {
-                    return Err(EngineError::CorruptTrace("varint exceeds 10 bytes".into()));
-                }
+            if shift >= 70 {
+                return Err(EngineError::CorruptTrace("varint exceeds 10 bytes".into()));
             }
         }
         Err(EngineError::CorruptTrace("truncated varint".into()))
@@ -227,11 +243,9 @@ impl<'a> ProtoReader<'a> {
             WireType::Fixed32 => field.raw_fixed32 = self.read_fixed32()?,
             WireType::LengthDelimited => field.bytes = self.read_length_delimited()?,
             WireType::StartGroup => {
-                // Safely consume deprecated protobuf group blocks without breaking alignment.
                 self.skip_group(number)?;
             }
             WireType::EndGroup => {
-                // Unexpected stray end-group outside StartGroup indicates malformed framing.
                 return Err(EngineError::CorruptTrace(format!(
                     "unexpected end-group tag for field {number}"
                 )));
@@ -276,6 +290,16 @@ impl<'a> ProtoReader<'a> {
         }
         Ok(())
     }
+}
+
+/// Fast linear scan to the next candidate top-level `Trace.packet` tag byte (`0x0A`).
+/// Avoids O(N^2) byte-at-a-time carry shifting when recovering from corrupt input.
+#[inline]
+pub fn find_next_packet_tag(buf: &[u8], start: usize) -> Option<usize> {
+    if start >= buf.len() {
+        return None;
+    }
+    buf[start..].iter().position(|&b| b == 0x0A).map(|off| start + off)
 }
 
 /// Iterator helper over packed repeated varints (e.g. `frame_ids`, `switch_timestamp`).
@@ -338,7 +362,7 @@ pub fn zigzag_decode_i64(n: u64) -> i64 {
 
 /// Parse a top-level Perfetto `TracePacket` tag+length framing header from a streaming window.
 /// Returns `Ok(Some((payload_start, payload_end)))` if a full packet is present in `buf`,
-/// or `Ok(None)` if more bytes are needed from the next streaming/mmap window.
+/// or `Ok(None)` if more bytes are needed from the next streaming window.
 pub fn peek_trace_packet_frame(buf: &[u8]) -> EngineResult<Option<(usize, usize)>> {
     if buf.is_empty() {
         return Ok(None);
@@ -347,7 +371,6 @@ pub fn peek_trace_packet_frame(buf: &[u8]) -> EngineResult<Option<(usize, usize)
     let tag = match r.read_varint() {
         Ok(v) => v,
         Err(_) => {
-            // Only wait for more bytes if the buffer truly ended mid-varint (< 10 bytes).
             if buf.len() < 10 && buf.iter().all(|b| (b & 0x80) != 0) {
                 return Ok(None);
             }
