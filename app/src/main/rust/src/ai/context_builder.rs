@@ -85,7 +85,7 @@ pub fn system_prompt_for_mode(mode: &AnalysisMode) -> &'static str {
              process(upid,pid,ppid,uid,name,cmdline), thread(utid,tid,upid,name,is_main_thread), \
              track(id,name,track_type,upid,utid,parent_id,unit), \
              slice(id,track_id,ts,dur,depth,name,category,arg_set_id,parent_id,utid,upid,self_dur), \
-             slice_rtree(id,ts_start,ts_end), sched(ts,dur,cpu,utid,end_state,prio), \
+             sched(ts,dur,cpu,utid,end_state,prio), \
              thread_state(ts,dur,utid,cpu,state,io_wait,blocked_function,waker_utid), \
              counter(ts,track_id,value,arg_set_id), args(arg_set_id,key,value_type,int_value,real_value,string_value), \
              flow(flow_id,slice_out,slice_in), android_logs(ts,upid,utid,pid,tid,prio,tag,msg), \

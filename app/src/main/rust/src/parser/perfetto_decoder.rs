@@ -607,8 +607,12 @@ impl PerfettoDecoder {
                         }
                     }
                     if tid > 0 {
-                        let upid = sink.ensure_process_comm(if tgid > 0 { tgid } else { tid }, "");
-                        let utid = sink.ensure_thread(tid, upid, &name);
+                        let utid = if tgid > 0 {
+                            let upid = sink.ensure_process_comm(tgid, "");
+                            sink.ensure_thread(tid, upid, &name)
+                        } else {
+                            sink.ensure_thread_unmapped(tid, &name).1
+                        };
                         if !name.is_empty() {
                             sink.update_thread_name(utid, &name);
                         }
@@ -799,7 +803,7 @@ impl PerfettoDecoder {
                     is_counter = true;
                     let mut cr = field.reader();
                     while let Some(cf) = cr.next_field()? {
-                        if cf.number == 2 {
+                        if cf.number == 2 && cf.wire_type == WireType::LengthDelimited {
                             unit = clean_proto_str(cf.as_str()).to_string();
                         }
                     }
@@ -915,8 +919,13 @@ impl PerfettoDecoder {
             .get(&track_uuid)
             .copied()
             .unwrap_or_else(|| {
-                let id = sink.ensure_async_track(&format!("Track {track_uuid}"), None);
+                let id = if self.track_uuid_to_id.len() >= 512 {
+                    sink.ensure_async_track("Unlinked TrackEvents", Some(0))
+                } else {
+                    sink.ensure_async_track(&format!("Track {track_uuid}"), Some(0))
+                };
                 self.track_uuid_to_id.insert(track_uuid, id);
+                self.track_uuid_owner.insert(track_uuid, (Some(0), None));
                 id
             });
         let (upid, utid) = self.track_uuid_owner.get(&track_uuid).copied().unwrap_or((None, None));
@@ -1175,8 +1184,7 @@ impl PerfettoDecoder {
             let _tcpu = waking_target_cpu.get(i).copied().unwrap_or(cpu);
             let _prio = waking_prio.get(i).copied().unwrap_or(120);
             sink.observe_ts(ts_ns);
-            let upid = sink.ensure_process_comm(pid, comm);
-            let utid = sink.ensure_thread(pid, upid, comm);
+            let (_upid, utid) = sink.ensure_thread_unmapped(pid, comm);
             if !comm.is_empty() {
                 sink.update_thread_name(utid, comm);
             }
@@ -1266,8 +1274,7 @@ impl PerfettoDecoder {
             }
 
             if next_pid > 0 {
-                let n_upid = sink.ensure_process_comm(next_pid, next_comm);
-                let n_utid = sink.ensure_thread(next_pid, n_upid, next_comm);
+                let (_n_upid, n_utid) = sink.ensure_thread_unmapped(next_pid, next_comm);
                 if !next_comm.is_empty() {
                     sink.update_thread_name(n_utid, next_comm);
                 }
@@ -1380,8 +1387,7 @@ impl PerfettoDecoder {
                 }
                 74 => {
                     sink.observe_ts(ts_ns);
-                    let upid = sink.ensure_process_comm(pid, "");
-                    let utid = sink.ensure_thread(pid, upid, "");
+                    let (upid, utid) = sink.ensure_thread_unmapped(pid, "");
                     let track_id = sink.ensure_thread_track(utid, upid, "");
                     let sid = sink.next_slice_id();
                     let name_id = sink.arena.intern("binder_lock");
@@ -1421,7 +1427,7 @@ impl PerfettoDecoder {
                         3 => "mem.rss.shmem",
                         _ => "mem.rss.other",
                     };
-                    let upid = sink.ensure_process_comm(pid, "");
+                    let (upid, _utid) = sink.ensure_thread_unmapped(pid, "");
                     let track_id = sink.ensure_counter_track(name, Some(upid), None, "bytes");
                     sink.push_counter(CounterRecord {
                         ts: ts_ns,
@@ -1432,8 +1438,7 @@ impl PerfettoDecoder {
                 }
                 92 | 93 => {
                     sink.observe_ts(ts_ns);
-                    let upid = sink.ensure_process_comm(pid, "");
-                    let utid = sink.ensure_thread(pid, upid, "");
+                    let (upid, utid) = sink.ensure_thread_unmapped(pid, "");
                     let track_id = sink.ensure_thread_track(utid, upid, "");
                     let label = if field.number == 92 {
                         "mm_vmscan_direct_reclaim_begin"
@@ -1471,7 +1476,7 @@ impl PerfettoDecoder {
                             _ => {}
                         }
                     }
-                    let upid = sink.ensure_process_comm(opid, "");
+                    let (upid, _utid) = sink.ensure_thread_unmapped(opid, "");
                     let track_id = sink.ensure_counter_track("oom_score_adj", Some(upid), None, "");
                     sink.push_counter(CounterRecord {
                         ts: ts_ns,
@@ -1495,8 +1500,7 @@ impl PerfettoDecoder {
                             _ => {}
                         }
                     }
-                    let upid = sink.ensure_process_comm(fpid, "");
-                    let utid = sink.ensure_thread(fpid, upid, "");
+                    let (upid, utid) = sink.ensure_thread_unmapped(fpid, "");
                     let track_id = sink.ensure_thread_track(utid, upid, "");
                     let op = if field.number == 152 { "fs_read" } else { "fs_write" };
                     let label = if path.is_empty() {
@@ -1541,11 +1545,18 @@ impl PerfettoDecoder {
             Some(p) if !p.is_empty() => p.as_bytes()[0],
             _ => return Ok(()),
         };
-        // Support both `E|<pid>` and bare `E` (falling back to ftrace event `tid`).
-        let parsed_tgid = parts.next().and_then(|s| s.trim().parse::<i32>().ok());
-        let tgid = parsed_tgid.filter(|&v| v > 0).unwrap_or(tid);
-        let upid = sink.ensure_process_comm(tgid.max(0), "");
-        let utid = sink.ensure_thread(tid.max(0), upid, "");
+        // Support both `E|<pid>` and bare `E` (leaving thread unmapped if `tgid` is absent).
+        let parsed_tgid = parts
+            .next()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|&v| v > 0);
+        let (upid, utid) = if let Some(tgid) = parsed_tgid {
+            let p = sink.ensure_process_comm(tgid, "");
+            let t = sink.ensure_thread(tid.max(0), p, "");
+            (p, t)
+        } else {
+            sink.ensure_thread_unmapped(tid.max(0), "")
+        };
 
         match phase {
             b'B' => {
@@ -1741,8 +1752,7 @@ impl PerfettoDecoder {
         }
 
         if prev_pid > 0 {
-            let p_upid = sink.ensure_process_comm(prev_pid, &prev_comm);
-            let p_utid = sink.ensure_thread(prev_pid, p_upid, &prev_comm);
+            let (_p_upid, p_utid) = sink.ensure_thread_unmapped(prev_pid, &prev_comm);
             if !prev_comm.is_empty() {
                 sink.update_thread_name(p_utid, &prev_comm);
             }
@@ -1758,8 +1768,7 @@ impl PerfettoDecoder {
         }
 
         if next_pid > 0 {
-            let n_upid = sink.ensure_process_comm(next_pid, &next_comm);
-            let n_utid = sink.ensure_thread(next_pid, n_upid, &next_comm);
+            let (_n_upid, n_utid) = sink.ensure_thread_unmapped(next_pid, &next_comm);
             if !next_comm.is_empty() {
                 sink.update_thread_name(n_utid, &next_comm);
             }
@@ -1808,10 +1817,8 @@ impl PerfettoDecoder {
             }
         }
         if wakee_pid > 0 {
-            let w_upid = sink.ensure_process_comm(wakee_pid, &wakee_comm);
-            let w_utid = sink.ensure_thread(wakee_pid, w_upid, &wakee_comm);
-            let src_upid = sink.ensure_process_comm(waker_pid, "");
-            let src_utid = sink.ensure_thread(waker_pid, src_upid, "");
+            let (_w_upid, w_utid) = sink.ensure_thread_unmapped(wakee_pid, &wakee_comm);
+            let (_src_upid, src_utid) = sink.ensure_thread_unmapped(waker_pid, "");
             if let Some(prev) = self.active_state.insert(
                 w_utid,
                 PendingThreadState {
@@ -1865,8 +1872,7 @@ impl PerfettoDecoder {
                 _ => {}
             }
         }
-        let client_upid = sink.ensure_process_comm(client_tid, "");
-        let client_utid = sink.ensure_thread(client_tid, client_upid, "");
+        let (client_upid, client_utid) = sink.ensure_thread_unmapped(client_tid, "");
         self.pending_binders.insert(
             debug_id,
             PendingBinder {

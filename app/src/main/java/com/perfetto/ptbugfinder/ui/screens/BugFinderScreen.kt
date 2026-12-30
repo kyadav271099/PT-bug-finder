@@ -1,5 +1,6 @@
 package com.perfetto.ptbugfinder.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -7,12 +8,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -30,6 +35,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.perfetto.ptbugfinder.R
 import com.perfetto.ptbugfinder.ui.BugFindingUi
@@ -46,6 +52,10 @@ fun BugFinderScreen(
     state: MainUiState,
     onRescan: () -> Unit,
     onOpenAppPicker: () -> Unit,
+    onExportAllAppsTxt: () -> Unit,
+    onCopyAllAppsTxt: () -> Unit,
+    onExportSelectedAppTxt: () -> Unit,
+    onShareAllAppsTxt: () -> Unit,
     onSeverityFilter: (String?) -> Unit,
     onCategoryFilter: (String?) -> Unit,
     onJumpToBug: (BugFindingUi) -> Unit,
@@ -54,6 +64,7 @@ fun BugFinderScreen(
     modifier: Modifier = Modifier,
 ) {
     val report = state.report
+    val hasTrace = state.summary != null && state.traceHandle > 0L
     val filtered = report.findings.filter { f ->
         val sevOk = state.severityFilter == null || f.severity.equals(state.severityFilter, ignoreCase = true)
         val catOk = state.categoryFilter == null || f.category.contains(state.categoryFilter, ignoreCase = true)
@@ -92,6 +103,7 @@ fun BugFinderScreen(
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                 elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.fillMaxWidth().testTag("health_score_card"),
             ) {
                 Row(
@@ -121,6 +133,73 @@ fun BugFinderScreen(
                         ) {
                             Icon(Icons.Filled.Refresh, contentDescription = "Rescan bugs")
                         }
+                    }
+                }
+            }
+        }
+
+        item(key = "plain_text_export_actions") {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth().testTag("bug_export_actions_card"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Plain-Text Bug Reports",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Button(
+                        onClick = onExportAllAppsTxt,
+                        enabled = hasTrace,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("export_all_apps_txt_button"),
+                    ) {
+                        Text("Export All Apps Bugs (.txt)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    FilledTonalButton(
+                        onClick = onCopyAllAppsTxt,
+                        enabled = hasTrace,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("copy_all_apps_txt_button"),
+                    ) {
+                        Text("Copy All Apps Bugs (Text)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onShareAllAppsTxt,
+                        enabled = hasTrace,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("share_bugs_txt_button"),
+                    ) {
+                        Icon(Icons.Filled.Share, contentDescription = "Share Bugs (.txt)")
+                        Spacer(Modifier.width(6.dp))
+                        Text("Share Bugs (.txt)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onExportSelectedAppTxt,
+                        enabled = hasTrace,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("export_selected_app_txt_button"),
+                    ) {
+                        val pkgSuffix = state.selectedProcess?.primaryLabel?.let { " — $it" }.orEmpty()
+                        Text(
+                            text = "Export Selected App Bugs (.txt)$pkgSuffix",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
@@ -249,6 +328,7 @@ private fun BugFindingCard(
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth().testTag("bug_card_${bug.id}"),
     ) {
         Column(
@@ -296,13 +376,22 @@ private fun BugFindingCard(
                 modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                FilledTonalButton(onClick = onJump, modifier = Modifier.weight(1f)) {
-                    Text(stringResource(R.string.action_jump_timeline), maxLines = 1)
+                FilledTonalButton(
+                    onClick = onJump,
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.action_jump_timeline), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                OutlinedButton(onClick = onCopy) {
+                OutlinedButton(
+                    onClick = onCopy,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text("Copy")
                 }
-                OutlinedButton(onClick = onAiFix) {
+                OutlinedButton(
+                    onClick = onAiFix,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text("AI Fix")
                 }
             }

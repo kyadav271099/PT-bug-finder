@@ -18,6 +18,7 @@ constexpr const char* kTag = "PTBF_VKREND";
 constexpr std::size_t kInitialRectBytes = 256u * 1024u;  // 8k rects
 constexpr std::size_t kInitialLineBytes = 128u * 1024u;  // ~5.4k vertices
 constexpr std::size_t kInitialGlyphBytes = 192u * 1024u; // ~4.9k glyphs
+constexpr std::uint32_t kHeaderFlagFlamegraphOnly = 1u;
 
 std::size_t grow_capacity(std::size_t needed, std::size_t current) noexcept {
     std::size_t cap = std::max<std::size_t>(current, 65536u);
@@ -25,6 +26,15 @@ std::size_t grow_capacity(std::size_t needed, std::size_t current) noexcept {
         cap = (cap * 3u) / 2u;
     }
     return cap;
+}
+
+inline bool is_flamegraph_packet(const proto::ViewportHeader& hdr) noexcept {
+    return ((hdr.flags & kHeaderFlagFlamegraphOnly) != 0u) ||
+           (hdr.track_count == 0u &&
+            hdr.slice_count == 0u &&
+            hdr.sched_count == 0u &&
+            hdr.jank_count == 0u &&
+            hdr.flame_count > 0u);
 }
 } // namespace
 
@@ -722,6 +732,10 @@ bool VkRenderer::render_frame(
     if (!initialized_ || !ctx_.has_swapchain()) {
         return false;
     }
+    const VkExtent2D extent = ctx_.swapchain_extent();
+    if (extent.width == 0u || extent.height == 0u) {
+        return false;
+    }
 
     auto& vk = ctx_.loader();
     VkDevice dev = ctx_.device();
@@ -754,6 +768,9 @@ bool VkRenderer::render_frame(
         return false;
     }
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
+        return false;
+    }
+    if (image_index >= ctx_.swapchain_images().size() || image_index >= ctx_.swapchain_image_views().size()) {
         return false;
     }
 
@@ -789,7 +806,6 @@ bool VkRenderer::render_frame(
         vk.vkCmdWriteTimestamp(fr.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx_.timestamp_pool(), q_base);
     }
 
-    const VkExtent2D extent = ctx_.swapchain_extent();
     // Always clear to #0B1019 dark theme background so empty traces render cleanly with zero flicker.
     const VkClearValue clear_col{ { { 0.043f, 0.063f, 0.098f, 1.0f } } };
 
@@ -963,29 +979,24 @@ bool VkRenderer::submit_viewport_buffer(
     }
     staging_index_ = next_idx;
 
-    // Rate-limit info log: first upload, significant track-count change, or >= 3.0s elapsed.
+    // Rate-limit info log strictly to: first upload, Timeline <-> Flamegraph mode switch,
+    // or >= 3.0 seconds elapsed since previous upload log.
     const auto now = std::chrono::steady_clock::now();
-    const std::uint32_t tracks = pre_view.header.track_count;
-    const std::uint32_t slices = pre_view.header.slice_count;
-    const std::uint32_t prev_tracks = last_logged_track_count_;
-    const std::uint32_t track_delta = (tracks >= prev_tracks) ? (tracks - prev_tracks) : (prev_tracks - tracks);
-    const bool significant_track_change = has_logged_upload_ && (
-        (prev_tracks == 0u && tracks > 0u) ||
-        (track_delta >= 4u && track_delta * 8u >= prev_tracks)
-    );
+    const bool is_flame_buf = is_flamegraph_packet(pre_view.header);
+    const bool mode_switched = has_logged_upload_ && (is_flame_buf != last_logged_flame_mode_);
     const bool interval_elapsed = has_logged_upload_ &&
         ((now - last_upload_log_time_) >= std::chrono::milliseconds(3000));
 
-    if (!has_logged_upload_ || significant_track_change || interval_elapsed) {
+    if (!has_logged_upload_ || mode_switched || interval_elapsed) {
         has_logged_upload_ = true;
         last_upload_log_time_ = now;
-        last_logged_track_count_ = tracks;
-        last_logged_slice_count_ = slices;
+        last_logged_flame_mode_ = is_flame_buf;
         __android_log_print(
             ANDROID_LOG_INFO, kTag,
-            "Viewport uploaded: tracks=%u slices=%u scheds=%u states=%u counters=%u janks=%u flows=%u flames=%u bytes=%zu",
-            tracks,
-            slices,
+            "Viewport uploaded: mode=%s tracks=%u slices=%u scheds=%u states=%u counters=%u janks=%u flows=%u flames=%u bytes=%zu",
+            is_flame_buf ? "flamegraph" : "timeline",
+            pre_view.header.track_count,
+            pre_view.header.slice_count,
             pre_view.header.sched_count,
             pre_view.header.state_count,
             pre_view.header.counter_count,

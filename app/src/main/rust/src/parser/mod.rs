@@ -466,6 +466,20 @@ fn ingest_file(
         .max_ts_ns
         .store(summary.end_ts_ns, Ordering::Release);
 
+    let dur_s = (summary.end_ts_ns.saturating_sub(summary.start_ts_ns)).max(0) as f64
+        / 1_000_000_000.0;
+    log::info!(
+        "Ingested '{display_name}': bounds={}..{} (dur={dur_s:.2}s) tracks={} slices={} sched={} counters={} frames={} logs={}",
+        summary.start_ts_ns,
+        summary.end_ts_ns,
+        summary.track_count,
+        summary.slice_count,
+        summary.sched_count,
+        summary.counter_count,
+        summary.frame_count,
+        summary.log_count
+    );
+
     Ok(IngestOutcome {
         summary,
         format_label,

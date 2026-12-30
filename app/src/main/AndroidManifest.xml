@@ -29,16 +29,19 @@
         android:theme="@style/Theme.PTBugFinder">
 
         <!-- singleTop delivers VIEW/SEND intents directly to onNewIntent() when already open.
+             windowSoftInputMode=adjustNothing prevents IME keyboard from crushing/resizing
+             the top bar or Vulkan SurfaceView while searching on Timeline.
              No screenOrientation lock and resizeableActivity=true for Android 17 sw>=600dp,
              foldables, desktop mode, and System-Wide App Bubbles. -->
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboard|keyboardHidden|uiMode|fontScale"
+            android:enableOnBackInvokedCallback="true"
             android:exported="true"
             android:launchMode="singleTop"
             android:resizeableActivity="true"
             android:theme="@style/Theme.PTBugFinder"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="adjustNothing">
 
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

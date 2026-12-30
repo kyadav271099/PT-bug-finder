@@ -20,7 +20,7 @@ use serde::Deserialize;
 use crate::ai::{cancel_job, fetch_models_blocking, spawn_ai_analysis, AiAnalysisRequest, StreamSink};
 use crate::analyzer::bug_finder::analyze_trace;
 use crate::db::{list_processes_rich, open_readonly_at, TraceDatabase};
-use crate::export::{export_to_fd, generate_copy_payload, ExportOptions};
+use crate::export::{export_to_fd, generate_copy_payload, ExportFormat, ExportOptions};
 use crate::flamegraph::build_flamegraph;
 use crate::models::{
     init_rayon_pool, AnalysisReport, FlamegraphRequest, ParseProgress, PivotRequest,
@@ -28,7 +28,9 @@ use crate::models::{
 };
 use crate::parser::{ingest_from_fd_named, ingest_from_path_named};
 use crate::query::{compute_pivot, list_presets, run_sql};
-use crate::viewport_bridge::{export_viewport_culled, ViewportFilter};
+use crate::viewport_bridge::{
+    export_viewport_culled, ViewportFilter, VIEWPORT_MODE_FLAMEGRAPH, VIEWPORT_MODE_TIMELINE,
+};
 
 const BUG_SCAN_IDLE: u8 = 0;
 const BUG_SCAN_RUNNING: u8 = 1;
@@ -140,6 +142,10 @@ fn compute_bug_counts(
         };
     }
     for f in &report.findings {
+        if let Some(u) = f.upid.filter(|&u| u > 0) {
+            *counts.entry(u).or_insert(0) += 1;
+            continue;
+        }
         if f.tid <= 0 {
             continue;
         }
@@ -270,8 +276,10 @@ fn spawn_load_job(display_name: String, source: LoadSource) -> Result<i64, Strin
                     let db_path = db.db_path.clone();
                     let start_ts = db.start_ts_ns;
                     let end_ts = db.end_ts_ns;
+                    let dur_s = (s.end_ts_ns.saturating_sub(s.start_ts_ns)).max(0) as f64
+                        / 1_000_000_000.0;
                     log::info!(
-                        "Loaded trace[{handle_id}] '{}' ok in {} ms: format={} mode={} st_size={}B read={}B packets={} comp_inflated={} tracks={} slices={} sched={} counters={} frames={} logs={} bounds={}..{} (async bug scan starting)",
+                        "Loaded trace[{handle_id}] '{}' ok in {} ms: format={} mode={} st_size={}B read={}B packets={} comp_inflated={} tracks={} slices={} sched={} counters={} frames={} logs={} bounds={}..{} (dur={dur_s:.2}s) (async bug scan starting)",
                         display_name,
                         outcome.elapsed_ms,
                         outcome.format_label,
@@ -480,6 +488,8 @@ struct ViewportRequest {
     max_slices: usize,
     #[serde(default)]
     include_flamegraph: bool,
+    #[serde(default, alias = "renderMode", alias = "render_mode")]
+    mode: Option<u8>,
     #[serde(default, alias = "targetUpid")]
     target_upid: Option<i64>,
     #[serde(default, alias = "scrollY")]
@@ -1118,12 +1128,18 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
         let Ok(conn) = open_readonly_at(&handle.db_path, handle.budget, 0, 0) else {
             return -5;
         };
-        let fg = if req.include_flamegraph {
+        let effective_mode = req.mode.unwrap_or(if req.include_flamegraph {
+            VIEWPORT_MODE_FLAMEGRAPH
+        } else {
+            VIEWPORT_MODE_TIMELINE
+        });
+        let target_upid = req.target_upid.filter(|&u| u > 0);
+        let fg = if effective_mode == VIEWPORT_MODE_FLAMEGRAPH || req.include_flamegraph {
             build_flamegraph(
                 &conn,
                 &FlamegraphRequest {
                     source: "slice".into(),
-                    upid: None,
+                    upid: target_upid,
                     utid: None,
                     ts_start: Some(req.ts_start_ns),
                     ts_end: Some(req.ts_end_ns),
@@ -1137,7 +1153,8 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
             None
         };
         let filter = ViewportFilter {
-            target_upid: req.target_upid.filter(|&u| u > 0),
+            mode: effective_mode,
+            target_upid,
             scroll_y: req.scroll_y,
             viewport_height_px: req.viewport_height_px,
             track_height_px: req.track_height_px,
@@ -1264,7 +1281,10 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
         let handle = get_handle(handle_id)?;
         let raw = get_str(&mut env, &options_json)?;
-        let opts: ExportOptions = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let mut opts: ExportOptions = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        if opts.trace_name.is_none() {
+            opts.trace_name = Some(handle.display_name.clone());
+        }
         let (summary, report_opt) = {
             let m = handle
                 .meta
@@ -1272,10 +1292,7 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
                 .map_err(|_| "Meta lock poisoned".to_string())?;
             (m.summary.clone(), m.last_report.clone())
         };
-        let report = match report_opt {
-            Some(r) => r,
-            None => ensure_report(&handle, opts.target_upid, None, None)?,
-        };
+        let report = resolve_export_report(&handle, report_opt, &opts)?;
         let conn =
             open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
         generate_copy_payload(&conn, summary.as_ref(), &report, &opts).map_err(|e| e.to_string())
@@ -1295,7 +1312,10 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
         let handle = get_handle(handle_id)?;
         let raw = get_str(&mut env, &options_json)?;
-        let opts: ExportOptions = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let mut opts: ExportOptions = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        if opts.trace_name.is_none() {
+            opts.trace_name = Some(handle.display_name.clone());
+        }
         let (summary, report_opt) = {
             let m = handle
                 .meta
@@ -1303,10 +1323,7 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
                 .map_err(|_| "Meta lock poisoned".to_string())?;
             (m.summary.clone(), m.last_report.clone())
         };
-        let report = match report_opt {
-            Some(r) => r,
-            None => ensure_report(&handle, opts.target_upid, None, None)?,
-        };
+        let report = resolve_export_report(&handle, report_opt, &opts)?;
         let conn =
             open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
         let res = export_to_fd(&conn, summary.as_ref(), &report, &opts, out_fd)
@@ -1315,4 +1332,25 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     }))
     .unwrap_or_else(|_| Err("Panic in nativeExportToFd".into()));
     to_jstring(&mut env, out)
+}
+
+fn resolve_export_report(
+    handle: &TraceHandle,
+    cached: Option<AnalysisReport>,
+    opts: &ExportOptions,
+) -> Result<AnalysisReport, String> {
+    match opts.format {
+        ExportFormat::AllAppsBugsTxt => match cached {
+            Some(r) if r.target_upid.is_none() => Ok(r),
+            _ => ensure_report(handle, None, None, None),
+        },
+        ExportFormat::SelectedAppBugsTxt => match cached {
+            Some(r) if r.target_upid == opts.target_upid || r.target_upid.is_none() => Ok(r),
+            _ => ensure_report(handle, opts.target_upid, None, None),
+        },
+        _ => match cached {
+            Some(r) => Ok(r),
+            None => ensure_report(handle, opts.target_upid, None, None),
+        },
+    }
 }

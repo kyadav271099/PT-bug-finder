@@ -20,6 +20,8 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <jni.h>
 #include <memory>
@@ -34,6 +36,17 @@ namespace {
 
 constexpr const char* kTag = "PTBF_JNI_VK";
 constexpr const char* kRendTag = "PTBF_VKREND";
+constexpr std::uint32_t kHeaderFlagFlamegraphOnly = 1u;
+constexpr std::int64_t kResizeChurnIgnorePx = 2;
+
+inline bool is_flamegraph_packet(const ptbf::proto::ViewportHeader& hdr) noexcept {
+    return ((hdr.flags & kHeaderFlagFlamegraphOnly) != 0u) ||
+           (hdr.track_count == 0u &&
+            hdr.slice_count == 0u &&
+            hdr.sched_count == 0u &&
+            hdr.jank_count == 0u &&
+            hdr.flame_count > 0u);
+}
 
 std::int64_t now_monotonic_ns() noexcept {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -97,17 +110,30 @@ public:
     void surface_changed(std::uint32_t width, std::uint32_t height, float density) {
         std::lock_guard<std::mutex> lock(state_mu_);
         const float clamped_density = (density >= 1.0f && density <= 6.0f) ? density : density_;
-        const bool size_same = (width == pending_width_ && height == pending_height_);
         const bool density_same = (std::fabs(clamped_density - density_) < 0.001f);
-        if (size_same && density_same && vk_ctx_.has_swapchain() && !vk_ctx_.is_swapchain_suboptimal()) {
+        const bool swapchain_healthy = vk_ctx_.has_swapchain() && !vk_ctx_.is_swapchain_suboptimal();
+
+        // Ignore degenerate 0/1px transient sizes emitted during IME animation or sheet transitions.
+        if ((width <= 1u || height <= 1u) && swapchain_healthy) {
             return;
         }
+
+        const bool size_same = (width == pending_width_ && height == pending_height_);
+        const std::int64_t dw = std::llabs(static_cast<std::int64_t>(width) - static_cast<std::int64_t>(pending_width_));
+        const std::int64_t dh = std::llabs(static_cast<std::int64_t>(height) - static_cast<std::int64_t>(pending_height_));
+        const bool tiny_churn = (pending_width_ > 1u && pending_height_ > 1u && dw <= kResizeChurnIgnorePx && dh <= kResizeChurnIgnorePx);
+
+        if ((size_same || tiny_churn) && density_same && swapchain_healthy) {
+            return;
+        }
+
         pending_width_ = width;
         pending_height_ = height;
         density_ = clamped_density;
         if (surface_op_ == SurfaceOp::None) {
             surface_op_ = SurfaceOp::Resize;
         }
+        // Horizontal [viewStartNs, viewEndNs] stays strictly invariant on surface resize.
         controller_.set_viewport_size(static_cast<float>(width), static_cast<float>(height), density_);
         controller_.mark_dirty();
         wake_locked();
@@ -247,24 +273,21 @@ private:
         fallback_staging_index_ = next_idx;
 
         const auto now = std::chrono::steady_clock::now();
-        const std::uint32_t tracks = pre_view.header.track_count;
-        const std::uint32_t prev_tracks = fallback_last_track_count_;
-        const std::uint32_t track_delta = (tracks >= prev_tracks) ? (tracks - prev_tracks) : (prev_tracks - tracks);
-        const bool sig_change = fallback_has_logged_ && (
-            (prev_tracks == 0u && tracks > 0u) ||
-            (track_delta >= 4u && track_delta * 8u >= prev_tracks)
-        );
+        const bool is_flame_buf = is_flamegraph_packet(pre_view.header);
+        const bool mode_switched = fallback_has_logged_ && (is_flame_buf != fallback_last_logged_flame_mode_);
         const bool elapsed = fallback_has_logged_ &&
             ((now - fallback_last_log_time_) >= std::chrono::milliseconds(3000));
-        if (!fallback_has_logged_ || sig_change || elapsed) {
+        if (!fallback_has_logged_ || mode_switched || elapsed) {
             fallback_has_logged_ = true;
             fallback_last_log_time_ = now;
-            fallback_last_track_count_ = tracks;
+            fallback_last_logged_flame_mode_ = is_flame_buf;
             __android_log_print(
                 ANDROID_LOG_INFO, kRendTag,
-                "Viewport uploaded (staged pre-surface): tracks=%u slices=%u bytes=%zu",
-                tracks,
+                "Viewport uploaded (staged pre-surface): mode=%s tracks=%u slices=%u flames=%u bytes=%zu",
+                is_flame_buf ? "flamegraph" : "timeline",
+                pre_view.header.track_count,
                 pre_view.header.slice_count,
+                pre_view.header.flame_count,
                 pre_view.size
             );
         }
@@ -499,7 +522,7 @@ private:
     std::size_t fallback_staging_index_ = 0;
     std::chrono::steady_clock::time_point fallback_last_log_time_{};
     bool fallback_has_logged_ = false;
-    std::uint32_t fallback_last_track_count_ = 0;
+    bool fallback_last_logged_flame_mode_ = false;
 
     std::mutex state_mu_;
     std::condition_variable wake_cv_;
@@ -618,9 +641,12 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSurfaceCha
     JNIEnv* /*env*/, jobject /*thiz*/, jint width, jint height, jfloat density
 ) {
     try {
+        if (width <= 1 || height <= 1) {
+            return;
+        }
         get_engine().surface_changed(
-            static_cast<std::uint32_t>(width > 0 ? width : 1),
-            static_cast<std::uint32_t>(height > 0 ? height : 1),
+            static_cast<std::uint32_t>(width),
+            static_cast<std::uint32_t>(height),
             static_cast<float>(density)
         );
     } catch (...) {
@@ -667,6 +693,16 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSetViewMod
         auto& eng = get_engine();
         eng.controller().set_view_mode(static_cast<std::int32_t>(mode));
         eng.request_render();
+    } catch (...) {
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSetInputLocked(
+    JNIEnv* /*env*/, jobject /*thiz*/, jboolean locked
+) {
+    try {
+        get_engine().controller().set_input_locked(locked == JNI_TRUE);
     } catch (...) {
     }
 }

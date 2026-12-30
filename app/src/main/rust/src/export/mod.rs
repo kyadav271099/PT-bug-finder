@@ -2,6 +2,7 @@
 //! for AI Fix Prompts, Markdown Engineering Reports, standalone interactive HTML reports,
 //! structured JSON bundles, RFC-4180 CSV exports, and trimmed ±2s Bug Context Packs.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::os::unix::io::FromRawFd;
@@ -9,19 +10,25 @@ use std::os::unix::io::FromRawFd;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
-use crate::models::{AnalysisReport, EngineError, EngineResult, TraceSummary};
+use crate::db::query_max_slice_dur;
+use crate::models::{AnalysisReport, EngineError, EngineResult, PivotRequest, TraceSummary};
 use crate::query::{compute_pivot, run_sql};
-use crate::models::PivotRequest;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
     AiPrompt,
+    #[serde(alias = "markdown")]
     MarkdownReport,
+    #[serde(alias = "html")]
     HtmlReport,
+    #[serde(alias = "json")]
     JsonBundle,
     Csv,
+    #[serde(alias = "trimmed_pack")]
     TrimmedContextPack,
+    AllAppsBugsTxt,
+    SelectedAppBugsTxt,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,8 +42,12 @@ pub struct ExportOptions {
     pub pivot_config: Option<PivotRequest>,
     #[serde(default)]
     pub ai_diagnosis: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "targetUpid")]
     pub target_upid: Option<i64>,
+    #[serde(default, alias = "includeSystem")]
+    pub include_system: bool,
+    #[serde(default, alias = "traceName")]
+    pub trace_name: Option<String>,
     #[serde(default)]
     pub focus_ts_start_ns: Option<i64>,
     #[serde(default)]
@@ -68,6 +79,10 @@ pub fn generate_copy_payload(
         ExportFormat::JsonBundle => render_json_bundle(summary, report, opts),
         ExportFormat::Csv => render_csv(conn, report, opts),
         ExportFormat::TrimmedContextPack => render_trimmed_context_pack(conn, summary, report, opts),
+        ExportFormat::AllAppsBugsTxt => Ok(render_all_apps_bugs_txt(conn, summary, report, opts)),
+        ExportFormat::SelectedAppBugsTxt => {
+            Ok(render_selected_app_bugs_txt(conn, summary, report, opts))
+        }
     }
 }
 
@@ -490,15 +505,16 @@ fn render_trimmed_context_pack(
 
     let mut slices = Vec::new();
     {
+        let max_slice_dur = query_max_slice_dur(conn);
+        let lookback_start = win_start.saturating_sub(max_slice_dur);
         let mut stmt = conn.prepare(
             "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, '')
-             FROM slice_rtree rt
-             JOIN slice s ON s.id = rt.id
+             FROM slice s
              LEFT JOIN thread t ON t.utid = s.utid
-             WHERE rt.ts_end >= ?1 AND rt.ts_start <= ?2
+             WHERE s.ts >= ?3 AND s.ts <= ?2 AND (s.ts + s.dur) >= ?1
              ORDER BY s.dur DESC LIMIT 200",
         )?;
-        let mut rows = stmt.query(params![win_start as f64, win_end as f64])?;
+        let mut rows = stmt.query(params![win_start, win_end, lookback_start])?;
         while let Some(r) = rows.next()? {
             slices.push(serde_json::json!({
                 "id": r.get::<_, i64>(0)?,
@@ -562,6 +578,338 @@ fn render_trimmed_context_pack(
         "slices": slices,
         "logs": logs,
     }))?)
+}
+
+fn load_process_export_meta(
+    conn: &Connection,
+) -> std::collections::HashMap<i64, (i32, String, String, bool)> {
+    let mut map = std::collections::HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT upid, pid, COALESCE(package_name, ''), COALESCE(name, ''), is_android_app FROM process",
+    ) {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(upid), Ok(pid), Ok(pkg), Ok(name), Ok(is_app)) = (
+                    r.get::<_, i64>(0),
+                    r.get::<_, i32>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, i32>(4),
+                ) {
+                    let disp = if !pkg.is_empty() {
+                        pkg.clone()
+                    } else if !name.is_empty() {
+                        name
+                    } else {
+                        format!("pid_{pid}")
+                    };
+                    map.insert(upid, (pid, pkg, disp, is_app != 0));
+                }
+            }
+        };
+    }
+    map
+}
+
+fn fmt_rel_time(ts_ns: i64, base_ts_ns: i64) -> String {
+    if ts_ns <= 0 {
+        return String::from("+0.000s");
+    }
+    let delta_s = ts_ns.saturating_sub(base_ts_ns).max(0) as f64 / 1_000_000_000.0;
+    format!("+{delta_s:.3}s")
+}
+
+/// Plain-text report of bugs across all detected Android apps (or all processes if
+/// `opts.include_system` is set or no Android app processes exist in the trace).
+fn render_all_apps_bugs_txt(
+    conn: &Connection,
+    summary: Option<&TraceSummary>,
+    report: &AnalysisReport,
+    opts: &ExportOptions,
+) -> String {
+    let proc_meta = load_process_export_meta(conn);
+    let trace_name = opts.trace_name.as_deref().unwrap_or("trace.perfetto-trace");
+    let base_ts = summary.map(|s| s.start_ts_ns).unwrap_or(0);
+    let dur_s = summary.map(|s| s.duration_ms / 1000.0).unwrap_or(0.0);
+
+    let health_by_upid: std::collections::HashMap<i64, u8> = report
+        .app_health_scores
+        .iter()
+        .map(|h| (h.upid, h.health_score))
+        .collect();
+
+    let mut groups_app: BTreeMap<(u8, String, i64), Vec<&crate::models::BugFinding>> =
+        BTreeMap::new();
+    let mut groups_sys: BTreeMap<(u8, String, i64), Vec<&crate::models::BugFinding>> =
+        BTreeMap::new();
+
+    for f in &report.findings {
+        let upid = f.upid.unwrap_or(0);
+        if upid <= 0 {
+            if opts.include_system {
+                groups_sys
+                    .entry((100, String::from("System / Global"), 0))
+                    .or_default()
+                    .push(f);
+            }
+            continue;
+        }
+        let (_pid, pkg, disp, is_app) = proc_meta
+            .get(&upid)
+            .cloned()
+            .unwrap_or((0, f.package_name.clone(), f.package_name.clone(), false));
+        let label = if !pkg.is_empty() {
+            pkg
+        } else if !disp.is_empty() {
+            disp
+        } else {
+            format!("upid_{upid}")
+        };
+        let score = health_by_upid.get(&upid).copied().unwrap_or(100);
+        if is_app {
+            groups_app
+                .entry((score, label, upid))
+                .or_default()
+                .push(f);
+        } else {
+            groups_sys
+                .entry((score, label, upid))
+                .or_default()
+                .push(f);
+        }
+    }
+
+    let use_sys = opts.include_system || groups_app.is_empty();
+    let app_count = groups_app.len();
+    let mut out = String::with_capacity(16 * 1024);
+    out.push_str("============================================================\n");
+    out.push_str("PT BUG FINDER — ALL ANDROID APPS BUG REPORT\n");
+    out.push_str("============================================================\n");
+    out.push_str(&format!("Trace: {trace_name}\n"));
+    out.push_str(&format!(
+        "Duration: {dur_s:.2}s | Total Findings: {} | Android Apps Flagged: {app_count}\n",
+        report.total_findings
+    ));
+    out.push_str(&format!(
+        "Overall Health: {}/100 (Critical: {}, High: {}, Medium: {}, Low: {})\n",
+        report.health_score,
+        report.critical_count,
+        report.high_count,
+        report.medium_count,
+        report.low_count
+    ));
+    out.push_str("============================================================\n\n");
+
+    let write_group = |buf: &mut String,
+                       score: u8,
+                       label: &str,
+                       upid: i64,
+                       items: &[&crate::models::BugFinding]| {
+        let pid = proc_meta.get(&upid).map(|m| m.0).unwrap_or(0);
+        buf.push_str("------------------------------------------------------------\n");
+        if pid > 0 {
+            buf.push_str(&format!("APP: {label} (PID {pid})\n"));
+        } else {
+            buf.push_str(&format!("APP: {label}\n"));
+        }
+        buf.push_str(&format!(
+            "Health Score: {score}/100 | Bugs Found: {}\n",
+            items.len()
+        ));
+        buf.push_str("------------------------------------------------------------\n");
+        for (i, f) in items.iter().enumerate() {
+            let rel = fmt_rel_time(f.ts_ns, base_ts);
+            let dur_ms = f.dur_ns.max(0) as f64 / 1_000_000.0;
+            buf.push_str(&format!(
+                "{}. [{}][{}] {} ({})\n",
+                i + 1,
+                f.id,
+                f.severity.as_str(),
+                f.title,
+                f.category
+            ));
+            buf.push_str(&format!(
+                "   Time: {rel} | Dur: {dur_ms:.2} ms | Thread: {} (tid {})\n",
+                f.thread_name, f.tid
+            ));
+            buf.push_str(&format!("   Evidence: {}\n", f.evidence_summary));
+            buf.push_str(&format!("   Root Cause: {}\n", f.root_cause));
+            buf.push_str(&format!("   Fix: {}\n\n", f.improvement_action));
+        }
+    };
+
+    if groups_app.is_empty() && (!use_sys || groups_sys.is_empty()) {
+        out.push_str("No app-attributed bugs were detected in this trace.\n");
+    } else {
+        for ((score, label, upid), items) in &groups_app {
+            write_group(&mut out, *score, label, *upid, items);
+        }
+        if use_sys {
+            for ((score, label, upid), items) in &groups_sys {
+                write_group(&mut out, *score, label, *upid, items);
+            }
+        }
+    }
+    out
+}
+
+/// Plain-text report scoped to a single selected Android app with prioritized checklist
+/// and correlated error/warning logcat entries (`prio >= 5`).
+fn render_selected_app_bugs_txt(
+    conn: &Connection,
+    summary: Option<&TraceSummary>,
+    report: &AnalysisReport,
+    opts: &ExportOptions,
+) -> String {
+    let proc_meta = load_process_export_meta(conn);
+    let trace_name = opts.trace_name.as_deref().unwrap_or("trace.perfetto-trace");
+    let base_ts = summary.map(|s| s.start_ts_ns).unwrap_or(0);
+    let dur_s = summary.map(|s| s.duration_ms / 1000.0).unwrap_or(0.0);
+
+    let target = opts.target_upid.or(report.target_upid).filter(|&u| u > 0);
+    let (app_label, app_pid) = match target.and_then(|u| proc_meta.get(&u)) {
+        Some((pid, pkg, disp, _)) => (
+            if !pkg.is_empty() {
+                pkg.clone()
+            } else {
+                disp.clone()
+            },
+            *pid,
+        ),
+        None => (String::from("Selected App"), 0),
+    };
+
+    let filtered: Vec<&crate::models::BugFinding> = match target {
+        Some(u) => report
+            .findings
+            .iter()
+            .filter(|f| f.upid == Some(u))
+            .collect(),
+        None => report.findings.iter().collect(),
+    };
+
+    let app_score = target
+        .and_then(|u| report.app_health_scores.iter().find(|h| h.upid == u))
+        .map(|h| h.health_score)
+        .unwrap_or(report.health_score);
+
+    let mut out = String::with_capacity(12 * 1024);
+    out.push_str("============================================================\n");
+    out.push_str("PT BUG FINDER — SELECTED APP BUG REPORT\n");
+    out.push_str("============================================================\n");
+    out.push_str(&format!("Trace: {trace_name} | Duration: {dur_s:.2}s\n"));
+    if app_pid > 0 {
+        out.push_str(&format!("App: {app_label} (PID {app_pid})\n"));
+    } else {
+        out.push_str(&format!("App: {app_label}\n"));
+    }
+    out.push_str(&format!(
+        "Health Score: {app_score}/100 | Findings: {}\n",
+        filtered.len()
+    ));
+    out.push_str("============================================================\n\n");
+
+    if !report.top_improvements.is_empty() {
+        out.push_str("TOP PRIORITIZED IMPROVEMENT CHECKLIST\n");
+        out.push_str("------------------------------------------------------------\n");
+        for item in &report.top_improvements {
+            out.push_str(&format!(
+                "[ ] #{} [{}] {} ({} hits, {:.1} ms total)\n    Action: {}\n",
+                item.rank,
+                item.priority.as_str(),
+                item.title,
+                item.finding_count,
+                item.total_impact_ms,
+                item.action
+            ));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("DETAILED FINDINGS\n");
+    out.push_str("------------------------------------------------------------\n");
+    if filtered.is_empty() {
+        out.push_str("No bugs matched the selected app filter.\n\n");
+    } else {
+        for (i, f) in filtered.iter().enumerate() {
+            let rel = fmt_rel_time(f.ts_ns, base_ts);
+            let dur_ms = f.dur_ns.max(0) as f64 / 1_000_000.0;
+            out.push_str(&format!(
+                "{}. [{}][{}] {} ({})\n",
+                i + 1,
+                f.id,
+                f.severity.as_str(),
+                f.title,
+                f.category
+            ));
+            out.push_str(&format!(
+                "   Time: {rel} | Dur: {dur_ms:.2} ms | Thread: {} (tid {})\n",
+                f.thread_name, f.tid
+            ));
+            out.push_str(&format!("   Evidence: {}\n", f.evidence_summary));
+            out.push_str(&format!("   Root Cause: {}\n", f.root_cause));
+            out.push_str(&format!("   Fix: {}\n\n", f.improvement_action));
+        }
+    }
+
+    // Correlated error/warning Android logcat lines (`prio >= 5`).
+    let mut err_logs = Vec::new();
+    if let Some(u) = target {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT ts, prio, tag, msg FROM android_logs
+             WHERE upid = ?1 AND prio >= 5
+             ORDER BY ts ASC LIMIT 40",
+        ) {
+            if let Ok(mut rows) = stmt.query(params![u]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let (Ok(ts), Ok(prio), Ok(tag), Ok(msg)) = (
+                        r.get::<_, i64>(0),
+                        r.get::<_, i32>(1),
+                        r.get::<_, String>(2),
+                        r.get::<_, String>(3),
+                    ) {
+                        err_logs.push((ts, prio, tag, msg));
+                    }
+                }
+            };
+        }
+    } else if let Ok(mut stmt) = conn.prepare(
+        "SELECT ts, prio, tag, msg FROM android_logs
+         WHERE prio >= 5
+         ORDER BY ts ASC LIMIT 40",
+    ) {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(ts), Ok(prio), Ok(tag), Ok(msg)) = (
+                    r.get::<_, i64>(0),
+                    r.get::<_, i32>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                ) {
+                    err_logs.push((ts, prio, tag, msg));
+                }
+            }
+        };
+    }
+
+    if !err_logs.is_empty() {
+        out.push_str("CORRELATED LOGCAT WARNINGS & ERRORS (prio >= 5)\n");
+        out.push_str("------------------------------------------------------------\n");
+        for (ts, prio, tag, msg) in err_logs {
+            let level = match prio {
+                7 => "A",
+                6 => "E",
+                5 => "W",
+                _ => "I",
+            };
+            out.push_str(&format!(
+                "{} {level}/{tag}: {}\n",
+                fmt_rel_time(ts, base_ts),
+                msg.chars().take(240).collect::<String>()
+            ));
+        }
+    }
+    out
 }
 
 fn csv_cell(raw: &str) -> String {

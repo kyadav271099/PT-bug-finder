@@ -189,9 +189,10 @@ pub fn compute_pivot(conn: &Connection, req: &PivotRequest) -> EngineResult<Vec<
 
     let mut conditions = Vec::new();
     if let (Some(ts0), Some(ts1)) = (req.ts_start, req.ts_end) {
+        let max_dur = crate::db::query_max_slice_dur(conn);
+        let lookback = ts0.saturating_sub(max_dur);
         conditions.push(format!(
-            "s.id IN (SELECT id FROM slice_rtree WHERE ts_end >= {} AND ts_start <= {})",
-            ts0 as f64, ts1 as f64
+            "s.ts >= {lookback} AND s.ts <= {ts1} AND (s.ts + s.dur) >= {ts0}"
         ));
     }
     if let Some(upid) = req.upid {

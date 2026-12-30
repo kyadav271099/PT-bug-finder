@@ -60,6 +60,20 @@ enum class ExportFormatSpec(
     val fileExt: String,
     val description: String,
 ) {
+    ALL_APPS_BUGS_TXT(
+        "all_apps_bugs_txt",
+        "All Apps Bugs (.txt)",
+        "text/plain",
+        "txt",
+        "Plain-text report of every bug and improvement across all Android apps",
+    ),
+    SELECTED_APP_BUGS_TXT(
+        "selected_app_bugs_txt",
+        "Selected App Bugs (.txt)",
+        "text/plain",
+        "txt",
+        "Plain-text bug and improvement report for the currently selected app",
+    ),
     AI_PROMPT("ai_prompt", "AI Fix Prompt (.md)", "text/markdown", "md", "Ready-to-paste debugging prompt with top bugs & evidence"),
     MARKDOWN("markdown_report", "Engineering Report (.md)", "text/markdown", "md", "Full Markdown bug, jank & improvement report"),
     HTML("html_report", "Dark Interactive Report (.html)", "text/html", "html", "Standalone shareable HTML report"),
@@ -257,6 +271,7 @@ data class MainUiState(
     val areaSummaryText: String? = null,
     val searchQuery: String = "",
     val searchResults: List<SearchHitUi> = emptyList(),
+    val isSearchFocused: Boolean = false,
     val showCommandPalette: Boolean = false,
     val showCopyExportSheet: Boolean = false,
     val report: AnalysisReportUi = AnalysisReportUi(),
@@ -441,12 +456,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             NativeRustBridge.nativeCloseTrace(handle)
         }
         if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeSetInputLocked(false)
             NativeRendererBridge.nativeDestroy()
         }
     }
 
     fun selectTab(tab: AppTab) {
-        _state.update { it.copy(activeTab = tab) }
+        _state.update {
+            it.copy(
+                activeTab = tab,
+                isSearchFocused = if (tab == AppTab.TIMELINE) it.isSearchFocused else false,
+            )
+        }
+        updateTimelineInputLocked()
         if (NativeRendererBridge.isLoaded) {
             val mode = if (tab == AppTab.FLAMEGRAPH) {
                 NativeRendererBridge.VIEW_MODE_FLAMEGRAPH
@@ -496,12 +518,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(pendingSaveFormat = spec, pendingExportDataset = dataset) }
     }
 
+    fun setSearchFocused(focused: Boolean) {
+        if (_state.value.isSearchFocused == focused) return
+        _state.update { it.copy(isSearchFocused = focused) }
+        updateTimelineInputLocked()
+    }
+
     fun setShowProcessPickerSheet(show: Boolean) {
         _state.update {
             it.copy(
                 showProcessPickerSheet = show,
                 processPickerQuery = if (show) it.processPickerQuery else "",
             )
+        }
+        updateTimelineInputLocked()
+    }
+
+    private fun updateTimelineInputLocked() {
+        val st = _state.value
+        val locked = st.isSearchFocused || st.showProcessPickerSheet
+        if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeSetInputLocked(locked)
         }
     }
 
@@ -511,6 +548,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectTargetProcess(upid: Long?) {
         val normalized = upid?.takeIf { it > 0L }
         _state.update { it.copy(selectedUpid = normalized, showProcessPickerSheet = false, processPickerQuery = "") }
+        updateTimelineInputLocked()
         if (_state.value.traceHandle > 0) {
             runBugScan()
             refreshViewportBuffer(
@@ -1546,6 +1584,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun suggestedExportFileName(spec: ExportFormatSpec): String {
+        return when (spec) {
+            ExportFormatSpec.ALL_APPS_BUGS_TXT -> "PT-bug-finder-all-app-bugs.txt"
+            ExportFormatSpec.SELECTED_APP_BUGS_TXT -> {
+                val rawPkg = _state.value.selectedProcess?.primaryLabel.orEmpty()
+                val safePkg = rawPkg
+                    .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    .trim('_')
+                    .take(48)
+                    .ifEmpty { "selected-app" }
+                "PT-bug-finder-$safePkg-bugs.txt"
+            }
+            else -> "pt_bug_finder_report.${spec.fileExt}"
+        }
+    }
+
     fun exportToSafUri(uri: Uri) {
         val st = _state.value
         val spec = st.pendingSaveFormat ?: return
@@ -1557,7 +1611,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val opts = buildExportOptionsJson(spec, st.pendingExportDataset)
             val res = withContext(Dispatchers.IO) {
-                var pfd: ParcelFileDescriptor? = runCatching { appCtx.contentResolver.openFileDescriptor(uri, "wt") }.getOrNull()
+                var pfd: ParcelFileDescriptor? = runCatching {
+                    appCtx.contentResolver.openFileDescriptor(uri, "wt")
+                }.getOrNull() ?: runCatching {
+                    appCtx.contentResolver.openFileDescriptor(uri, "w")
+                }.getOrNull()
                 if (pfd == null) {
                     return@withContext "Could not open output file"
                 }
@@ -1593,7 +1651,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val file = withContext(Dispatchers.IO) {
                 val dir = File(appCtx.cacheDir, "exports").apply { mkdirs() }
-                val target = File(dir, "pt_bug_finder_report.${format.fileExt}")
+                val target = File(dir, suggestedExportFileName(format))
                 var pfd: ParcelFileDescriptor? = runCatching {
                     ParcelFileDescriptor.open(
                         target,
@@ -1632,6 +1690,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             val chooser = Intent.createChooser(sendIntent, "Share ${format.label}").apply {
+                clipData = ClipData.newRawUri(format.label, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 if (context !is Activity) {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1649,7 +1708,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .put("dataset", dataset)
             .put("as_markdown", spec.fileExt == "md")
             .apply {
-                st.selectedUpid?.let { put("target_upid", it) }
+                st.summary?.displayName?.takeIf { it.isNotBlank() }?.let { put("trace_name", it) }
+                when (spec) {
+                    ExportFormatSpec.ALL_APPS_BUGS_TXT -> {
+                        // Omit target_upid so Rust exports findings across every Android app.
+                        put("include_system", false)
+                    }
+                    ExportFormatSpec.SELECTED_APP_BUGS_TXT -> {
+                        st.selectedUpid?.let { put("target_upid", it) }
+                    }
+                    else -> {
+                        st.selectedUpid?.let { put("target_upid", it) }
+                    }
+                }
                 if (dataset == "sql") put("sql", st.sqlText)
                 if (st.aiResponseText.isNotBlank()) put("ai_diagnosis", st.aiResponseText)
                 st.selectedSlice?.let { put("focus_ts_start_ns", it.tsNs) }

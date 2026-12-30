@@ -721,9 +721,28 @@ pub struct BugFinding {
     pub thread_name: String,
     pub tid: i32,
     pub slice_id: Option<i64>,
+    #[serde(default)]
+    pub upid: Option<i64>,
+    #[serde(default)]
+    pub package_name: String,
     pub evidence_summary: String,
     pub root_cause: String,
     pub improvement_action: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppHealthScore {
+    pub upid: i64,
+    pub pid: i32,
+    pub package_name: String,
+    pub display_name: String,
+    pub is_android_app: bool,
+    pub health_score: u8,
+    pub total_findings: usize,
+    pub critical_count: usize,
+    pub high_count: usize,
+    pub medium_count: usize,
+    pub low_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -748,6 +767,8 @@ pub struct AnalysisReport {
     pub low_count: usize,
     pub findings: Vec<BugFinding>,
     pub top_improvements: Vec<ImprovementItem>,
+    #[serde(default)]
+    pub app_health_scores: Vec<AppHealthScore>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

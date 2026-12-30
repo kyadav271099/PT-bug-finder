@@ -5,11 +5,12 @@ use std::path::Path;
 
 use ahash::AHashMap;
 use rayon::prelude::*;
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 
 use crate::db::open_readonly_at;
 use crate::models::{
-    AnalysisReport, BugFinding, EngineResult, ImprovementItem, RuntimeMemoryBudget, Severity,
+    AnalysisReport, AppHealthScore, BugFinding, EngineResult, ImprovementItem,
+    RuntimeMemoryBudget, Severity,
 };
 
 #[derive(Clone, Copy)]
@@ -98,6 +99,112 @@ pub fn analyze_trace(
         }
     }
 
+    // Resolve any missing upid/package_name and build per-app health scores.
+    let mut app_health_scores = Vec::new();
+    if let Ok(conn) = open_readonly_at(db_path, budget, start_ts_ns, end_ts_ns) {
+        let mut proc_info: AHashMap<i64, (i32, String, String, bool)> = AHashMap::new();
+        let mut pid_to_upid: AHashMap<i32, i64> = AHashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT upid, pid, COALESCE(package_name, ''), COALESCE(name, ''), is_android_app FROM process",
+        ) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let (Ok(upid), Ok(pid), Ok(pkg), Ok(name), Ok(is_app_i)) = (
+                        r.get::<_, i64>(0),
+                        r.get::<_, i32>(1),
+                        r.get::<_, String>(2),
+                        r.get::<_, String>(3),
+                        r.get::<_, i32>(4),
+                    ) {
+                        let disp = if !pkg.is_empty() {
+                            pkg.clone()
+                        } else if !name.is_empty() {
+                            name
+                        } else {
+                            format!("pid_{pid}")
+                        };
+                        proc_info.insert(upid, (pid, pkg, disp, is_app_i != 0));
+                        if pid > 0 && upid > 0 {
+                            pid_to_upid.insert(pid, upid);
+                        }
+                    }
+                }
+            };
+        }
+        let mut tid_to_upid: AHashMap<i32, i64> = AHashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT tid, upid FROM thread WHERE upid > 0") {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let (Ok(tid), Ok(upid)) = (r.get::<_, i32>(0), r.get::<_, i64>(1)) {
+                        tid_to_upid.insert(tid, upid);
+                    }
+                }
+            };
+        }
+
+        for f in &mut findings {
+            if f.upid.is_none() || f.upid == Some(0) {
+                if f.tid > 0 {
+                    f.upid = tid_to_upid
+                        .get(&f.tid)
+                        .or_else(|| pid_to_upid.get(&f.tid))
+                        .copied();
+                }
+            }
+            if f.package_name.is_empty() {
+                if let Some(u) = f.upid {
+                    if let Some((_pid, pkg, disp, _is_app)) = proc_info.get(&u) {
+                        f.package_name = if !pkg.is_empty() {
+                            pkg.clone()
+                        } else {
+                            disp.clone()
+                        };
+                    }
+                }
+            }
+        }
+
+        let mut per_app: AHashMap<i64, (usize, usize, usize, usize)> = AHashMap::new();
+        for f in &findings {
+            if let Some(u) = f.upid.filter(|&u| u > 0) {
+                let entry = per_app.entry(u).or_insert((0, 0, 0, 0));
+                match f.severity {
+                    Severity::Critical => entry.0 += 1,
+                    Severity::High => entry.1 += 1,
+                    Severity::Medium => entry.2 += 1,
+                    Severity::Low => entry.3 += 1,
+                }
+            }
+        }
+
+        for (upid, (c, h, m, l)) in per_app {
+            let (pid, pkg, disp, is_android_app) = proc_info
+                .get(&upid)
+                .cloned()
+                .unwrap_or((0, String::new(), format!("upid_{upid}"), false));
+            app_health_scores.push(AppHealthScore {
+                upid,
+                pid,
+                package_name: if !pkg.is_empty() { pkg } else { disp.clone() },
+                display_name: disp,
+                is_android_app,
+                health_score: compute_health_score(c, h, m, l),
+                total_findings: c + h + m + l,
+                critical_count: c,
+                high_count: h,
+                medium_count: m,
+                low_count: l,
+            });
+        }
+        app_health_scores.sort_by(|a, b| {
+            b.is_android_app
+                .cmp(&a.is_android_app)
+                .then_with(|| a.health_score.cmp(&b.health_score))
+                .then_with(|| b.total_findings.cmp(&a.total_findings))
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+    }
+
     // Sort highest severity first, then longest duration.
     findings.sort_by(|a, b| {
         b.severity
@@ -114,7 +221,6 @@ pub fn analyze_trace(
     let mut high_count = 0usize;
     let mut medium_count = 0usize;
     let mut low_count = 0usize;
-    let mut penalty_sum = 0i32;
 
     for f in &findings {
         match f.severity {
@@ -124,12 +230,7 @@ pub fn analyze_trace(
             Severity::Low => low_count += 1,
         }
     }
-    // Cap penalty per severity tier so one noisy category doesn't mask everything equally.
-    penalty_sum += (critical_count.min(4) as i32) * Severity::Critical.penalty();
-    penalty_sum += (high_count.min(6) as i32) * Severity::High.penalty();
-    penalty_sum += (medium_count.min(8) as i32) * Severity::Medium.penalty();
-    penalty_sum += (low_count.min(10) as i32) * Severity::Low.penalty();
-    let health_score = (100 - penalty_sum).clamp(0, 100) as u8;
+    let health_score = compute_health_score(critical_count, high_count, medium_count, low_count);
 
     let top_improvements = build_top_improvements(&findings);
 
@@ -143,7 +244,17 @@ pub fn analyze_trace(
         low_count,
         findings,
         top_improvements,
+        app_health_scores,
     })
+}
+
+/// Logarithmic diminishing-returns health score in `[0, 100]` so noisy traces do not collapse to 0.
+pub fn compute_health_score(crit: usize, high: usize, med: usize, low: usize) -> u8 {
+    let c = (10.5_f64 * ((1 + crit) as f64).ln()).min(35.0);
+    let h = (6.5_f64 * ((1 + high) as f64).ln()).min(30.0);
+    let m = (3.8_f64 * ((1 + med) as f64).ln()).min(20.0);
+    let l = (2.2_f64 * ((1 + low) as f64).ln()).min(15.0);
+    (100.0 - c - h - m - l).round().clamp(0.0, 100.0) as u8
 }
 
 fn build_top_improvements(findings: &[BugFinding]) -> Vec<ImprovementItem> {
@@ -207,7 +318,7 @@ fn detect_anrs_and_main_thread_stalls(
     };
 
     let sql = format!(
-        "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, t.name, t.tid, t.utid, p.name
+        "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, t.name, t.tid, t.utid, p.name, t.upid, COALESCE(p.package_name, '')
          FROM thread_state ts
          JOIN thread t ON t.utid = ts.utid
          LEFT JOIN process p ON p.upid = t.upid
@@ -223,7 +334,10 @@ fn detect_anrs_and_main_thread_stalls(
         let io_wait: i32 = r.get(3)?;
         let tname: String = r.get(4)?;
         let tid: i32 = r.get(5)?;
-        let pkg: String = r.get::<_, Option<String>>(7)?.unwrap_or_default();
+        let raw_pname: String = r.get::<_, Option<String>>(7)?.unwrap_or_default();
+        let upid: Option<i64> = r.get::<_, Option<i64>>(8)?.filter(|&u| u > 0);
+        let pkg_only: String = r.get::<_, Option<String>>(9)?.unwrap_or_default();
+        let pkg = if !pkg_only.is_empty() { pkg_only } else { raw_pname };
         let ms = dur as f64 / 1_000_000.0;
 
         let severity = if dur >= 5_000_000_000 {
@@ -266,6 +380,8 @@ fn detect_anrs_and_main_thread_stalls(
             thread_name: tname,
             tid,
             slice_id: None,
+            upid,
+            package_name: pkg.clone(),
             evidence_summary: format!("Process '{pkg}' main thread stayed in '{state}' (io_wait={io_wait}) for {ms:.2} ms."),
             root_cause: cause_label.to_string(),
             improvement_action: match cause_label {
@@ -280,9 +396,11 @@ fn detect_anrs_and_main_thread_stalls(
     let sf = scope.slice_filter("s");
     let sf_extra = if sf.is_empty() { String::new() } else { format!("AND {sf}") };
     let slice_sql = format!(
-        "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0)
+        "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0),
+                COALESCE(s.upid, t.upid), COALESCE(NULLIF(p.package_name, ''), p.name, '')
          FROM slice s
          LEFT JOIN thread t ON t.utid = s.utid
+         LEFT JOIN process p ON p.upid = COALESCE(s.upid, t.upid)
          WHERE (s.name LIKE '%Choreographer#doFrame%' OR s.name LIKE '%monitor contention%' OR s.name LIKE '%MessageQueue%')
            AND s.dur >= 16600000 {sf_extra}
          ORDER BY s.dur DESC LIMIT 40"
@@ -296,6 +414,8 @@ fn detect_anrs_and_main_thread_stalls(
         let name: String = r.get(3)?;
         let tname: String = r.get(4)?;
         let tid: i32 = r.get(5)?;
+        let upid: Option<i64> = r.get::<_, Option<i64>>(6)?.filter(|&u| u > 0);
+        let package_name: String = r.get(7)?;
         let ms = dur as f64 / 1_000_000.0;
         let is_lock = name.to_ascii_lowercase().contains("monitor contention");
         let severity = if dur >= 500_000_000 {
@@ -315,6 +435,8 @@ fn detect_anrs_and_main_thread_stalls(
             thread_name: tname,
             tid,
             slice_id: Some(sid),
+            upid,
+            package_name,
             evidence_summary: format!("Slice '{name}' ran for {ms:.2} ms."),
             root_cause: if is_lock {
                 "ART Monitor/Lock Contention blocked execution.".into()
@@ -338,13 +460,15 @@ fn detect_jank_compose_and_gpu(
     scope: AnalysisScope,
 ) -> EngineResult<Vec<BugFinding>> {
     let mut out = Vec::new();
-    let ff = scope.simple_filter("ts", "upid");
+    let ff = scope.simple_filter("f.ts", "f.upid");
     let ff_extra = if ff.is_empty() { String::new() } else { format!("AND {ff}") };
     let fsql = format!(
-        "SELECT ts, dur, layer_name, jank_label, present_type, pid, gpu_composition
-         FROM frame_timeline
-         WHERE is_expected = 0 AND jank_type != 0 {ff_extra}
-         ORDER BY dur DESC LIMIT 50"
+        "SELECT f.ts, f.dur, f.layer_name, f.jank_label, f.present_type, f.pid, f.gpu_composition,
+                f.upid, COALESCE(NULLIF(p.package_name, ''), p.name, '')
+         FROM frame_timeline f
+         LEFT JOIN process p ON p.upid = f.upid
+         WHERE f.is_expected = 0 AND f.jank_type != 0 {ff_extra}
+         ORDER BY f.dur DESC LIMIT 50"
     );
     let mut stmt = conn.prepare(&fsql)?;
     let mut rows = stmt.query([])?;
@@ -356,6 +480,8 @@ fn detect_jank_compose_and_gpu(
         let ptype: String = r.get(4)?;
         let pid: i32 = r.get(5)?;
         let gpu_comp: i32 = r.get(6)?;
+        let upid: Option<i64> = r.get::<_, Option<i64>>(7)?.filter(|&u| u > 0);
+        let package_name: String = r.get(8)?;
         let ms = dur as f64 / 1_000_000.0;
         let sev = if jank.contains("AppDeadlineMissed") && dur >= 33_000_000 {
             Severity::High
@@ -374,6 +500,8 @@ fn detect_jank_compose_and_gpu(
             thread_name: String::from("RenderThread/SF"),
             tid: pid,
             slice_id: None,
+            upid,
+            package_name,
             evidence_summary: format!("present_type={ptype}, jank={jank}, gpu_composition={gpu_comp}, duration={ms:.2} ms."),
             root_cause: format!("Frame missed target vsync deadline due to {jank}."),
             improvement_action: "Optimize Measure/Layout/Draw work, avoid unnecessary GPU readbacks/overdraw, and keep UI+RenderThread total < 8.3 ms (120 Hz) or < 16.6 ms (60 Hz).".into(),
@@ -384,9 +512,11 @@ fn detect_jank_compose_and_gpu(
     let sf = scope.slice_filter("s");
     let sf_extra = if sf.is_empty() { String::new() } else { format!("AND {sf}") };
     let sql = format!(
-        "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0)
+        "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0),
+                COALESCE(s.upid, t.upid), COALESCE(NULLIF(p.package_name, ''), p.name, '')
          FROM slice s
          LEFT JOIN thread t ON t.utid = s.utid
+         LEFT JOIN process p ON p.upid = COALESCE(s.upid, t.upid)
          WHERE (
             s.name LIKE '%Recompose%'
             OR s.name LIKE '%Compose:recompose%'
@@ -409,6 +539,8 @@ fn detect_jank_compose_and_gpu(
         let name: String = r.get(3)?;
         let tname: String = r.get(4)?;
         let tid: i32 = r.get(5)?;
+        let upid: Option<i64> = r.get::<_, Option<i64>>(6)?.filter(|&u| u > 0);
+        let package_name: String = r.get(7)?;
         let ms = dur as f64 / 1_000_000.0;
         let is_angle = name.contains("ANGLE") || name.contains("rx::");
         let is_compose = name.contains("Recompose") || name.contains("Compose:");
@@ -451,6 +583,8 @@ fn detect_jank_compose_and_gpu(
             thread_name: tname,
             tid,
             slice_id: Some(sid),
+            upid,
+            package_name,
             evidence_summary,
             root_cause: cause.into(),
             improvement_action: action.into(),
@@ -471,10 +605,12 @@ fn detect_binder_ipc_and_floods(
 
     let sql = format!(
         "SELECT b.ts, b.dur, b.server_pid, b.interface_name, t.name, t.tid,
-                COALESCE(sp.name, 'pid_' || b.server_pid)
+                COALESCE(sp.name, 'pid_' || b.server_pid),
+                b.client_upid, COALESCE(NULLIF(cp.package_name, ''), cp.name, '')
          FROM binder_txns b
          JOIN thread t ON t.utid = b.client_utid
          LEFT JOIN process sp ON sp.pid = b.server_pid
+         LEFT JOIN process cp ON cp.upid = b.client_upid
          WHERE t.is_main_thread = 1 AND b.is_reply = 0 AND b.dur >= 4000000 {extra}
          ORDER BY b.dur DESC LIMIT 50"
     );
@@ -488,6 +624,8 @@ fn detect_binder_ipc_and_floods(
         let tname: String = r.get(4)?;
         let tid: i32 = r.get(5)?;
         let sname: String = r.get(6)?;
+        let client_upid: Option<i64> = r.get::<_, Option<i64>>(7)?.filter(|&u| u > 0);
+        let package_name: String = r.get(8)?;
         let ms = dur as f64 / 1_000_000.0;
         let sev = if ms >= 50.0 {
             Severity::Critical
@@ -506,6 +644,8 @@ fn detect_binder_ipc_and_floods(
             thread_name: tname,
             tid,
             slice_id: None,
+            upid: client_upid,
+            package_name,
             evidence_summary: format!("Sync transaction {iface} -> server '{sname}' (pid {spid}) blocked UI thread for {ms:.2} ms."),
             root_cause: "Synchronous cross-process Binder IPC executed on main UI thread.".into(),
             improvement_action: "Cache repeated system service queries, move Binder calls onto a background dispatcher, or switch to async oneway callbacks.".into(),
@@ -515,10 +655,10 @@ fn detect_binder_ipc_and_floods(
     // Binder floods: > 100 calls per process in trace slice window.
     let f_extra = if bf.is_empty() { String::new() } else { format!("AND {bf}") };
     let flood_sql = format!(
-        "SELECT b.client_upid, COALESCE(p.name, ''), COUNT(*) AS cnt, MIN(b.ts), MAX(b.ts)
+        "SELECT b.client_upid, COALESCE(NULLIF(p.package_name, ''), p.name, ''), COUNT(*) AS cnt, MIN(b.ts), MAX(b.ts)
          FROM binder_txns b
          LEFT JOIN process p ON p.upid = b.client_upid
-         WHERE b.is_reply = 0 {f_extra}
+         WHERE b.is_reply = 0 AND COALESCE(b.client_upid, 0) > 0 {f_extra}
          GROUP BY b.client_upid
          HAVING cnt >= 150
          ORDER BY cnt DESC LIMIT 10"
@@ -526,6 +666,7 @@ fn detect_binder_ipc_and_floods(
     let mut fstmt = conn.prepare(&flood_sql)?;
     let mut frows = fstmt.query([])?;
     while let Some(r) = frows.next()? {
+        let client_upid: Option<i64> = r.get::<_, Option<i64>>(0)?.filter(|&u| u > 0);
         let pkg: String = r.get(1)?;
         let cnt: i64 = r.get(2)?;
         let t0: i64 = r.get(3)?;
@@ -543,6 +684,8 @@ fn detect_binder_ipc_and_floods(
                 thread_name: pkg.clone(),
                 tid: 0,
                 slice_id: None,
+                upid: client_upid,
+                package_name: pkg,
                 evidence_summary: format!("{cnt} outgoing Binder transactions over {span_s:.2} s ({rate:.1} tx/s)."),
                 root_cause: "Unbatched chatty IPC calls triggering kernel binder overhead and Android 17 anomaly risk.".into(),
                 improvement_action: "Batch IPC requests, memoize immutable IPC metadata, and debounce rapid state broadcasts.".into(),
@@ -563,9 +706,11 @@ fn detect_io_sqlite_and_locks(
     let extra = if sf.is_empty() { String::new() } else { format!("AND {sf}") };
 
     let sql = format!(
-        "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0), COALESCE(t.is_main_thread, 0)
+        "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0), COALESCE(t.is_main_thread, 0),
+                COALESCE(s.upid, t.upid), COALESCE(NULLIF(p.package_name, ''), p.name, '')
          FROM slice s
          LEFT JOIN thread t ON t.utid = s.utid
+         LEFT JOIN process p ON p.upid = COALESCE(s.upid, t.upid)
          WHERE (
             s.name LIKE '%SQLite%'
             OR s.name LIKE '%SharedPreferences%'
@@ -587,6 +732,8 @@ fn detect_io_sqlite_and_locks(
         let name: String = r.get(3)?;
         let tname: String = r.get(4)?;
         let tid: i32 = r.get(5)?;
+        let upid: Option<i64> = r.get::<_, Option<i64>>(7)?.filter(|&u| u > 0);
+        let package_name: String = r.get(8)?;
         let ms = dur as f64 / 1_000_000.0;
         let is_io = name.contains("SQLite") || name.contains("SharedPreferences") || name.contains("fs_");
         out.push(BugFinding {
@@ -599,6 +746,8 @@ fn detect_io_sqlite_and_locks(
             thread_name: tname,
             tid,
             slice_id: Some(sid),
+            upid,
+            package_name,
             evidence_summary: format!("Slice '{name}' executed on latency-critical thread for {ms:.2} ms."),
             root_cause: if is_io {
                 "Synchronous disk/database/preferences access on UI or RenderThread.".into()
@@ -627,12 +776,12 @@ fn detect_memory_leaks_and_gc(
         None => String::new(),
     };
     let msql = format!(
-        "SELECT tr.id, tr.name, tr.upid, COALESCE(p.name, ''),
+        "SELECT tr.id, tr.name, tr.upid, COALESCE(NULLIF(p.package_name, ''), p.name, ''),
                 MIN(c.value), MAX(c.value), MIN(c.ts), MAX(c.ts), COUNT(*)
          FROM counter c
          JOIN track tr ON tr.id = c.track_id
          LEFT JOIN process p ON p.upid = tr.upid
-         WHERE (tr.name LIKE 'mem.rss%' OR tr.name LIKE '%Heap%') {uf}
+         WHERE (tr.name LIKE 'mem.rss%' OR tr.name LIKE '%Heap%') AND COALESCE(tr.upid, 0) > 0 {uf}
          GROUP BY tr.id
          HAVING COUNT(*) >= 3"
     );
@@ -640,6 +789,7 @@ fn detect_memory_leaks_and_gc(
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let metric: String = r.get(1)?;
+        let upid: Option<i64> = r.get::<_, Option<i64>>(2)?.filter(|&u| u > 0);
         let pkg: String = r.get(3)?;
         let min_v: f64 = r.get(4)?;
         let max_v: f64 = r.get(5)?;
@@ -659,6 +809,8 @@ fn detect_memory_leaks_and_gc(
                 thread_name: pkg.clone(),
                 tid: 0,
                 slice_id: None,
+                upid,
+                package_name: pkg.clone(),
                 evidence_summary: format!("{metric} climbed from {:.1} MB to {max_mb:.1} MB (+{delta_mb:.1} MB) without reclamation.", min_v / (1024.0 * 1024.0)),
                 root_cause: "Possible retained reference leak, unbounded cache, or large bitmap/buffer allocation without eviction.".into(),
                 improvement_action: "Capture a heap graph, inspect dominator classes, release bitmaps/listeners in Lifecycle onStop/onDestroy, and bound LRU caches.".into(),
@@ -673,9 +825,11 @@ fn detect_memory_leaks_and_gc(
                 title: format!("Android 17 Memory-Limit Risk: '{pkg}' RSS {max_mb:.0} MB"),
                 ts_ns: t1,
                 dur_ns: 0,
-                thread_name: pkg,
+                thread_name: pkg.clone(),
                 tid: 0,
                 slice_id: None,
+                upid,
+                package_name: pkg,
                 evidence_summary: format!(
                     "Peak {metric} ({max_mb:.0} MB) approaches device safe threshold ({:.0} MB).",
                     scope.warning_rss_bytes as f64 / (1024.0 * 1024.0)
@@ -690,9 +844,11 @@ fn detect_memory_leaks_and_gc(
     let sf = scope.slice_filter("s");
     let sf_extra = if sf.is_empty() { String::new() } else { format!("AND {sf}") };
     let gc_sql = format!(
-        "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0)
+        "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0),
+                COALESCE(s.upid, t.upid), COALESCE(NULLIF(p.package_name, ''), p.name, '')
          FROM slice s
          LEFT JOIN thread t ON t.utid = s.utid
+         LEFT JOIN process p ON p.upid = COALESCE(s.upid, t.upid)
          WHERE (s.name LIKE '%GC%' OR s.name LIKE '%HeapTaskDaemon%' OR s.name LIKE '%ConcurrentCopying%')
            AND s.dur >= 10000000 {sf_extra}
          ORDER BY s.dur DESC LIMIT 30"
@@ -706,6 +862,8 @@ fn detect_memory_leaks_and_gc(
         let name: String = r.get(3)?;
         let tname: String = r.get(4)?;
         let tid: i32 = r.get(5)?;
+        let upid: Option<i64> = r.get::<_, Option<i64>>(6)?.filter(|&u| u > 0);
+        let package_name: String = r.get(7)?;
         let ms = dur as f64 / 1_000_000.0;
         out.push(BugFinding {
             id: String::new(),
@@ -717,6 +875,8 @@ fn detect_memory_leaks_and_gc(
             thread_name: tname,
             tid,
             slice_id: Some(sid),
+            upid,
+            package_name,
             evidence_summary: format!("GC slice '{name}' ran for {ms:.2} ms."),
             root_cause: "High allocation rate triggering garbage collection cycles during active execution.".into(),
             improvement_action: "Reuse objects/buffers in hot loops, eliminate boxing/temporary String allocations per frame, and verify R8 optimizes dead wrappers.".into(),
@@ -725,14 +885,16 @@ fn detect_memory_leaks_and_gc(
 
     // Top retained ART Heap dominator classes if heap graph is present.
     let h_extra = match scope.upid {
-        Some(u) => format!("WHERE upid = {u}"),
-        None => String::new(),
+        Some(u) => format!("WHERE h.upid = {u}"),
+        None => String::from("WHERE COALESCE(h.upid, 0) > 0"),
     };
     let hsql = format!(
-        "SELECT class_name, COUNT(*) AS objs, SUM(self_size) AS total_bytes
-         FROM heap_graph_object
+        "SELECT h.class_name, COUNT(*) AS objs, SUM(h.self_size) AS total_bytes,
+                h.upid, COALESCE(NULLIF(p.package_name, ''), p.name, '')
+         FROM heap_graph_object h
+         LEFT JOIN process p ON p.upid = h.upid
          {h_extra}
-         GROUP BY class_name
+         GROUP BY h.upid, h.class_name
          HAVING total_bytes >= 1048576
          ORDER BY total_bytes DESC LIMIT 10"
     );
@@ -742,6 +904,8 @@ fn detect_memory_leaks_and_gc(
         let cname: String = r.get(0)?;
         let objs: i64 = r.get(1)?;
         let bytes: i64 = r.get(2)?;
+        let upid: Option<i64> = r.get::<_, Option<i64>>(3)?.filter(|&u| u > 0);
+        let package_name: String = r.get(4)?;
         let mb = bytes as f64 / (1024.0 * 1024.0);
         out.push(BugFinding {
             id: String::new(),
@@ -753,6 +917,8 @@ fn detect_memory_leaks_and_gc(
             thread_name: String::from("ART Heap"),
             tid: 0,
             slice_id: None,
+            upid,
+            package_name,
             evidence_summary: format!("{objs} live instances retaining {mb:.2} MB self size."),
             root_cause: "Dominant class occupying significant heap budget.".into(),
             improvement_action: "Inspect shortest GC root path in Flamegraph (heap_dominator mode) and ensure static/singleton caches drop unused references.".into(),
@@ -771,9 +937,11 @@ fn detect_startup_bottlenecks(
     let sf = scope.slice_filter("s");
     let extra = if sf.is_empty() { String::new() } else { format!("AND {sf}") };
     let sql = format!(
-        "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0)
+        "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0),
+                COALESCE(s.upid, t.upid), COALESCE(NULLIF(p.package_name, ''), p.name, '')
          FROM slice s
          LEFT JOIN thread t ON t.utid = s.utid
+         LEFT JOIN process p ON p.upid = COALESCE(s.upid, t.upid)
          WHERE (
             s.name LIKE '%bindApplication%'
             OR s.name LIKE '%ContentProvider%'
@@ -795,6 +963,8 @@ fn detect_startup_bottlenecks(
         let name: String = r.get(3)?;
         let tname: String = r.get(4)?;
         let tid: i32 = r.get(5)?;
+        let upid: Option<i64> = r.get::<_, Option<i64>>(6)?.filter(|&u| u > 0);
+        let package_name: String = r.get(7)?;
         let ms = dur as f64 / 1_000_000.0;
         let is_jit_or_class = name.contains("JIT") || name.contains("VerifyClass") || name.contains("ClassInit");
         out.push(BugFinding {
@@ -807,6 +977,8 @@ fn detect_startup_bottlenecks(
             thread_name: tname,
             tid,
             slice_id: Some(sid),
+            upid,
+            package_name,
             evidence_summary: format!("Startup-critical slice '{name}' took {ms:.2} ms."),
             root_cause: if is_jit_or_class {
                 "Cold interpreter/JIT class verification overhead during launch.".into()
@@ -829,7 +1001,7 @@ fn detect_logcat_crashes_and_spam(
     scope: AnalysisScope,
 ) -> EngineResult<Vec<BugFinding>> {
     let mut out = Vec::new();
-    let lf = scope.simple_filter("ts", "upid");
+    let lf = scope.simple_filter("l.ts", "l.upid");
     let extra = if lf.is_empty() { String::new() } else { format!("WHERE {lf}") };
 
     let patterns: &[(&str, Severity, &str, &str)] = &[
@@ -846,11 +1018,14 @@ fn detect_logcat_crashes_and_spam(
     ];
 
     let sql = format!(
-        "SELECT ts, tid, tag, msg FROM android_logs {extra} ORDER BY ts ASC LIMIT 20000"
+        "SELECT l.ts, l.tid, l.tag, l.msg, l.upid, COALESCE(NULLIF(p.package_name, ''), p.name, '')
+         FROM android_logs l
+         LEFT JOIN process p ON p.upid = l.upid
+         {extra} ORDER BY l.ts ASC LIMIT 20000"
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query([])?;
-    let mut tag_buckets: AHashMap<(String, i64), (usize, i64, i32)> = AHashMap::new();
+    let mut tag_buckets: AHashMap<(String, i64), (usize, i64, i32, Option<i64>, String)> = AHashMap::new();
     let mut matched_hits = 0usize;
 
     while let Some(r) = rows.next()? {
@@ -858,9 +1033,13 @@ fn detect_logcat_crashes_and_spam(
         let tid: i32 = r.get(1)?;
         let tag: String = r.get(2)?;
         let msg: String = r.get(3)?;
+        let upid: Option<i64> = r.get::<_, Option<i64>>(4)?.filter(|&u| u > 0);
+        let package_name: String = r.get(5)?;
 
         let sec_bucket = ts / 1_000_000_000;
-        let b = tag_buckets.entry((tag.clone(), sec_bucket)).or_insert((0, ts, tid));
+        let b = tag_buckets
+            .entry((tag.clone(), sec_bucket))
+            .or_insert_with(|| (0, ts, tid, upid, package_name.clone()));
         b.0 += 1;
 
         if matched_hits < 60 {
@@ -877,6 +1056,8 @@ fn detect_logcat_crashes_and_spam(
                         thread_name: tag.clone(),
                         tid,
                         slice_id: None,
+                        upid,
+                        package_name: package_name.clone(),
                         evidence_summary: msg.chars().take(240).collect(),
                         root_cause: format!("Embedded logcat matched '{needle}'."),
                         improvement_action: action.into(),
@@ -887,7 +1068,7 @@ fn detect_logcat_crashes_and_spam(
         }
     }
 
-    for ((tag, _sec), (cnt, ts, tid)) in tag_buckets {
+    for ((tag, _sec), (cnt, ts, tid, upid, package_name)) in tag_buckets {
         if cnt > 50 {
             out.push(BugFinding {
                 id: String::new(),
@@ -899,6 +1080,8 @@ fn detect_logcat_crashes_and_spam(
                 thread_name: tag,
                 tid,
                 slice_id: None,
+                upid,
+                package_name,
                 evidence_summary: format!("Tag emitted {cnt} log entries in a single second (threshold: 50 msg/s)."),
                 root_cause: "Excessive logging inside a hot frame/network/sensor loop causing CPU & allocation churn.".into(),
                 improvement_action: "Rate-limit or strip verbose/debug log calls in release builds via R8 `-assumenosideeffects`.".into(),
@@ -924,9 +1107,10 @@ fn detect_cpu_thermal_and_overhead(
 
     // Long Runnable delays indicating CPU saturation / starvation.
     let rsql = format!(
-        "SELECT ts.ts, ts.dur, t.name, t.tid
+        "SELECT ts.ts, ts.dur, t.name, t.tid, t.upid, COALESCE(NULLIF(p.package_name, ''), p.name, '')
          FROM thread_state ts
          JOIN thread t ON t.utid = ts.utid
+         LEFT JOIN process p ON p.upid = t.upid
          WHERE ts.state = 'R' AND ts.dur >= 10000000 {extra}
          ORDER BY ts.dur DESC LIMIT 25"
     );
@@ -937,6 +1121,8 @@ fn detect_cpu_thermal_and_overhead(
         let dur: i64 = r.get(1)?;
         let tname: String = r.get(2)?;
         let tid: i32 = r.get(3)?;
+        let upid: Option<i64> = r.get::<_, Option<i64>>(4)?.filter(|&u| u > 0);
+        let package_name: String = r.get(5)?;
         let ms = dur as f64 / 1_000_000.0;
         out.push(BugFinding {
             id: String::new(),
@@ -948,6 +1134,8 @@ fn detect_cpu_thermal_and_overhead(
             thread_name: tname,
             tid,
             slice_id: None,
+            upid,
+            package_name,
             evidence_summary: format!("Thread stayed runnable (waiting for a CPU core) for {ms:.2} ms."),
             root_cause: "All eligible CPU cores saturated or thermal throttling reduced capacity.".into(),
             improvement_action: "Bound thread pool concurrency to Runtime.availableProcessors(), avoid busy loops, and adopt ADPF performance hint sessions.".into(),
@@ -980,19 +1168,21 @@ fn detect_cpu_thermal_and_overhead(
             thread_name: name,
             tid: 0,
             slice_id: None,
+            upid: None,
+            package_name: String::new(),
             evidence_summary: format!("Frequency ranged from {min_f:.0} kHz to {max_f:.0} kHz."),
             root_cause: "Possible DVFS idle scaling or thermal throttling during sustained load.".into(),
             improvement_action: "Monitor AThermalManager headroom and shed background rendering/analysis work when thermal headroom tightens.".into(),
         });
     }
 
-    // Excessive thread churn detection.
+    // Excessive thread churn detection (excluding synthetic unmapped upid = 0).
     let thr_extra = match scope.upid {
-        Some(u) => format!("WHERE p.upid = {u}"),
-        None => String::new(),
+        Some(u) => format!("WHERE p.upid = {u} AND p.upid > 0"),
+        None => String::from("WHERE p.upid > 0"),
     };
     let churn_sql = format!(
-        "SELECT p.name, COUNT(t.utid) AS tcnt
+        "SELECT p.upid, COALESCE(NULLIF(p.package_name, ''), p.name, ''), COUNT(t.utid) AS tcnt
          FROM process p
          JOIN thread t ON t.upid = p.upid
          {thr_extra}
@@ -1003,8 +1193,9 @@ fn detect_cpu_thermal_and_overhead(
     let mut cstmt = conn.prepare(&churn_sql)?;
     let mut crows = cstmt.query([])?;
     while let Some(r) = crows.next()? {
-        let pkg: String = r.get(0)?;
-        let tcnt: i64 = r.get(1)?;
+        let upid: Option<i64> = r.get::<_, Option<i64>>(0)?.filter(|&u| u > 0);
+        let pkg: String = r.get(1)?;
+        let tcnt: i64 = r.get(2)?;
         out.push(BugFinding {
             id: String::new(),
             severity: if tcnt >= 200 { Severity::High } else { Severity::Medium },
@@ -1012,15 +1203,16 @@ fn detect_cpu_thermal_and_overhead(
             title: format!("High thread count in '{pkg}' ({tcnt} threads)"),
             ts_ns: 0,
             dur_ns: 0,
-            thread_name: pkg,
+            thread_name: pkg.clone(),
             tid: 0,
             slice_id: None,
+            upid,
+            package_name: pkg,
             evidence_summary: format!("Process spawned {tcnt} unique threads during the trace."),
             root_cause: "Unbounded executor/thread creation increasing scheduler overhead and stack memory.".into(),
             improvement_action: "Share structured Kotlin Coroutine dispatchers or bounded rayon/tokio pools instead of spawning raw threads.".into(),
         });
     }
 
-    let _ = params![];
     Ok(out)
 }

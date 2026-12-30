@@ -9,6 +9,8 @@ import java.nio.ByteBuffer
  *
  * Negotiates Vulkan 1.4 -> 1.3 -> 1.1 dynamically via `dlopen("libvulkan.so")` with zero
  * OpenGL ES or EGL dependencies. Protected from R8 repackaging by `@Keep` and `proguard-rules.pro`.
+ *
+ * Every method matches its exact singleton symbol in `app/src/main/cpp/jni_renderer_bridge.cpp`.
  */
 @Keep
 object NativeRendererBridge {
@@ -45,6 +47,12 @@ object NativeRendererBridge {
     external fun nativeUploadViewportBuffer(directBuffer: ByteBuffer, byteLength: Int): Boolean
 
     external fun nativeSetViewMode(mode: Int)
+
+    /**
+     * Locks/unlocks touch pan, pinch-zoom, fling inertia, and area selection while typing in
+     * the Timeline search bar or a modal picker sheet. Matches C++20 `nativeSetInputLocked`.
+     */
+    external fun nativeSetInputLocked(locked: Boolean)
 
     external fun nativeOnScroll(dxPx: Float, dyPx: Float)
 

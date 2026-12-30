@@ -19,6 +19,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 // Precision telemetry obsidian-slate palette matching the Vulkan timeline canvas.
+// All surface/container tokens are 100% opaque (0xFF alpha) so bars and sheets render flat
+// with crisp separation and zero HWUI alpha-blend shader churn on Adreno GPUs.
 private val DarkColorScheme = darkColorScheme(
     primary = Color(0xFF22D3EE),
     onPrimary = Color(0xFF062028),
@@ -45,8 +47,10 @@ private val DarkColorScheme = darkColorScheme(
     surfaceContainer = Color(0xFF131D2E),
     surfaceContainerHigh = Color(0xFF19263B),
     surfaceContainerHighest = Color(0xFF22314A),
+    surfaceTint = Color.Transparent,
     outline = Color(0xFF334155),
     outlineVariant = Color(0xFF1E293B),
+    scrim = Color(0x99000000),
 )
 
 private val LightColorScheme = lightColorScheme(
@@ -64,11 +68,15 @@ private val LightColorScheme = lightColorScheme(
     onSurface = Color(0xFF0F172A),
     surfaceVariant = Color(0xFFE2E8F0),
     onSurfaceVariant = Color(0xFF475569),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
     surfaceContainerLow = Color(0xFFF1F5F9),
     surfaceContainer = Color(0xFFEAF0F6),
     surfaceContainerHigh = Color(0xFFE2E8F0),
+    surfaceContainerHighest = Color(0xFFD5DFEC),
+    surfaceTint = Color.Transparent,
     outline = Color(0xFF94A3B8),
     outlineVariant = Color(0xFFCBD5E1),
+    scrim = Color(0x99000000),
 )
 
 val PtTypography = Typography(
@@ -96,6 +104,7 @@ object PtSemanticColors {
     val Medium = Color(0xFFF59E0B)
     val Low = Color(0xFF38BDF8)
     val Healthy = Color(0xFF10B981)
+    val ModalScrim = Color(0x99000000)
 }
 
 @Composable

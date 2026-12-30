@@ -5,6 +5,8 @@
 #include "simd_culler.hpp"
 #include "viewport_protocol.hpp"
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
@@ -75,10 +77,18 @@ class TimelineController {
 public:
     TimelineController();
 
+    /// Updates logical viewport dimensions and density.
+    /// Horizontal `[viewStartNs, viewEndNs]` is strictly invariant across surface resizes
+    /// (e.g., opening the IME keyboard or bottom sheets).
     void set_viewport_size(float width_px, float height_px, float density) noexcept;
     void set_view_mode(std::int32_t mode) noexcept;
     void set_selected_item(std::int32_t item_type, std::int64_t item_id) noexcept;
     void set_search_highlight_slice_id(std::int64_t slice_id) noexcept;
+
+    /// Locks/unlocks touch pan, pinch-zoom, fling inertia, and area-select drag events
+    /// (e.g., while typing in the Timeline search bar). Cancels active fling/drag on lock.
+    void set_input_locked(bool locked) noexcept;
+    [[nodiscard]] bool is_input_locked() const noexcept;
 
     /// Copies & validates a binary viewport packet emitted by Rust `viewport_bridge.rs`.
     bool upload_viewport_buffer(const void* data, std::size_t byte_len);
@@ -127,10 +137,13 @@ public:
     [[nodiscard]] std::int32_t view_mode() const noexcept;
     [[nodiscard]] std::uint32_t track_count() const noexcept;
     [[nodiscard]] std::uint32_t slice_count() const noexcept;
+    [[nodiscard]] std::uint32_t flame_count() const noexcept;
     [[nodiscard]] bool consume_dirty() noexcept;
     void mark_dirty() noexcept;
 
 private:
+    static constexpr std::size_t kMaxSchedCpuRows = 8u;
+
     struct TrackLayout {
         std::uint32_t track_index = 0;
         std::int64_t track_id = 0;
@@ -141,7 +154,13 @@ private:
     };
 
     void rebuild_layout_locked();
+    void clamp_horizontal_view_locked() noexcept;
+    void clamp_vertical_scroll_locked() noexcept;
     void clamp_view_locked() noexcept;
+    [[nodiscard]] bool is_flamegraph_buffer_locked() const noexcept;
+    [[nodiscard]] bool is_flamegraph_active_locked() const noexcept;
+    [[nodiscard]] float compute_sched_strip_height_locked() const noexcept;
+    [[nodiscard]] int sched_row_for_cpu_locked(std::int32_t cpu) const noexcept;
     float time_to_x_locked(std::int64_t ts_ns) const noexcept;
     std::int64_t x_to_time_locked(float x_px) const noexcept;
     void emit_text(
@@ -173,10 +192,17 @@ private:
     float density_ = 2.75f;
     float header_w_ = 180.0f;
     float ruler_h_ = 56.0f;
-    float jank_strip_h_ = 22.0f;
+    float jank_strip_h_ = 49.5f;
+    float sched_strip_h_ = 0.0f;
     float total_content_h_ = 0.0f;
+    float flame_content_h_ = 0.0f;
+
+    std::uint32_t sched_cpu_rows_ = 0u;
+    std::array<std::int32_t, kMaxSchedCpuRows> sched_cpu_ids_{};
 
     std::int32_t view_mode_ = proto::kViewModeTimeline;
+    bool buffer_is_flamegraph_only_ = false;
+    bool has_timeline_bounds_ = false;
     std::int64_t trace_start_ns_ = 0;
     std::int64_t trace_end_ns_ = 1'000'000'000LL;
     std::int64_t view_start_ns_ = 0;
@@ -189,6 +215,9 @@ private:
     std::int64_t cache_end_ns_ = 0;
     std::int64_t cache_ref_span_ns_ = 1'000'000'000LL;
     float cache_scroll_y_ = 0.0f;
+
+    // Input lock flag (e.g., active search keyboard focus).
+    std::atomic<bool> input_locked_{ false };
 
     // Fling inertia state.
     float vel_x_px_s_ = 0.0f;

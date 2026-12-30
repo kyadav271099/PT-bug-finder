@@ -18,18 +18,20 @@ import com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge
  * Pure Vulkan `SurfaceView` wrapper bound strictly to `NativeRendererBridge`.
  * Zero OpenGL ES / EGL surface calls; all gesture handling forwards straight to C++20 physics.
  *
- * Uses `rememberUpdatedState` so callbacks remain fresh across recompositions without tearing
- * down the underlying `SurfaceView`, and invokes `onSurfaceReady` immediately on `surfaceCreated`
- * / `surfaceChanged` so returning from SAF or switching tabs renders the active trace on frame 1.
+ * Guards touch forwarding when [inputLocked] is true (e.g., while typing in the Timeline search
+ * bar or browsing the modal Android App Picker) and ignores degenerate `<= 1px` surface resizes
+ * so the timeline never shifts or zooms during transient window transitions.
  */
 @SuppressLint("ClickableViewAccessibility")
 @Composable
 fun VulkanTimelineSurfaceView(
     modifier: Modifier = Modifier,
+    inputLocked: Boolean = false,
     onSurfaceReady: () -> Unit = {},
     onTapHitTest: (xPx: Float, yPx: Float) -> Unit = { _, _ -> },
     onViewportChanged: () -> Unit = {},
 ) {
+    val currentInputLocked by rememberUpdatedState(inputLocked)
     val currentOnSurfaceReady by rememberUpdatedState(onSurfaceReady)
     val currentOnTapHitTest by rememberUpdatedState(onTapHitTest)
     val currentOnViewportChanged by rememberUpdatedState(onViewportChanged)
@@ -52,15 +54,11 @@ fun VulkanTimelineSurfaceView(
                     }
 
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                        if (NativeRendererBridge.isLoaded) {
-                            val d = resources.displayMetrics.density.coerceIn(1f, 6f)
-                            NativeRendererBridge.nativeSurfaceChanged(
-                                width.coerceAtLeast(1),
-                                height.coerceAtLeast(1),
-                                d,
-                            )
-                            currentOnSurfaceReady()
-                        }
+                        if (!NativeRendererBridge.isLoaded) return
+                        if (width <= 1 || height <= 1) return
+                        val d = resources.displayMetrics.density.coerceIn(1f, 6f)
+                        NativeRendererBridge.nativeSurfaceChanged(width, height, d)
+                        currentOnSurfaceReady()
                     }
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -73,7 +71,7 @@ fun VulkanTimelineSurfaceView(
                 holder.addCallback(callback)
 
                 // If the Activity already owns an active valid surface when factory executes, attach now.
-                if (holder.surface != null && holder.surface.isValid && width > 0 && height > 0 && NativeRendererBridge.isLoaded) {
+                if (holder.surface != null && holder.surface.isValid && width > 1 && height > 1 && NativeRendererBridge.isLoaded) {
                     NativeRendererBridge.nativeSurfaceCreated(holder.surface, width, height)
                     NativeRendererBridge.nativeSurfaceChanged(width, height, uiDensity)
                     currentOnSurfaceReady()
@@ -84,11 +82,10 @@ fun VulkanTimelineSurfaceView(
                     context,
                     object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                         override fun onScale(detector: ScaleGestureDetector): Boolean {
-                            if (NativeRendererBridge.isLoaded) {
-                                NativeRendererBridge.nativeOnPinchZoom(detector.focusX, detector.scaleFactor)
-                                if (NativeRendererBridge.nativeNeedsViewportRefresh()) {
-                                    currentOnViewportChanged()
-                                }
+                            if (currentInputLocked || !NativeRendererBridge.isLoaded) return false
+                            NativeRendererBridge.nativeOnPinchZoom(detector.focusX, detector.scaleFactor)
+                            if (NativeRendererBridge.nativeNeedsViewportRefresh()) {
+                                currentOnViewportChanged()
                             }
                             return true
                         }
@@ -97,15 +94,16 @@ fun VulkanTimelineSurfaceView(
                 val gestureDetector = GestureDetector(
                     context,
                     object : GestureDetector.SimpleOnGestureListener() {
-                        override fun onDown(e: MotionEvent): Boolean = true
+                        override fun onDown(e: MotionEvent): Boolean = !currentInputLocked
 
                         override fun onSingleTapUp(e: MotionEvent): Boolean {
+                            if (currentInputLocked) return false
                             currentOnTapHitTest(e.x, e.y)
                             return true
                         }
 
                         override fun onLongPress(e: MotionEvent) {
-                            if (NativeRendererBridge.isLoaded) {
+                            if (!currentInputLocked && NativeRendererBridge.isLoaded) {
                                 areaSelectActive = true
                                 NativeRendererBridge.nativeAreaSelect(
                                     NativeRendererBridge.AREA_SELECT_START,
@@ -121,7 +119,7 @@ fun VulkanTimelineSurfaceView(
                             distanceX: Float,
                             distanceY: Float,
                         ): Boolean {
-                            if (!NativeRendererBridge.isLoaded) return false
+                            if (currentInputLocked || !NativeRendererBridge.isLoaded) return false
                             if (areaSelectActive) {
                                 NativeRendererBridge.nativeAreaSelect(
                                     NativeRendererBridge.AREA_SELECT_UPDATE,
@@ -143,7 +141,7 @@ fun VulkanTimelineSurfaceView(
                             velocityX: Float,
                             velocityY: Float,
                         ): Boolean {
-                            if (NativeRendererBridge.isLoaded && !areaSelectActive) {
+                            if (!currentInputLocked && NativeRendererBridge.isLoaded && !areaSelectActive) {
                                 NativeRendererBridge.nativeOnFling(velocityX, velocityY)
                                 if (NativeRendererBridge.nativeNeedsViewportRefresh()) {
                                     currentOnViewportChanged()
@@ -155,6 +153,19 @@ fun VulkanTimelineSurfaceView(
                 )
 
                 setOnTouchListener { _, event ->
+                    if (currentInputLocked) {
+                        if (areaSelectActive) {
+                            areaSelectActive = false
+                            if (NativeRendererBridge.isLoaded) {
+                                NativeRendererBridge.nativeAreaSelect(
+                                    NativeRendererBridge.AREA_SELECT_CLEAR,
+                                    event.x,
+                                    event.y,
+                                )
+                            }
+                        }
+                        return@setOnTouchListener false
+                    }
                     scaleDetector.onTouchEvent(event)
                     if (!scaleDetector.isInProgress) {
                         gestureDetector.onTouchEvent(event)
@@ -173,8 +184,19 @@ fun VulkanTimelineSurfaceView(
                 }
             }
         },
+        update = { view ->
+            if (NativeRendererBridge.isLoaded) {
+                NativeRendererBridge.nativeSetInputLocked(currentInputLocked)
+            }
+            if (currentInputLocked) {
+                view.isEnabled = false
+            } else {
+                view.isEnabled = true
+            }
+        },
         onRelease = { view ->
             if (NativeRendererBridge.isLoaded) {
+                NativeRendererBridge.nativeSetInputLocked(false)
                 NativeRendererBridge.nativeSurfaceDestroyed()
             }
             (view.tag as? SurfaceHolder.Callback)?.let { cb ->

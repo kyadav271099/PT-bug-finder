@@ -83,7 +83,7 @@ public:
     /// Thread-safe, mutex-serialized double-buffered staging upload into `controller`.
     /// Supports packets up to `ptbf::proto::kMaxViewportBufferBytes` (8 MiB), logs exact
     /// rejection reasons on invalid buffers, and rate-limits info logs to <= 1 per 3.0 s
-    /// (except first upload or significant track-count change).
+    /// (except first upload or Timeline <-> Flamegraph mode switch).
     bool submit_viewport_buffer(
         const void* data,
         std::size_t byte_len,
@@ -137,8 +137,7 @@ private:
     std::size_t staging_index_ = 0;
     std::chrono::steady_clock::time_point last_upload_log_time_{};
     bool has_logged_upload_ = false;
-    std::uint32_t last_logged_track_count_ = 0;
-    std::uint32_t last_logged_slice_count_ = 0;
+    bool last_logged_flame_mode_ = false;
 };
 
 } // namespace ptbf::vk

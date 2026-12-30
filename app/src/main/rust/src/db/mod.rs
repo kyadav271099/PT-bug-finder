@@ -1,5 +1,6 @@
-//! High-throughput bulk SQLite + deferred R-Tree PerfettoSQL storage engine
-//! with Android App Package resolution, strict track deduplication, and bounded 16 MiB cache.
+//! High-throughput bulk SQLite PerfettoSQL storage engine with covering B-Tree
+//! indexing, cluster-anchored trace bounds, counter coalescing, synthetic unmapped
+//! process handling (upid = 0), Android App Package resolution, and bounded 16 MiB cache.
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +19,10 @@ use crate::models::{
 
 const BULK_TX_COMMIT_ROWS: usize = 50_000;
 const ANDROID_APP_UID_MOD: u64 = 100_000;
+const DAY_NS: i64 = 86_400_000_000_000;
+const DEFAULT_MAX_SLICE_DUR_NS: i64 = 60_000_000_000;
+const MAX_SLICE_LOOKBACK_CAP_NS: i64 = 3_600_000_000_000;
+const TS_SAMPLE_CAP: usize = 4_096;
 
 pub struct TraceDatabase {
     pub conn: Connection,
@@ -39,7 +44,7 @@ impl TraceDatabase {
         let conn = Connection::open(&db_path)?;
         let sql_page = budget.page_size.clamp(512, 65536);
         // Fast bulk-ingest mode with strictly bounded 16 MiB page cache for Android 17 safety.
-        // Switched back to WAL + NORMAL once indexes and slice_rtree are built in `finalize_with_meta`.
+        // Switched back to WAL + NORMAL once covering B-Tree indexes are built in `finalize_with_meta`.
         let pragmas = format!(
             "PRAGMA page_size = {sql_page};
              PRAGMA journal_mode = OFF;
@@ -83,6 +88,17 @@ impl TraceDatabase {
 
     pub fn begin_ingest(&mut self, budget: RuntimeMemoryBudget) -> EngineResult<IngestSink<'_>> {
         self.conn.execute_batch("BEGIN;")?;
+        let unmapped = ProcessRecord {
+            upid: 0,
+            pid: 0,
+            ppid: 0,
+            uid: 0,
+            name: String::from("Kernel / Unmapped"),
+            cmdline: String::new(),
+            package_name: String::new(),
+            is_android_app: false,
+            is_debuggable: false,
+        };
         Ok(IngestSink {
             db: self,
             budget,
@@ -97,7 +113,10 @@ impl TraceDatabase {
             uid_to_package: AHashMap::new(),
             track_dedup_map: AHashMap::new(),
             track_idx_by_id: AHashMap::new(),
-            processes: Vec::new(),
+            relinked_utid_upid: AHashMap::new(),
+            last_counter_by_track: AHashMap::new(),
+            counters_coalesced: 0,
+            processes: vec![unmapped],
             threads: Vec::new(),
             tracks: Vec::new(),
             slices: Vec::with_capacity(budget.batch_size),
@@ -114,6 +133,10 @@ impl TraceDatabase {
             samples: Vec::new(),
             min_ts: i64::MAX,
             max_ts: i64::MIN,
+            max_slice_dur: 0,
+            sched_slice_ts_samples: Vec::with_capacity(TS_SAMPLE_CAP),
+            sched_slice_ts_seen: 0,
+            sched_slice_ts_stride: 1,
             slices_flushed: 0,
             scheds_flushed: 0,
             rows_in_tx: 0,
@@ -191,12 +214,6 @@ fn init_schema(conn: &Connection) -> EngineResult<()> {
             utid INTEGER,
             upid INTEGER,
             self_dur INTEGER NOT NULL DEFAULT 0
-        );
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS slice_rtree USING rtree(
-            id,
-            ts_start,
-            ts_end
         );
 
         CREATE TABLE IF NOT EXISTS sched (
@@ -337,11 +354,8 @@ fn create_secondary_indexes(conn: &Connection) -> EngineResult<()> {
         CREATE INDEX IF NOT EXISTS idx_process_app ON process(is_android_app DESC, pid ASC);
         CREATE INDEX IF NOT EXISTS idx_thread_upid ON thread(upid);
         CREATE INDEX IF NOT EXISTS idx_track_upid_kind ON track(upid, track_type, id);
-        CREATE INDEX IF NOT EXISTS idx_slice_track_ts ON slice(track_id, ts);
-        CREATE INDEX IF NOT EXISTS idx_slice_utid_ts ON slice(utid, ts);
-        CREATE INDEX IF NOT EXISTS idx_slice_upid_dur ON slice(upid, dur DESC);
-        CREATE INDEX IF NOT EXISTS idx_slice_name ON slice(name);
-        CREATE INDEX IF NOT EXISTS idx_sched_cpu_ts ON sched(cpu, ts);
+        CREATE INDEX IF NOT EXISTS idx_slice_track_ts ON slice(track_id, ts, dur);
+        CREATE INDEX IF NOT EXISTS idx_sched_cpu_ts ON sched(cpu, ts, dur);
         CREATE INDEX IF NOT EXISTS idx_sched_utid_ts ON sched(utid, ts);
         CREATE INDEX IF NOT EXISTS idx_tstate_utid_ts ON thread_state(utid, ts);
         CREATE INDEX IF NOT EXISTS idx_counter_track_ts ON counter(track_id, ts);
@@ -395,6 +409,48 @@ pub fn register_custom_functions(
     Ok(())
 }
 
+/// Returns the recorded maximum slice duration (clamped for safe B-Tree lookback queries).
+pub fn query_max_slice_dur(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT value FROM trace_metadata WHERE key = 'max_slice_dur' LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|s| s.parse::<i64>().ok())
+    .unwrap_or(DEFAULT_MAX_SLICE_DUR_NS)
+    .clamp(1_000_000, MAX_SLICE_LOOKBACK_CAP_NS)
+}
+
+fn query_percentile_or_max_ts(conn: &Connection, table: &str) -> Option<i64> {
+    let cnt: i64 = conn
+        .query_row(&format!("SELECT COUNT(*) FROM {table} WHERE ts > 0"), [], |r| r.get(0))
+        .unwrap_or(0);
+    if cnt <= 0 {
+        return None;
+    }
+    if cnt >= 1_000 && cnt <= 250_000 {
+        let offset = (cnt / 1_000).max(1);
+        if let Ok(v) = conn.query_row(
+            &format!("SELECT ts FROM {table} WHERE ts > 0 ORDER BY ts DESC LIMIT 1 OFFSET {offset}"),
+            [],
+            |r| r.get::<_, i64>(0),
+        ) {
+            if v > 0 {
+                return Some(v);
+            }
+        }
+    }
+    conn.query_row(
+        &format!("SELECT MAX(ts) FROM {table} WHERE ts > 0"),
+        [],
+        |r| r.get::<_, Option<i64>>(0),
+    )
+    .ok()
+    .flatten()
+    .filter(|&v| v > 0)
+}
+
 fn query_bounds_with_floor(conn: &Connection, sqls: &[&str]) -> (i64, i64) {
     let mut min_ts = i64::MAX;
     let mut max_ts = i64::MIN;
@@ -425,40 +481,97 @@ fn query_bounds_with_floor(conn: &Connection, sqls: &[&str]) -> (i64, i64) {
     }
 }
 
-/// Queries accurate `(min_ts, max_ts)` ignoring `ts <= 1_000_000` (1 ms) epoch/metadata stubs
-/// so the timeline zooms directly onto the real trace span instead of `0..33 days`.
-pub fn query_table_bounds(conn: &Connection) -> (i64, i64) {
-    let primary_gt_1ms = [
-        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM slice WHERE ts > 1000000",
-        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM sched WHERE ts > 1000000",
-        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM frame_timeline WHERE ts > 1000000",
+/// Computes cluster-anchored `(min_ts, max_ts)`:
+/// 1. Anchors `anchor_max` from the 99.9th percentile (or `MAX(ts)`) of `sched` and `slice`.
+/// 2. Computes true `min_ts` as `MIN(ts)` across `sched`, `slice`, `frame_timeline`, `android_logs`
+///    within 24 hours (`86_400_000_000_000 ns`) of `anchor_max` — eliminating stray `~1 ms` stubs
+///    that previously stretched traces to 33.7 days.
+/// 3. For genuine low-uptime / synthetic traces where `anchor_max < 24h`, falls back to `ts > 0`.
+pub fn compute_cluster_anchored_bounds(
+    conn: &Connection,
+    sampled_anchor_max: Option<i64>,
+) -> (i64, i64) {
+    let mut anchor_max = sampled_anchor_max.filter(|&v| v > 0).unwrap_or(0);
+    if anchor_max <= 0 {
+        for table in ["sched", "slice"] {
+            if let Some(v) = query_percentile_or_max_ts(conn, table) {
+                if v > anchor_max {
+                    anchor_max = v;
+                }
+            }
+        }
+    }
+    if anchor_max <= 0 {
+        for table in ["frame_timeline", "android_logs", "thread_state", "counter", "binder_txns"] {
+            if let Some(v) = query_percentile_or_max_ts(conn, table) {
+                if v > anchor_max {
+                    anchor_max = v;
+                }
+            }
+        }
+    }
+    if anchor_max <= 0 {
+        return (0, 0);
+    }
+
+    let (floor, ceiling) = if anchor_max >= DAY_NS {
+        (
+            anchor_max.saturating_sub(DAY_NS),
+            anchor_max.saturating_add(60_000_000_000),
+        )
+    } else {
+        (1, anchor_max.saturating_add(60_000_000_000))
+    };
+
+    let primary_sqls = [
+        format!("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM sched WHERE ts >= {floor} AND ts <= {ceiling}"),
+        format!("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM slice WHERE ts >= {floor} AND ts <= {ceiling}"),
+        format!("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM frame_timeline WHERE ts >= {floor} AND ts <= {ceiling}"),
+        format!("SELECT MIN(ts), MAX(ts) FROM android_logs WHERE ts >= {floor} AND ts <= {ceiling}"),
     ];
-    let (p_lo, p_hi) = query_bounds_with_floor(conn, &primary_gt_1ms);
-    if p_hi > p_lo && p_lo > 0 {
+    let primary_refs: [&str; 4] = [
+        primary_sqls[0].as_str(),
+        primary_sqls[1].as_str(),
+        primary_sqls[2].as_str(),
+        primary_sqls[3].as_str(),
+    ];
+    let (p_lo, p_hi) = query_bounds_with_floor(conn, &primary_refs);
+    if p_hi >= p_lo && p_lo > 0 {
         return (p_lo, p_hi);
     }
 
-    let secondary_gt_1ms = [
-        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM thread_state WHERE ts > 1000000",
-        "SELECT MIN(ts), MAX(ts) FROM counter WHERE ts > 1000000",
-        "SELECT MIN(ts), MAX(ts) FROM android_logs WHERE ts > 1000000",
-        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM binder_txns WHERE ts > 1000000",
-        "SELECT MIN(ts), MAX(ts) FROM callstack_sample WHERE ts > 1000000",
+    let secondary_sqls = [
+        format!("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM thread_state WHERE ts >= {floor} AND ts <= {ceiling}"),
+        format!("SELECT MIN(ts), MAX(ts) FROM counter WHERE ts >= {floor} AND ts <= {ceiling}"),
+        format!("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM binder_txns WHERE ts >= {floor} AND ts <= {ceiling}"),
+        format!("SELECT MIN(ts), MAX(ts) FROM callstack_sample WHERE ts >= {floor} AND ts <= {ceiling}"),
     ];
-    let (s_lo, s_hi) = query_bounds_with_floor(conn, &secondary_gt_1ms);
-    if s_hi > s_lo && s_lo > 0 {
+    let secondary_refs: [&str; 4] = [
+        secondary_sqls[0].as_str(),
+        secondary_sqls[1].as_str(),
+        secondary_sqls[2].as_str(),
+        secondary_sqls[3].as_str(),
+    ];
+    let (s_lo, s_hi) = query_bounds_with_floor(conn, &secondary_refs);
+    if s_hi >= s_lo && s_lo > 0 {
         return (s_lo, s_hi);
     }
 
+    // Final safety fallback across positive timestamps.
     let any_positive = [
-        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM slice WHERE ts > 0",
         "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM sched WHERE ts > 0",
+        "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM slice WHERE ts > 0",
         "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM frame_timeline WHERE ts > 0",
+        "SELECT MIN(ts), MAX(ts) FROM android_logs WHERE ts > 0",
         "SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM thread_state WHERE ts > 0",
         "SELECT MIN(ts), MAX(ts) FROM counter WHERE ts > 0",
-        "SELECT MIN(ts), MAX(ts) FROM android_logs WHERE ts > 0",
     ];
     query_bounds_with_floor(conn, &any_positive)
+}
+
+/// Queries cluster-anchored `(min_ts, max_ts)` directly from SQLite tables.
+pub fn query_table_bounds(conn: &Connection) -> (i64, i64) {
+    compute_cluster_anchored_bounds(conn, None)
 }
 
 /// Fast subquery-based process overview sorted with Android apps FIRST, ordered by
@@ -529,8 +642,9 @@ pub fn list_processes_rich(
     }
 
     items.sort_by(|a, b| {
-        b.is_android_app
-            .cmp(&a.is_android_app)
+        (b.upid > 0)
+            .cmp(&(a.upid > 0))
+            .then_with(|| b.is_android_app.cmp(&a.is_android_app))
             .then_with(|| b.bug_count.cmp(&a.bug_count))
             .then_with(|| (b.slice_count + b.frame_count).cmp(&(a.slice_count + a.frame_count)))
             .then_with(|| a.pid.cmp(&b.pid))
@@ -616,6 +730,9 @@ pub struct IngestSink<'a> {
     uid_to_package: AHashMap<u64, PackageRecord>,
     track_dedup_map: AHashMap<(Option<i64>, Option<i64>, u8, String), i64>,
     track_idx_by_id: AHashMap<i64, usize>,
+    relinked_utid_upid: AHashMap<i64, i64>,
+    last_counter_by_track: AHashMap<i64, f64>,
+    pub counters_coalesced: u64,
     processes: Vec<ProcessRecord>,
     threads: Vec<ThreadRecord>,
     tracks: Vec<crate::models::TrackRecord>,
@@ -633,6 +750,10 @@ pub struct IngestSink<'a> {
     samples: Vec<CallstackSampleRecord>,
     pub min_ts: i64,
     pub max_ts: i64,
+    max_slice_dur: i64,
+    sched_slice_ts_samples: Vec<i64>,
+    sched_slice_ts_seen: u64,
+    sched_slice_ts_stride: u64,
     pub slices_flushed: u64,
     pub scheds_flushed: u64,
     rows_in_tx: usize,
@@ -651,6 +772,64 @@ impl<'a> IngestSink<'a> {
         if ts > self.max_ts {
             self.max_ts = ts;
         }
+    }
+
+    #[inline]
+    fn sample_sched_slice_ts(&mut self, ts: i64) {
+        if ts <= 0 {
+            return;
+        }
+        let idx = self.sched_slice_ts_seen;
+        self.sched_slice_ts_seen = self.sched_slice_ts_seen.saturating_add(1);
+        if idx % self.sched_slice_ts_stride != 0 {
+            return;
+        }
+        if self.sched_slice_ts_samples.len() >= TS_SAMPLE_CAP {
+            // Downsample by 2x in-place and double stride so memory stays strictly bounded (< 64 KB).
+            let mut keep = 0usize;
+            for i in (0..self.sched_slice_ts_samples.len()).step_by(2) {
+                self.sched_slice_ts_samples[keep] = self.sched_slice_ts_samples[i];
+                keep += 1;
+            }
+            self.sched_slice_ts_samples.truncate(keep);
+            self.sched_slice_ts_stride = self.sched_slice_ts_stride.saturating_mul(2);
+        }
+        self.sched_slice_ts_samples.push(ts);
+    }
+
+    fn compute_sampled_anchor_max(&mut self) -> Option<i64> {
+        if self.sched_slice_ts_samples.is_empty() {
+            return None;
+        }
+        self.sched_slice_ts_samples.sort_unstable();
+        let len = self.sched_slice_ts_samples.len();
+        let idx = if len >= 1_000 {
+            (((len - 1) as f64) * 0.999).round() as usize
+        } else {
+            len - 1
+        };
+        let v = self.sched_slice_ts_samples[idx.min(len - 1)];
+        if v > 0 {
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn proc_mut(&mut self, upid: i64) -> Option<&mut ProcessRecord> {
+        if upid <= 0 {
+            return None;
+        }
+        self.processes.get_mut(upid as usize)
+    }
+
+    #[inline]
+    fn proc_ref(&self, upid: i64) -> Option<&ProcessRecord> {
+        if upid < 0 {
+            return None;
+        }
+        self.processes.get(upid as usize)
     }
 
     #[inline]
@@ -716,12 +895,15 @@ impl<'a> IngestSink<'a> {
             .or_insert(rec);
     }
 
-    /// Ensures a process entry strictly from a kernel 15-byte `comm` name.
-    /// NEVER writes `comm` into `cmdline` and NEVER overwrites a full Android package name.
+    /// Ensures a process entry strictly from a kernel 15-byte `comm` name (for known TGIDs).
+    /// Returns synthetic `upid = 0` (`"Kernel / Unmapped"`) when `pid <= 0`.
     pub fn ensure_process_comm(&mut self, pid: i32, comm: &str) -> i64 {
+        if pid <= 0 {
+            return 0;
+        }
         let clean_comm = clean_proto_str(comm);
         if let Some(&upid) = self.pid_to_upid.get(&pid) {
-            if let Some(p) = self.processes.get_mut((upid - 1) as usize) {
+            if let Some(p) = self.proc_mut(upid) {
                 if is_placeholder_name(&p.name) && !clean_comm.is_empty() {
                     p.name = clean_comm.to_string();
                 }
@@ -751,6 +933,9 @@ impl<'a> IngestSink<'a> {
     }
 
     pub fn ensure_process(&mut self, pid: i32, name: &str, cmdline: &str) -> i64 {
+        if pid <= 0 {
+            return 0;
+        }
         let clean_name = clean_proto_str(name);
         let clean_cmd = clean_proto_str(cmdline);
         // Never treat a bare <= 15-byte non-package string copied as both `name` and `cmdline` as authoritative cmdline.
@@ -816,7 +1001,7 @@ impl<'a> IngestSink<'a> {
         if clean.is_empty() {
             return;
         }
-        if let Some(p) = self.processes.get_mut((upid - 1) as usize) {
+        if let Some(p) = self.proc_mut(upid) {
             if should_replace_process_name(&p.name, clean) {
                 p.name = clean.to_string();
             }
@@ -831,7 +1016,7 @@ impl<'a> IngestSink<'a> {
         if uid <= 0 {
             return;
         }
-        if let Some(p) = self.processes.get_mut((upid - 1) as usize) {
+        if let Some(p) = self.proc_mut(upid) {
             if p.uid <= 0 {
                 p.uid = uid;
                 if uid >= 10_000 {
@@ -851,7 +1036,7 @@ impl<'a> IngestSink<'a> {
     ) {
         let clean_name = clean_proto_str(name);
         let clean_cmd = clean_proto_str(cmdline);
-        let Some(p) = self.processes.get_mut((upid - 1) as usize) else {
+        let Some(p) = self.proc_mut(upid) else {
             return;
         };
         if ppid > 0 {
@@ -863,7 +1048,11 @@ impl<'a> IngestSink<'a> {
                 p.is_android_app = true;
             }
         }
-        if !clean_cmd.is_empty() && (p.cmdline.is_empty() || clean_cmd.len() >= p.cmdline.len() || clean_cmd.contains('.')) {
+        if !clean_cmd.is_empty()
+            && (p.cmdline.is_empty()
+                || clean_cmd.len() >= p.cmdline.len()
+                || clean_cmd.contains('.'))
+        {
             p.cmdline = clean_cmd.to_string();
         }
         let cmd_first = extract_package_from_cmdline(clean_cmd);
@@ -898,7 +1087,7 @@ impl<'a> IngestSink<'a> {
         let Some(pkg) = extract_package_from_layer(layer_name) else {
             return;
         };
-        if let Some(p) = self.processes.get_mut((upid - 1) as usize) {
+        if let Some(p) = self.proc_mut(upid) {
             if p.package_name.is_empty() {
                 p.package_name = pkg.to_string();
                 p.is_android_app = true;
@@ -909,32 +1098,83 @@ impl<'a> IngestSink<'a> {
         }
     }
 
+    /// Looks up or creates a thread WITHOUT inventing a fake `process` row when `tgid` is unknown.
+    /// Unmapped threads stay under synthetic `upid = 0` (`"Kernel / Unmapped"`) until `ProcessTree`
+    /// or `TrackDescriptor` links `tid -> pid`. Returns `(upid, utid)`.
+    pub fn ensure_thread_unmapped(&mut self, tid: i32, name: &str) -> (i64, i64) {
+        if tid <= 0 {
+            let utid = self.ensure_thread(0, 0, name);
+            return (0, utid);
+        }
+        if let Some(&utid) = self.tid_to_utid.get(&tid) {
+            let clean = clean_proto_str(name);
+            if !clean.is_empty() {
+                self.update_thread_name(utid, clean);
+            }
+            let upid = self
+                .threads
+                .get((utid - 1) as usize)
+                .map(|t| t.upid)
+                .unwrap_or(0);
+            return (upid, utid);
+        }
+        // Only link to a real process if ProcessTree / TrackDescriptor explicitly created `pid == tid`.
+        let upid = self.pid_to_upid.get(&tid).copied().unwrap_or(0);
+        let utid = self.ensure_thread(tid, upid, name);
+        (upid, utid)
+    }
+
     pub fn ensure_thread(&mut self, tid: i32, upid: i64, name: &str) -> i64 {
         let clean = clean_proto_str(name);
         if let Some(&utid) = self.tid_to_utid.get(&tid) {
             if !clean.is_empty() {
                 self.update_thread_name(utid, clean);
             }
+            if upid > 0 {
+                let needs_relink = self
+                    .threads
+                    .get((utid - 1) as usize)
+                    .map(|t| t.upid == 0)
+                    .unwrap_or(false);
+                if needs_relink {
+                    let proc_pid = self.proc_ref(upid).map(|p| p.pid).unwrap_or(-1);
+                    if let Some(t) = self.threads.get_mut((utid - 1) as usize) {
+                        t.upid = upid;
+                        t.is_main_thread = tid > 0 && tid == proc_pid;
+                    }
+                    self.relinked_utid_upid.insert(utid, upid);
+                    // Promote any unmapped thread tracks for this utid to its real process upid.
+                    for tr in &mut self.tracks {
+                        if tr.utid == Some(utid) && tr.upid == Some(0) {
+                            let old_key = (Some(0), Some(utid), 0u8, String::new());
+                            self.track_dedup_map.remove(&old_key);
+                            tr.upid = Some(upid);
+                            let new_key = (Some(upid), Some(utid), 0u8, String::new());
+                            self.track_dedup_map.entry(new_key).or_insert(tr.id);
+                        }
+                    }
+                }
+            }
             return utid;
         }
         let utid = self.next_utid;
         self.next_utid += 1;
         self.tid_to_utid.insert(tid, utid);
-        let pid = self
-            .processes
-            .get((upid - 1) as usize)
-            .map(|p| p.pid)
-            .unwrap_or(tid);
+        let is_main = if upid > 0 {
+            self.proc_ref(upid).map(|p| p.pid == tid).unwrap_or(false)
+        } else {
+            false
+        };
         self.threads.push(ThreadRecord {
             utid,
             tid,
-            upid,
+            upid: upid.max(0),
             name: if clean.is_empty() {
                 format!("tid_{tid}")
             } else {
                 clean.to_string()
             },
-            is_main_thread: tid == pid,
+            is_main_thread: is_main,
         });
         utid
     }
@@ -951,15 +1191,23 @@ impl<'a> IngestSink<'a> {
         }
     }
 
-    /// Deduplicates strictly to ONE thread track per `(upid, utid)`.
+    /// Deduplicates strictly on `(upid, utid, track_type, name)`.
     pub fn ensure_thread_track(&mut self, utid: i64, upid: i64, name: &str) -> i64 {
-        let key = (Some(upid), Some(utid), 0u8, String::new());
         let clean = clean_proto_str(name);
+        let key_name = if clean.is_empty() {
+            String::new()
+        } else {
+            normalize_track_name(0, clean)
+        };
+        let key = (Some(upid), Some(utid), 0u8, key_name);
         if let Some(&id) = self.track_dedup_map.get(&key) {
             if !clean.is_empty() {
                 if let Some(&idx) = self.track_idx_by_id.get(&id) {
                     if let Some(tr) = self.tracks.get_mut(idx) {
-                        if tr.name.is_empty() || tr.name.starts_with("tid_") || tr.name.starts_with("Thread ") {
+                        if tr.name.is_empty()
+                            || tr.name.starts_with("tid_")
+                            || tr.name.starts_with("Thread ")
+                        {
                             tr.name = clean.to_string();
                         }
                     }
@@ -1050,8 +1298,13 @@ impl<'a> IngestSink<'a> {
     #[inline]
     pub fn push_slice(&mut self, rec: SliceRecord) -> EngineResult<()> {
         self.observe_ts(rec.ts);
+        self.sample_sched_slice_ts(rec.ts);
         if rec.dur > 0 {
-            self.observe_ts(rec.ts.saturating_add(rec.dur));
+            let end_ts = rec.ts.saturating_add(rec.dur);
+            self.observe_ts(end_ts);
+            if rec.dur > self.max_slice_dur {
+                self.max_slice_dur = rec.dur;
+            }
         }
         self.slices.push(rec);
         self.flush_if_needed()
@@ -1060,6 +1313,7 @@ impl<'a> IngestSink<'a> {
     #[inline]
     pub fn push_sched(&mut self, rec: SchedRecord) -> EngineResult<()> {
         self.observe_ts(rec.ts);
+        self.sample_sched_slice_ts(rec.ts);
         if rec.dur > 0 {
             self.observe_ts(rec.ts.saturating_add(rec.dur));
         }
@@ -1080,6 +1334,15 @@ impl<'a> IngestSink<'a> {
     #[inline]
     pub fn push_counter(&mut self, rec: CounterRecord) -> EngineResult<()> {
         self.observe_ts(rec.ts);
+        if rec.arg_set_id.is_none() {
+            if let Some(&prev) = self.last_counter_by_track.get(&rec.track_id) {
+                if prev.to_bits() == rec.value.to_bits() {
+                    self.counters_coalesced = self.counters_coalesced.saturating_add(1);
+                    return Ok(());
+                }
+            }
+            self.last_counter_by_track.insert(rec.track_id, rec.value);
+        }
         self.counters.push(rec);
         self.flush_if_needed()
     }
@@ -1181,7 +1444,7 @@ impl<'a> IngestSink<'a> {
     }
 
     /// Flushes in-memory 10k-row Vec batches into unindexed flat SQLite tables (deferring
-    /// ALL secondary indexes and `slice_rtree` to `finalize_with_meta`), committing every 50k rows.
+    /// ALL secondary covering B-Tree indexes to `finalize_with_meta`), committing every 50k rows.
     pub fn flush_all(&mut self) -> EngineResult<()> {
         let mut flushed_now = 0usize;
         self.ensure_tx_open()?;
@@ -1195,6 +1458,14 @@ impl<'a> IngestSink<'a> {
             for s in self.slices.drain(..) {
                 let name = self.arena.resolve(s.name_id);
                 let cat = self.arena.resolve(s.category_id);
+                let resolved_upid = match (s.upid, s.utid) {
+                    (Some(0), Some(utid)) => self
+                        .threads
+                        .get((utid - 1) as usize)
+                        .map(|t| t.upid)
+                        .or(Some(0)),
+                    (other, _) => other,
+                };
                 stmt_s.execute(params![
                     s.id,
                     s.track_id,
@@ -1206,7 +1477,7 @@ impl<'a> IngestSink<'a> {
                     s.arg_set_id,
                     s.parent_id,
                     s.utid,
-                    s.upid,
+                    resolved_upid,
                     s.self_dur
                 ])?;
             }
@@ -1417,6 +1688,13 @@ impl<'a> IngestSink<'a> {
     fn resolve_android_packages(&mut self) {
         let mut resolved_apps = 0usize;
         for p in &mut self.processes {
+            if p.upid == 0 {
+                p.name = String::from("Kernel / Unmapped");
+                p.package_name.clear();
+                p.is_android_app = false;
+                p.is_debuggable = false;
+                continue;
+            }
             let app_id = if p.uid > 0 {
                 Some((p.uid as u64) % ANDROID_APP_UID_MOD)
             } else {
@@ -1570,7 +1848,7 @@ impl<'a> IngestSink<'a> {
             tx.commit()?;
         }
 
-        // Release interning & dedup maps before building indexes and R-Tree to keep RSS low.
+        // Release interning, counter coalescing & dedup maps before building indexes to keep RSS low.
         self.arena.clear_and_shrink();
         self.track_dedup_map.clear();
         self.track_dedup_map.shrink_to_fit();
@@ -1578,17 +1856,46 @@ impl<'a> IngestSink<'a> {
         self.track_idx_by_id.shrink_to_fit();
         self.uid_to_package.clear();
         self.uid_to_package.shrink_to_fit();
+        self.last_counter_by_track.clear();
+        self.last_counter_by_track.shrink_to_fit();
 
-        // Build ALL secondary B-Tree indexes and populate `slice_rtree` ONCE at end of ingest.
+        // Build lean covering B-Tree indexes ONCE at end of ingest (zero R-Tree overhead!).
         create_secondary_indexes(&self.db.conn)?;
-        self.db.conn.execute_batch(
-            "DELETE FROM slice_rtree;
-             INSERT INTO slice_rtree(id, ts_start, ts_end)
-             SELECT id, ts, ts + MAX(dur, 0) FROM slice;",
-        )?;
 
-        // Compute clean bounds ignoring `ts <= 1_000_000` epoch/stub records.
-        let (tbl_min, tbl_max) = query_table_bounds(&self.db.conn);
+        // Back-patch early-flushed slices on relinked thread tracks using `idx_slice_track_ts`.
+        if !self.relinked_utid_upid.is_empty() {
+            let relink_tracks: Vec<(i64, i64)> = self
+                .tracks
+                .iter()
+                .filter_map(|tr| {
+                    let utid = tr.utid?;
+                    let &new_upid = self.relinked_utid_upid.get(&utid)?;
+                    if new_upid > 0 {
+                        Some((new_upid, tr.id))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !relink_tracks.is_empty() {
+                let tx = self.db.conn.transaction()?;
+                {
+                    let mut stmt = tx.prepare(
+                        "UPDATE slice SET upid = ?1 WHERE track_id = ?2 AND upid = 0",
+                    )?;
+                    for (new_upid, tid) in relink_tracks {
+                        let _ = stmt.execute(params![new_upid, tid]);
+                    }
+                }
+                tx.commit()?;
+            }
+            self.relinked_utid_upid.clear();
+            self.relinked_utid_upid.shrink_to_fit();
+        }
+
+        // Compute cluster-anchored bounds eliminating stray low/epoch outliers.
+        let sampled_anchor = self.compute_sampled_anchor_max();
+        let (tbl_min, tbl_max) = compute_cluster_anchored_bounds(&self.db.conn, sampled_anchor);
         let mut start_ts = tbl_min;
         let mut end_ts = tbl_max;
         if start_ts == 0 && end_ts == 0 {
@@ -1600,6 +1907,14 @@ impl<'a> IngestSink<'a> {
         if end_ts < start_ts {
             end_ts = start_ts;
         }
+        let max_slice_dur = self
+            .max_slice_dur
+            .clamp(1_000_000, MAX_SLICE_LOOKBACK_CAP_NS);
+        let dur_sec = (end_ts - start_ts).max(0) as f64 / 1_000_000_000.0;
+        log::info!(
+            "bounds={start_ts}..{end_ts} (dur={dur_sec:.2}s) max_slice_dur={max_slice_dur}ns counters_coalesced={}",
+            self.counters_coalesced
+        );
 
         {
             let tx = self.db.conn.transaction()?;
@@ -1640,18 +1955,28 @@ impl<'a> IngestSink<'a> {
                 "INSERT OR REPLACE INTO trace_metadata(key, value) VALUES ('page_size', ?1)",
                 params![self.budget.page_size.to_string()],
             )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO trace_metadata(key, value) VALUES ('max_slice_dur', ?1)",
+                params![max_slice_dur.to_string()],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO trace_metadata(key, value) VALUES ('counters_coalesced', ?1)",
+                params![self.counters_coalesced.to_string()],
+            )?;
             tx.commit()?;
             self.db.start_ts_ns = start_ts;
             self.db.end_ts_ns = end_ts;
         }
 
         // Restore concurrent WAL read mode and release EXCLUSIVE lock for read-only workers.
+        // Avoid slow full-table ANALYZE over millions of rows; use lightweight optimize + shrink_memory.
         self.db.conn.execute_batch(
             "PRAGMA locking_mode = NORMAL;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA cache_size = -16384;
-             ANALYZE;",
+             PRAGMA optimize;
+             PRAGMA shrink_memory;",
         )?;
         let _ = self
             .db

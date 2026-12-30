@@ -604,7 +604,7 @@ fn synthetic_perfetto_trace_full_pipeline_end_to_end() -> EngineResult<()> {
         "missing OutOfMemoryError finding: {titles:?}"
     );
 
-    // 6. Verify all 6 clipboard & file-descriptor export formats.
+    // 6. Verify all 8 clipboard & file-descriptor export formats.
     let formats = [
         ExportFormat::AiPrompt,
         ExportFormat::MarkdownReport,
@@ -612,6 +612,8 @@ fn synthetic_perfetto_trace_full_pipeline_end_to_end() -> EngineResult<()> {
         ExportFormat::JsonBundle,
         ExportFormat::Csv,
         ExportFormat::TrimmedContextPack,
+        ExportFormat::AllAppsBugsTxt,
+        ExportFormat::SelectedAppBugsTxt,
     ];
     for fmt in formats {
         let opts = ExportOptions {
@@ -621,6 +623,8 @@ fn synthetic_perfetto_trace_full_pipeline_end_to_end() -> EngineResult<()> {
             pivot_config: None,
             ai_diagnosis: Some("Move SQLite query off main thread and cap bitmap LRU.".into()),
             target_upid: None,
+            include_system: false,
+            trace_name: Some("test.perfetto-trace".into()),
             focus_ts_start_ns: Some(BASE_TS_NS),
             focus_ts_end_ns: Some(BASE_TS_NS + 600_000_000),
             as_markdown: false,
@@ -648,6 +652,8 @@ fn synthetic_perfetto_trace_full_pipeline_end_to_end() -> EngineResult<()> {
             pivot_config: None,
             ai_diagnosis: None,
             target_upid: None,
+            include_system: false,
+            trace_name: Some("test.perfetto-trace".into()),
             focus_ts_start_ns: None,
             focus_ts_end_ns: None,
             as_markdown: true,

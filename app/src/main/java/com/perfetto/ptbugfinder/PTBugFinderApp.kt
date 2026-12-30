@@ -10,10 +10,10 @@ import com.perfetto.ptbugfinder.nativebridge.NativeRustBridge
  * `ptbugfinder_cpp`), initializes Rust with `cacheDir`, and forwards Android memory-trim
  * signals natively.
  *
- * Intentionally does NOT read `resources.displayMetrics` here: Android 17 flags display/UI
- * queries on an `Application` instance as a non-UI Context violation (`UiContextUtils`).
- * `NativeRendererBridge.nativeInit(cacheDir, density)` is invoked from `MainActivity` with a
- * real Activity UI Context.
+ * Intentionally does NOT access `WindowManager`, `Display`, `Configuration`, `WindowMetrics`,
+ * `displayMetrics`, or any UI/Adaptive helper: Android 17 flags those calls on an `Application`
+ * instance as non-UI Context violations (`UiContextUtils`). All UI/display initialization lives
+ * strictly inside `MainActivity`.
  */
 class PTBugFinderApp : Application() {
 
