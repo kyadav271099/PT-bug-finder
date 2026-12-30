@@ -219,6 +219,192 @@ pub fn hash_slice_color(name: &str) -> u32 {
     palette[(h as usize) % palette.len()]
 }
 
+fn push_track_row(
+    r: &rusqlite::Row<'_>,
+    pool: &mut StrPool,
+    track_idx_map: &mut AHashMap<i64, u32>,
+    visible_track_ids: &mut Vec<i64>,
+    visible_utids_set: &mut AHashSet<i32>,
+    tracks: &mut Vec<BinaryTrack>,
+) -> rusqlite::Result<()> {
+    let tid: i64 = r.get(0)?;
+    let name: String = r.get(1)?;
+    let ttype: String = r.get(2)?;
+    let upid: i32 = r.get(3)?;
+    let utid: i32 = r.get(4)?;
+    let (no, nl) = pool.intern(&name);
+    let kind = match ttype.as_str() {
+        "counter" => 1,
+        "async" => 2,
+        _ => 0,
+    };
+    track_idx_map.insert(tid, tracks.len() as u32);
+    visible_track_ids.push(tid);
+    if utid > 0 {
+        visible_utids_set.insert(utid);
+    }
+    tracks.push(BinaryTrack {
+        track_id: tid,
+        name_offset: no,
+        name_len: nl,
+        kind,
+        flags: 0,
+        upid,
+        utid,
+    });
+    Ok(())
+}
+
+fn push_slice_row(
+    r: &rusqlite::Row<'_>,
+    pool: &mut StrPool,
+    track_idx_map: &mut AHashMap<i64, u32>,
+    tracks: &mut Vec<BinaryTrack>,
+    slice_ids_visible: &mut AHashSet<i64>,
+    slices: &mut Vec<BinarySlice>,
+) -> rusqlite::Result<()> {
+    let sid: i64 = r.get(0)?;
+    let trk: i64 = r.get(1)?;
+    let ts: i64 = r.get(2)?;
+    let dur: i64 = r.get(3)?;
+    let depth: i32 = r.get(4)?;
+    let name: String = r.get(5)?;
+    let (no, nl) = pool.intern(&name);
+    let trk_idx = match track_idx_map.get(&trk).copied() {
+        Some(idx) => idx,
+        None => {
+            let idx = tracks.len() as u32;
+            let (tno, tnl) = pool.intern(&format!("Track {trk}"));
+            track_idx_map.insert(trk, idx);
+            tracks.push(BinaryTrack {
+                track_id: trk,
+                name_offset: tno,
+                name_len: tnl,
+                kind: 0,
+                flags: 0,
+                upid: 0,
+                utid: 0,
+            });
+            idx
+        }
+    };
+    slice_ids_visible.insert(sid);
+    slices.push(BinarySlice {
+        slice_id: sid,
+        track_index: trk_idx,
+        depth: depth.clamp(0, u16::MAX as i32) as u16,
+        flags: if dur == 0 { 1 } else { 0 },
+        ts_start_ns: ts,
+        dur_ns: dur,
+        name_offset: no,
+        name_len: nl,
+        color_rgba: hash_slice_color(&name),
+        reserved: 0,
+    });
+    Ok(())
+}
+
+fn push_sched_row(
+    r: &rusqlite::Row<'_>,
+    cpu_ids: &mut Vec<i32>,
+    scheds: &mut Vec<BinarySched>,
+) -> rusqlite::Result<()> {
+    let cpu: i32 = r.get(2)?;
+    let utid: i32 = r.get(4)?;
+    if !cpu_ids.contains(&cpu) && cpu_ids.len() < 32 {
+        cpu_ids.push(cpu);
+    }
+    scheds.push(BinarySched {
+        ts_start_ns: r.get(0)?,
+        dur_ns: r.get(1)?,
+        cpu,
+        prio: r.get(3)?,
+        utid,
+        color_rgba: hash_slice_color(&format!("utid_{utid}")),
+    });
+    Ok(())
+}
+
+fn push_state_row(
+    r: &rusqlite::Row<'_>,
+    states: &mut Vec<BinaryThreadState>,
+) -> rusqlite::Result<()> {
+    let st_str: String = r.get(3)?;
+    let code = match st_str.as_str() {
+        "Running" => 0,
+        "R" => 1,
+        "S" => 2,
+        "D" => 3,
+        "T" => 4,
+        "X" => 5,
+        _ => 255,
+    };
+    states.push(BinaryThreadState {
+        ts_start_ns: r.get(0)?,
+        dur_ns: r.get(1)?,
+        utid: r.get(2)?,
+        state_code: code,
+        io_wait: r.get::<_, i32>(4)? as u8,
+        reserved: 0,
+    });
+    Ok(())
+}
+
+fn push_counter_row(
+    r: &rusqlite::Row<'_>,
+    pool: &mut StrPool,
+    track_idx_map: &mut AHashMap<i64, u32>,
+    tracks: &mut Vec<BinaryTrack>,
+    counters: &mut Vec<BinaryCounterPoint>,
+) -> rusqlite::Result<()> {
+    let trk: i64 = r.get(2)?;
+    let trk_idx = match track_idx_map.get(&trk).copied() {
+        Some(idx) => idx,
+        None => {
+            let idx = tracks.len() as u32;
+            let (tno, tnl) = pool.intern(&format!("Counter {trk}"));
+            track_idx_map.insert(trk, idx);
+            tracks.push(BinaryTrack {
+                track_id: trk,
+                name_offset: tno,
+                name_len: tnl,
+                kind: 1,
+                flags: 0,
+                upid: 0,
+                utid: 0,
+            });
+            idx
+        }
+    };
+    counters.push(BinaryCounterPoint {
+        ts_ns: r.get(0)?,
+        value: r.get(1)?,
+        track_index: trk_idx,
+        reserved: 0,
+    });
+    Ok(())
+}
+
+fn push_jank_row(
+    r: &rusqlite::Row<'_>,
+    janks: &mut Vec<BinaryJankMarker>,
+) -> rusqlite::Result<()> {
+    let mask: u32 = r.get::<_, i32>(3)? as u32;
+    janks.push(BinaryJankMarker {
+        ts_start_ns: r.get(0)?,
+        dur_ns: r.get(1)?,
+        pid: r.get(2)?,
+        jank_mask: mask,
+        color_rgba: if (mask & 8) != 0 {
+            0xFFEF4444
+        } else {
+            0xFFF59E0B
+        },
+        reserved: 0,
+    });
+    Ok(())
+}
+
 fn resolve_viewport_window(conn: &Connection, req_start: i64, req_end: i64) -> (i64, i64) {
     if req_end > req_start {
         return (req_start, req_end);
@@ -377,79 +563,62 @@ pub fn export_viewport_culled(
             .clamp(1, MAX_VISIBLE_TRACKS) as i64;
         let track_offset_rows = first as i64;
 
-        {
-            let mut collect_track = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
-                let tid: i64 = r.get(0)?;
-                let name: String = r.get(1)?;
-                let ttype: String = r.get(2)?;
-                let upid: i32 = r.get(3)?;
-                let utid: i32 = r.get(4)?;
-                let (no, nl) = pool.intern(&name);
-                let kind = match ttype.as_str() {
-                    "counter" => 1,
-                    "async" => 2,
-                    _ => 0,
-                };
-                track_idx_map.insert(tid, tracks.len() as u32);
-                visible_track_ids.push(tid);
-                if utid > 0 {
-                    visible_utids_set.insert(utid);
+        if let Some(target_upid) = filter.target_upid.filter(|&u| u > 0) {
+            let mut stmt = conn.prepare(
+                "SELECT tr.id, tr.name, tr.track_type, COALESCE(tr.upid, 0), COALESCE(tr.utid, 0)
+                 FROM track tr
+                 LEFT JOIN thread t ON t.utid = tr.utid
+                 WHERE tr.upid = ?1 OR tr.upid IS NULL OR tr.upid = 0
+                 ORDER BY
+                   CASE
+                     WHEN tr.upid = ?1 AND tr.track_type = 'thread' AND (COALESCE(t.is_main_thread, 0) = 1 OR tr.name LIKE '%RenderThread%') THEN 0
+                     WHEN tr.upid = ?1 AND tr.track_type IN ('thread', 'async') THEN 1
+                     WHEN tr.upid = ?1 AND tr.track_type = 'counter' THEN 2
+                     WHEN tr.track_type = 'counter' THEN 3
+                     ELSE 4
+                   END,
+                   tr.id ASC
+                 LIMIT ?2 OFFSET ?3",
+            )?;
+            if let Ok(mut rows) = stmt.query(params![target_upid, track_limit, track_offset_rows]) {
+                while let Ok(Some(r)) = rows.next() {
+                    let _ = push_track_row(
+                        r,
+                        &mut pool,
+                        &mut track_idx_map,
+                        &mut visible_track_ids,
+                        &mut visible_utids_set,
+                        &mut tracks,
+                    );
                 }
-                tracks.push(BinaryTrack {
-                    track_id: tid,
-                    name_offset: no,
-                    name_len: nl,
-                    kind,
-                    flags: 0,
-                    upid,
-                    utid,
-                });
-                Ok(())
             };
-
-            if let Some(target_upid) = filter.target_upid.filter(|&u| u > 0) {
-                let mut stmt = conn.prepare(
-                    "SELECT tr.id, tr.name, tr.track_type, COALESCE(tr.upid, 0), COALESCE(tr.utid, 0)
-                     FROM track tr
-                     LEFT JOIN thread t ON t.utid = tr.utid
-                     WHERE tr.upid = ?1 OR tr.upid IS NULL OR tr.upid = 0
-                     ORDER BY
-                       CASE
-                         WHEN tr.upid = ?1 AND tr.track_type = 'thread' AND (COALESCE(t.is_main_thread, 0) = 1 OR tr.name LIKE '%RenderThread%') THEN 0
-                         WHEN tr.upid = ?1 AND tr.track_type IN ('thread', 'async') THEN 1
-                         WHEN tr.upid = ?1 AND tr.track_type = 'counter' THEN 2
-                         WHEN tr.track_type = 'counter' THEN 3
-                         ELSE 4
-                       END,
-                       tr.id ASC
-                     LIMIT ?2 OFFSET ?3",
-                )?;
-                if let Ok(mut rows) = stmt.query(params![target_upid, track_limit, track_offset_rows]) {
-                    while let Ok(Some(r)) = rows.next() {
-                        let _ = collect_track(r);
-                    }
-                };
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT tr.id, tr.name, tr.track_type, COALESCE(tr.upid, 0), COALESCE(tr.utid, 0)
-                     FROM track tr
-                     LEFT JOIN thread t ON t.utid = tr.utid
-                     ORDER BY
-                       CASE
-                         WHEN COALESCE(tr.upid, 0) > 0 AND tr.track_type = 'thread' AND (COALESCE(t.is_main_thread, 0) = 1 OR tr.name LIKE '%RenderThread%') THEN 0
-                         WHEN COALESCE(tr.upid, 0) > 0 AND tr.track_type IN ('thread', 'async') THEN 1
-                         WHEN tr.track_type = 'counter' THEN 2
-                         ELSE 3
-                       END,
-                       tr.id ASC
-                     LIMIT ?1 OFFSET ?2",
-                )?;
-                if let Ok(mut rows) = stmt.query(params![track_limit, track_offset_rows]) {
-                    while let Ok(Some(r)) = rows.next() {
-                        let _ = collect_track(r);
-                    }
-                };
-            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT tr.id, tr.name, tr.track_type, COALESCE(tr.upid, 0), COALESCE(tr.utid, 0)
+                 FROM track tr
+                 LEFT JOIN thread t ON t.utid = tr.utid
+                 ORDER BY
+                   CASE
+                     WHEN COALESCE(tr.upid, 0) > 0 AND tr.track_type = 'thread' AND (COALESCE(t.is_main_thread, 0) = 1 OR tr.name LIKE '%RenderThread%') THEN 0
+                     WHEN COALESCE(tr.upid, 0) > 0 AND tr.track_type IN ('thread', 'async') THEN 1
+                     WHEN tr.track_type = 'counter' THEN 2
+                     ELSE 3
+                   END,
+                   tr.id ASC
+                 LIMIT ?1 OFFSET ?2",
+            )?;
+            if let Ok(mut rows) = stmt.query(params![track_limit, track_offset_rows]) {
+                while let Ok(Some(r)) = rows.next() {
+                    let _ = push_track_row(
+                        r,
+                        &mut pool,
+                        &mut track_idx_map,
+                        &mut visible_track_ids,
+                        &mut visible_utids_set,
+                        &mut tracks,
+                    );
+                }
+            };
         }
 
         let visible_utids: Vec<i32> = visible_utids_set.into_iter().collect();
@@ -460,48 +629,6 @@ pub fn export_viewport_culled(
         let mut slice_ids_visible: AHashSet<i64> = AHashSet::new();
         {
             let cap = max_slices.clamp(1, MAX_TIMELINE_SLICES) as i64;
-            let mut handle_slice_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
-                let sid: i64 = r.get(0)?;
-                let trk: i64 = r.get(1)?;
-                let ts: i64 = r.get(2)?;
-                let dur: i64 = r.get(3)?;
-                let depth: i32 = r.get(4)?;
-                let name: String = r.get(5)?;
-                let (no, nl) = pool.intern(&name);
-                let trk_idx = match track_idx_map.get(&trk).copied() {
-                    Some(idx) => idx,
-                    None => {
-                        let idx = tracks.len() as u32;
-                        let (tno, tnl) = pool.intern(&format!("Track {trk}"));
-                        track_idx_map.insert(trk, idx);
-                        tracks.push(BinaryTrack {
-                            track_id: trk,
-                            name_offset: tno,
-                            name_len: tnl,
-                            kind: 0,
-                            flags: 0,
-                            upid: 0,
-                            utid: 0,
-                        });
-                        idx
-                    }
-                };
-                slice_ids_visible.insert(sid);
-                slices.push(BinarySlice {
-                    slice_id: sid,
-                    track_index: trk_idx,
-                    depth: depth.clamp(0, u16::MAX as i32) as u16,
-                    flags: if dur == 0 { 1 } else { 0 },
-                    ts_start_ns: ts,
-                    dur_ns: dur,
-                    name_offset: no,
-                    name_len: nl,
-                    color_rgba: hash_slice_color(&name),
-                    reserved: 0,
-                });
-                Ok(())
-            };
-
             if !visible_track_ids.is_empty() {
                 let placeholders = build_in_placeholders(visible_track_ids.len(), 5);
                 let sql = format!(
@@ -524,7 +651,14 @@ pub fn export_viewport_culled(
                 let mut stmt = conn.prepare(&sql)?;
                 if let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(bound)) {
                     while let Ok(Some(r)) = rows.next() {
-                        let _ = handle_slice_row(r);
+                        let _ = push_slice_row(
+                            r,
+                            &mut pool,
+                            &mut track_idx_map,
+                            &mut tracks,
+                            &mut slice_ids_visible,
+                            &mut slices,
+                        );
                     }
                 };
             } else {
@@ -537,7 +671,14 @@ pub fn export_viewport_culled(
                 )?;
                 if let Ok(mut rows) = stmt.query(params![win_start, win_end, cap, slice_lookback]) {
                     while let Ok(Some(r)) = rows.next() {
-                        let _ = handle_slice_row(r);
+                        let _ = push_slice_row(
+                            r,
+                            &mut pool,
+                            &mut track_idx_map,
+                            &mut tracks,
+                            &mut slice_ids_visible,
+                            &mut slices,
+                        );
                     }
                 };
             }
@@ -545,257 +686,177 @@ pub fn export_viewport_culled(
 
         // CPU sched intervals intersecting viewport (with automatic global fallback so scheds > 0).
         let mut cpu_ids: Vec<i32> = Vec::new();
-        {
-            let mut handle_sched = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
-                let cpu: i32 = r.get(2)?;
-                let utid: i32 = r.get(4)?;
-                if !cpu_ids.contains(&cpu) && cpu_ids.len() < 32 {
-                    cpu_ids.push(cpu);
+        if filter.target_upid.is_some() && !visible_utids.is_empty() {
+            let placeholders = build_in_placeholders(visible_utids.len(), 4);
+            let sql = format!(
+                "SELECT ts, dur, cpu, prio, utid
+                 FROM sched
+                 WHERE (ts + dur) >= ?1 AND ts <= ?2
+                   AND utid IN ({placeholders})
+                 LIMIT ?3"
+            );
+            let mut bound: Vec<Value> = Vec::with_capacity(3 + visible_utids.len());
+            bound.push(Value::Integer(win_start));
+            bound.push(Value::Integer(win_end));
+            bound.push(Value::Integer(MAX_TIMELINE_SCHEDS as i64));
+            for &u in &visible_utids {
+                bound.push(Value::Integer(u as i64));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            if let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(bound)) {
+                while let Ok(Some(r)) = rows.next() {
+                    let _ = push_sched_row(r, &mut cpu_ids, &mut scheds);
                 }
-                scheds.push(BinarySched {
-                    ts_start_ns: r.get(0)?,
-                    dur_ns: r.get(1)?,
-                    cpu,
-                    prio: r.get(3)?,
-                    utid,
-                    color_rgba: hash_slice_color(&format!("utid_{utid}")),
-                });
-                Ok(())
             };
-
-            if filter.target_upid.is_some() && !visible_utids.is_empty() {
-                let placeholders = build_in_placeholders(visible_utids.len(), 4);
-                let sql = format!(
-                    "SELECT ts, dur, cpu, prio, utid
-                     FROM sched
-                     WHERE (ts + dur) >= ?1 AND ts <= ?2
-                       AND utid IN ({placeholders})
-                     LIMIT ?3"
-                );
-                let mut bound: Vec<Value> = Vec::with_capacity(3 + visible_utids.len());
-                bound.push(Value::Integer(win_start));
-                bound.push(Value::Integer(win_end));
-                bound.push(Value::Integer(MAX_TIMELINE_SCHEDS as i64));
-                for &u in &visible_utids {
-                    bound.push(Value::Integer(u as i64));
+        }
+        if scheds.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT ts, dur, cpu, prio, utid
+                 FROM sched
+                 WHERE (ts + dur) >= ?1 AND ts <= ?2
+                 LIMIT ?3",
+            )?;
+            if let Ok(mut rows) =
+                stmt.query(params![win_start, win_end, MAX_TIMELINE_SCHEDS as i64])
+            {
+                while let Ok(Some(r)) = rows.next() {
+                    let _ = push_sched_row(r, &mut cpu_ids, &mut scheds);
                 }
-                let mut stmt = conn.prepare(&sql)?;
-                if let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(bound)) {
-                    while let Ok(Some(r)) = rows.next() {
-                        let _ = handle_sched(r);
-                    }
-                };
-            }
-            if scheds.is_empty() {
-                let mut stmt = conn.prepare(
-                    "SELECT ts, dur, cpu, prio, utid
-                     FROM sched
-                     WHERE (ts + dur) >= ?1 AND ts <= ?2
-                     LIMIT ?3",
-                )?;
-                if let Ok(mut rows) =
-                    stmt.query(params![win_start, win_end, MAX_TIMELINE_SCHEDS as i64])
-                {
-                    while let Ok(Some(r)) = rows.next() {
-                        let _ = handle_sched(r);
-                    }
-                };
-            }
+            };
         }
 
         // Thread states intersecting viewport (scoped to visible utids when present).
-        {
-            let mut handle_state = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
-                let st_str: String = r.get(3)?;
-                let code = match st_str.as_str() {
-                    "Running" => 0,
-                    "R" => 1,
-                    "S" => 2,
-                    "D" => 3,
-                    "T" => 4,
-                    "X" => 5,
-                    _ => 255,
-                };
-                states.push(BinaryThreadState {
-                    ts_start_ns: r.get(0)?,
-                    dur_ns: r.get(1)?,
-                    utid: r.get(2)?,
-                    state_code: code,
-                    io_wait: r.get::<_, i32>(4)? as u8,
-                    reserved: 0,
-                });
-                Ok(())
-            };
-
-            if !visible_utids.is_empty() {
-                let placeholders = build_in_placeholders(visible_utids.len(), 4);
-                let sql = format!(
-                    "SELECT ts, dur, utid, state, io_wait
-                     FROM thread_state
-                     WHERE (ts + dur) >= ?1 AND ts <= ?2
-                       AND utid IN ({placeholders})
-                     LIMIT ?3"
-                );
-                let mut bound: Vec<Value> = Vec::with_capacity(3 + visible_utids.len());
-                bound.push(Value::Integer(win_start));
-                bound.push(Value::Integer(win_end));
-                bound.push(Value::Integer(MAX_TIMELINE_STATES as i64));
-                for &u in &visible_utids {
-                    bound.push(Value::Integer(u as i64));
-                }
-                let mut stmt = conn.prepare(&sql)?;
-                if let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(bound)) {
-                    while let Ok(Some(r)) = rows.next() {
-                        let _ = handle_state(r);
-                    }
-                };
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT ts, dur, utid, state, io_wait
-                     FROM thread_state
-                     WHERE (ts + dur) >= ?1 AND ts <= ?2
-                     LIMIT ?3",
-                )?;
-                if let Ok(mut rows) =
-                    stmt.query(params![win_start, win_end, MAX_TIMELINE_STATES as i64])
-                {
-                    while let Ok(Some(r)) = rows.next() {
-                        let _ = handle_state(r);
-                    }
-                };
+        if !visible_utids.is_empty() {
+            let placeholders = build_in_placeholders(visible_utids.len(), 4);
+            let sql = format!(
+                "SELECT ts, dur, utid, state, io_wait
+                 FROM thread_state
+                 WHERE (ts + dur) >= ?1 AND ts <= ?2
+                   AND utid IN ({placeholders})
+                 LIMIT ?3"
+            );
+            let mut bound: Vec<Value> = Vec::with_capacity(3 + visible_utids.len());
+            bound.push(Value::Integer(win_start));
+            bound.push(Value::Integer(win_end));
+            bound.push(Value::Integer(MAX_TIMELINE_STATES as i64));
+            for &u in &visible_utids {
+                bound.push(Value::Integer(u as i64));
             }
+            let mut stmt = conn.prepare(&sql)?;
+            if let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(bound)) {
+                while let Ok(Some(r)) = rows.next() {
+                    let _ = push_state_row(r, &mut states);
+                }
+            };
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT ts, dur, utid, state, io_wait
+                 FROM thread_state
+                 WHERE (ts + dur) >= ?1 AND ts <= ?2
+                 LIMIT ?3",
+            )?;
+            if let Ok(mut rows) =
+                stmt.query(params![win_start, win_end, MAX_TIMELINE_STATES as i64])
+            {
+                while let Ok(Some(r)) = rows.next() {
+                    let _ = push_state_row(r, &mut states);
+                }
+            };
         }
 
         // Counter samples intersecting viewport (scoped to visible tracks when present).
-        {
-            let mut handle_counter = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
-                let trk: i64 = r.get(2)?;
-                let trk_idx = match track_idx_map.get(&trk).copied() {
-                    Some(idx) => idx,
-                    None => {
-                        let idx = tracks.len() as u32;
-                        let (tno, tnl) = pool.intern(&format!("Counter {trk}"));
-                        track_idx_map.insert(trk, idx);
-                        tracks.push(BinaryTrack {
-                            track_id: trk,
-                            name_offset: tno,
-                            name_len: tnl,
-                            kind: 1,
-                            flags: 0,
-                            upid: 0,
-                            utid: 0,
-                        });
-                        idx
-                    }
-                };
-                counters.push(BinaryCounterPoint {
-                    ts_ns: r.get(0)?,
-                    value: r.get(1)?,
-                    track_index: trk_idx,
-                    reserved: 0,
-                });
-                Ok(())
-            };
-
-            if !visible_track_ids.is_empty() {
-                let placeholders = build_in_placeholders(visible_track_ids.len(), 4);
-                let sql = format!(
-                    "SELECT ts, value, track_id FROM counter
-                     WHERE ts >= ?1 AND ts <= ?2
-                       AND track_id IN ({placeholders})
-                     LIMIT ?3"
-                );
-                let mut bound: Vec<Value> = Vec::with_capacity(3 + visible_track_ids.len());
-                bound.push(Value::Integer(win_start));
-                bound.push(Value::Integer(win_end));
-                bound.push(Value::Integer(MAX_TIMELINE_COUNTERS as i64));
-                for &tid in &visible_track_ids {
-                    bound.push(Value::Integer(tid));
-                }
-                let mut stmt = conn.prepare(&sql)?;
-                if let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(bound)) {
-                    while let Ok(Some(r)) = rows.next() {
-                        let _ = handle_counter(r);
-                    }
-                };
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT ts, value, track_id FROM counter
-                     WHERE ts >= ?1 AND ts <= ?2
-                     LIMIT ?3",
-                )?;
-                if let Ok(mut rows) =
-                    stmt.query(params![win_start, win_end, MAX_TIMELINE_COUNTERS as i64])
-                {
-                    while let Ok(Some(r)) = rows.next() {
-                        let _ = handle_counter(r);
-                    }
-                };
+        if !visible_track_ids.is_empty() {
+            let placeholders = build_in_placeholders(visible_track_ids.len(), 4);
+            let sql = format!(
+                "SELECT ts, value, track_id FROM counter
+                 WHERE ts >= ?1 AND ts <= ?2
+                   AND track_id IN ({placeholders})
+                 LIMIT ?3"
+            );
+            let mut bound: Vec<Value> = Vec::with_capacity(3 + visible_track_ids.len());
+            bound.push(Value::Integer(win_start));
+            bound.push(Value::Integer(win_end));
+            bound.push(Value::Integer(MAX_TIMELINE_COUNTERS as i64));
+            for &tid in &visible_track_ids {
+                bound.push(Value::Integer(tid));
             }
+            let mut stmt = conn.prepare(&sql)?;
+            if let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(bound)) {
+                while let Ok(Some(r)) = rows.next() {
+                    let _ = push_counter_row(
+                        r,
+                        &mut pool,
+                        &mut track_idx_map,
+                        &mut tracks,
+                        &mut counters,
+                    );
+                }
+            };
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT ts, value, track_id FROM counter
+                 WHERE ts >= ?1 AND ts <= ?2
+                 LIMIT ?3",
+            )?;
+            if let Ok(mut rows) =
+                stmt.query(params![win_start, win_end, MAX_TIMELINE_COUNTERS as i64])
+            {
+                while let Ok(Some(r)) = rows.next() {
+                    let _ = push_counter_row(
+                        r,
+                        &mut pool,
+                        &mut track_idx_map,
+                        &mut tracks,
+                        &mut counters,
+                    );
+                }
+            };
         }
 
         // FrameTimeline jank markers (includes late / >16.6ms frames, falls back to global display janks).
-        {
-            let mut handle_jank = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
-                let mask: u32 = r.get::<_, i32>(3)? as u32;
-                janks.push(BinaryJankMarker {
-                    ts_start_ns: r.get(0)?,
-                    dur_ns: r.get(1)?,
-                    pid: r.get(2)?,
-                    jank_mask: mask,
-                    color_rgba: if (mask & 8) != 0 {
-                        0xFFEF4444
-                    } else {
-                        0xFFF59E0B
-                    },
-                    reserved: 0,
-                });
-                Ok(())
+        if let Some(target_upid) = filter.target_upid.filter(|&u| u > 0) {
+            let mut stmt = conn.prepare(
+                "SELECT ts, dur, pid, jank_type
+                 FROM frame_timeline
+                 WHERE is_expected = 0
+                   AND (jank_type != 0 OR on_time_finish = 0 OR dur > 16666667)
+                   AND upid = ?3
+                   AND (ts + dur) >= ?1 AND ts <= ?2
+                 LIMIT ?4",
+            )?;
+            if let Ok(mut rows) = stmt.query(params![
+                win_start,
+                win_end,
+                target_upid,
+                MAX_TIMELINE_JANKS as i64
+            ]) {
+                while let Ok(Some(r)) = rows.next() {
+                    let _ = push_jank_row(r, &mut janks);
+                }
             };
-
-            if let Some(target_upid) = filter.target_upid.filter(|&u| u > 0) {
-                let mut stmt = conn.prepare(
-                    "SELECT ts, dur, pid, jank_type
-                     FROM frame_timeline
-                     WHERE is_expected = 0
-                       AND (jank_type != 0 OR on_time_finish = 0 OR dur > 16666667)
-                       AND upid = ?3
-                       AND (ts + dur) >= ?1 AND ts <= ?2
-                     LIMIT ?4",
-                )?;
-                if let Ok(mut rows) = stmt.query(params![
-                    win_start,
-                    win_end,
-                    target_upid,
-                    MAX_TIMELINE_JANKS as i64
-                ]) {
-                    while let Ok(Some(r)) = rows.next() {
-                        let _ = handle_jank(r);
-                    }
-                };
-            }
-            if janks.is_empty() {
-                let mut stmt = conn.prepare(
-                    "SELECT ts, dur, pid, jank_type
-                     FROM frame_timeline
-                     WHERE is_expected = 0
-                       AND (jank_type != 0 OR on_time_finish = 0 OR dur > 16666667)
-                       AND (ts + dur) >= ?1 AND ts <= ?2
-                     LIMIT ?3",
-                )?;
-                if let Ok(mut rows) =
-                    stmt.query(params![win_start, win_end, MAX_TIMELINE_JANKS as i64])
-                {
-                    while let Ok(Some(r)) = rows.next() {
-                        let _ = handle_jank(r);
-                    }
-                };
-            }
+        }
+        if janks.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT ts, dur, pid, jank_type
+                 FROM frame_timeline
+                 WHERE is_expected = 0
+                   AND (jank_type != 0 OR on_time_finish = 0 OR dur > 16666667)
+                   AND (ts + dur) >= ?1 AND ts <= ?2
+                 LIMIT ?3",
+            )?;
+            if let Ok(mut rows) =
+                stmt.query(params![win_start, win_end, MAX_TIMELINE_JANKS as i64])
+            {
+                while let Ok(Some(r)) = rows.next() {
+                    let _ = push_jank_row(r, &mut janks);
+                }
+            };
         }
 
         // Flow connectors restricted strictly to visible slices.
         if !slice_ids_visible.is_empty() {
-            let mut stmt = conn.prepare("SELECT flow_id, slice_out, slice_in FROM flow LIMIT 50000")?;
+            let mut stmt =
+                conn.prepare("SELECT flow_id, slice_out, slice_in FROM flow LIMIT 50000")?;
             if let Ok(mut rows) = stmt.query([]) {
                 while let Ok(Some(r)) = rows.next() {
                     if flows.len() >= MAX_TIMELINE_FLOWS {
