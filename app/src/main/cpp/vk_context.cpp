@@ -2,6 +2,7 @@
 
 #include <android/log.h>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 
@@ -10,6 +11,7 @@ namespace ptbf::vk {
 namespace {
 constexpr const char* kTag = "PTBF_VKCTX";
 constexpr const char* kCacheFilename = "/vk_pipeline_cache.bin";
+constexpr const char* kHostImageCopyExtName = "VK_EXT_host_image_copy";
 
 bool has_extension(const std::vector<VkExtensionProperties>& exts, const char* name) noexcept {
     for (const auto& e : exts) {
@@ -18,6 +20,13 @@ bool has_extension(const std::vector<VkExtensionProperties>& exts, const char* n
         }
     }
     return false;
+}
+
+double elapsed_ms(std::chrono::steady_clock::time_point start) noexcept {
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start
+    ).count();
+    return static_cast<double>(ns) * 1e-6;
 }
 } // namespace
 
@@ -35,7 +44,11 @@ bool VkContext::init_device(const std::string& cache_dir) {
 
     negotiated_version_ = vk_.probe_version();
     if (negotiated_version_ < VK_API_VERSION_1_1) {
-        __android_log_print(ANDROID_LOG_WARN, kTag, "Vulkan version 0x%x < 1.1; continuing with best effort", negotiated_version_);
+        __android_log_print(
+            ANDROID_LOG_WARN, kTag,
+            "Vulkan version 0x%x < 1.1; continuing with best effort",
+            negotiated_version_
+        );
     }
 
     pipeline_cache_path_ = cache_dir.empty() ? std::string{} : (cache_dir + kCacheFilename);
@@ -123,6 +136,7 @@ bool VkContext::init_device(const std::string& cache_dir) {
     bool enable_dyn_rendering = false;
     bool enable_sync2 = false;
     bool enable_hic = false;
+    bool use_hic_ext = false;
 
     if (effective_ver >= VK_API_VERSION_1_3) {
         enable_dyn_rendering = true;
@@ -138,31 +152,45 @@ bool VkContext::init_device(const std::string& cache_dir) {
         }
     }
 
-    // Check Vulkan 1.4 or EXT host image copy availability via feature struct chain.
+    // Check BOTH Vulkan 1.4 core AND VK_EXT_host_image_copy on Vulkan 1.3 devices (e.g. Adreno 825).
+    const bool has_hic_ext = has_extension(dev_exts, kHostImageCopyExtName);
+#if defined(VK_VERSION_1_4) || defined(VK_EXT_host_image_copy)
+    const bool check_hic_core = (effective_ver >= VK_API_VERSION_1_4);
+    const bool check_hic_ext = (!check_hic_core && effective_ver >= VK_API_VERSION_1_3 && has_hic_ext);
+    if ((check_hic_core || check_hic_ext) && vk_.vkGetPhysicalDeviceFeatures2 != nullptr) {
 #if defined(VK_VERSION_1_4)
-    VkPhysicalDeviceHostImageCopyFeatures hic_features{};
-    hic_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES;
-    if (effective_ver >= VK_API_VERSION_1_4 && vk_.vkGetPhysicalDeviceFeatures2 != nullptr) {
+        VkPhysicalDeviceHostImageCopyFeatures hic_features{};
+        hic_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES;
+#else
+        VkPhysicalDeviceHostImageCopyFeaturesEXT hic_features{};
+        hic_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT;
+#endif
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &hic_features;
         vk_.vkGetPhysicalDeviceFeatures2(physical_device_, &f2);
         if (hic_features.hostImageCopy == VK_TRUE) {
             enable_hic = true;
+            if (check_hic_ext) {
+                use_hic_ext = true;
+                enabled_exts.push_back(kHostImageCopyExtName);
+            }
         }
     }
+#else
+    (void)has_hic_ext;
 #endif
 
-    // Build pNext feature enable chain.
-    void* p_next = nullptr;
+    // Build base pNext feature chain (without HIC so we can cleanly retry without HIC if needed).
+    void* base_p_next = nullptr;
 #if defined(VK_VERSION_1_3)
     VkPhysicalDeviceVulkan13Features vk13_enable{};
     if (effective_ver >= VK_API_VERSION_1_3) {
         vk13_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         vk13_enable.dynamicRendering = VK_TRUE;
         vk13_enable.synchronization2 = VK_TRUE;
-        vk13_enable.pNext = p_next;
-        p_next = &vk13_enable;
+        vk13_enable.pNext = base_p_next;
+        base_p_next = &vk13_enable;
     }
 #endif
 #if defined(VK_KHR_dynamic_rendering)
@@ -170,17 +198,24 @@ bool VkContext::init_device(const std::string& cache_dir) {
     if (effective_ver < VK_API_VERSION_1_3 && enable_dyn_rendering) {
         dyn_khr_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR;
         dyn_khr_enable.dynamicRendering = VK_TRUE;
-        dyn_khr_enable.pNext = p_next;
-        p_next = &dyn_khr_enable;
+        dyn_khr_enable.pNext = base_p_next;
+        base_p_next = &dyn_khr_enable;
     }
 #endif
+
+    void* full_p_next = base_p_next;
+#if defined(VK_VERSION_1_4) || defined(VK_EXT_host_image_copy)
 #if defined(VK_VERSION_1_4)
     VkPhysicalDeviceHostImageCopyFeatures hic_enable{};
+    hic_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES;
+#else
+    VkPhysicalDeviceHostImageCopyFeaturesEXT hic_enable{};
+    hic_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT;
+#endif
     if (enable_hic) {
-        hic_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES;
         hic_enable.hostImageCopy = VK_TRUE;
-        hic_enable.pNext = p_next;
-        p_next = &hic_enable;
+        hic_enable.pNext = full_p_next;
+        full_p_next = &hic_enable;
     }
 #endif
 
@@ -193,21 +228,42 @@ bool VkContext::init_device(const std::string& cache_dir) {
 
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.pNext = p_next;
+    dci.pNext = full_p_next;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = static_cast<std::uint32_t>(enabled_exts.size());
     dci.ppEnabledExtensionNames = enabled_exts.data();
 
-    if (vk_.vkCreateDevice(physical_device_, &dci, nullptr, &device_) != VK_SUCCESS) {
-        // Retry with minimal Vulkan 1.1 features in case a driver rejects optional chains.
+    VkResult create_res = vk_.vkCreateDevice(physical_device_, &dci, nullptr, &device_);
+    if (create_res != VK_SUCCESS && enable_hic) {
+        // Retry without optional hostImageCopy while keeping dynamicRendering + sync2 active.
+        __android_log_print(
+            ANDROID_LOG_WARN, kTag,
+            "vkCreateDevice with hostImageCopy failed (%d); retrying without HIC",
+            static_cast<int>(create_res)
+        );
+        enable_hic = false;
+        if (use_hic_ext && !enabled_exts.empty()) {
+            enabled_exts.pop_back();
+            use_hic_ext = false;
+        }
+        dci.pNext = base_p_next;
+        dci.enabledExtensionCount = static_cast<std::uint32_t>(enabled_exts.size());
+        dci.ppEnabledExtensionNames = enabled_exts.data();
+        create_res = vk_.vkCreateDevice(physical_device_, &dci, nullptr, &device_);
+    }
+    if (create_res != VK_SUCCESS) {
+        // Final fallback: minimal Vulkan 1.1 with VK_KHR_swapchain only.
         enable_dyn_rendering = false;
         enable_sync2 = false;
         enable_hic = false;
+        use_hic_ext = false;
         dci.pNext = nullptr;
         dci.enabledExtensionCount = 1;
-        if (vk_.vkCreateDevice(physical_device_, &dci, nullptr, &device_) != VK_SUCCESS) {
-            __android_log_print(ANDROID_LOG_ERROR, kTag, "vkCreateDevice failed");
+        dci.ppEnabledExtensionNames = enabled_exts.data();
+        create_res = vk_.vkCreateDevice(physical_device_, &dci, nullptr, &device_);
+        if (create_res != VK_SUCCESS) {
+            __android_log_print(ANDROID_LOG_ERROR, kTag, "vkCreateDevice failed (%d)", static_cast<int>(create_res));
             shutdown();
             return false;
         }
@@ -222,6 +278,7 @@ bool VkContext::init_device(const std::string& cache_dir) {
     use_dynamic_rendering_ = enable_dyn_rendering && vk_.has_dynamic_rendering();
     use_sync2_ = enable_sync2 && vk_.has_sync2();
     use_host_image_copy_ = enable_hic && vk_.has_host_image_copy();
+    used_hic_ext_ = use_host_image_copy_ && use_hic_ext;
     vk_.active_version = negotiated_version_;
 
     load_pipeline_cache();
@@ -239,13 +296,14 @@ bool VkContext::init_device(const std::string& cache_dir) {
 
     __android_log_print(
         ANDROID_LOG_INFO, kTag,
-        "Vulkan %u.%u ready (%s) dynRender=%d sync2=%d hostImgCopy=%d",
+        "Vulkan %u.%u ready (%s) dynRender=%d sync2=%d hostImgCopy=%d (ext=%d)",
         VK_API_VERSION_MAJOR(negotiated_version_),
         VK_API_VERSION_MINOR(negotiated_version_),
         dev_props_.deviceName,
         use_dynamic_rendering_ ? 1 : 0,
         use_sync2_ ? 1 : 0,
-        use_host_image_copy_ ? 1 : 0
+        use_host_image_copy_ ? 1 : 0,
+        used_hic_ext_ ? 1 : 0
     );
     return true;
 }
@@ -296,6 +354,8 @@ bool VkContext::attach_surface(ANativeWindow* window) {
     }
     detach_surface();
 
+    const auto t0 = std::chrono::steady_clock::now();
+
     VkAndroidSurfaceCreateInfoKHR sci{};
     sci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
     sci.window = window;
@@ -314,7 +374,20 @@ bool VkContext::attach_surface(ANativeWindow* window) {
 
     const auto w = static_cast<std::uint32_t>(std::max(1, ANativeWindow_getWidth(window)));
     const auto h = static_cast<std::uint32_t>(std::max(1, ANativeWindow_getHeight(window)));
-    return create_swapchain_internal(w, h);
+    const bool ok = create_swapchain_internal(w, h, "attached");
+    if (ok) {
+        __android_log_print(
+            ANDROID_LOG_INFO, kTag,
+            "Swapchain attached %ux%u format=%d preTransform=0x%x imgs=%zu in %.2f ms",
+            swapchain_extent_.width,
+            swapchain_extent_.height,
+            static_cast<int>(swapchain_format_),
+            static_cast<unsigned>(current_transform_),
+            swapchain_images_.size(),
+            elapsed_ms(t0)
+        );
+    }
+    return ok;
 }
 
 void VkContext::detach_surface() noexcept {
@@ -332,13 +405,32 @@ bool VkContext::recreate_swapchain(std::uint32_t hint_width, std::uint32_t hint_
     if (device_ == VK_NULL_HANDLE || surface_ == VK_NULL_HANDLE) {
         return false;
     }
+    const auto t0 = std::chrono::steady_clock::now();
     vk_.vkDeviceWaitIdle(device_);
-    return create_swapchain_internal(hint_width, hint_height);
+    const bool ok = create_swapchain_internal(hint_width, hint_height, "recreated");
+    if (ok) {
+        __android_log_print(
+            ANDROID_LOG_INFO, kTag,
+            "Swapchain recreated %ux%u format=%d preTransform=0x%x imgs=%zu in %.2f ms",
+            swapchain_extent_.width,
+            swapchain_extent_.height,
+            static_cast<int>(swapchain_format_),
+            static_cast<unsigned>(current_transform_),
+            swapchain_images_.size(),
+            elapsed_ms(t0)
+        );
+    }
+    return ok;
 }
 
-bool VkContext::create_swapchain_internal(std::uint32_t hint_width, std::uint32_t hint_height) {
+bool VkContext::create_swapchain_internal(
+    std::uint32_t hint_width,
+    std::uint32_t hint_height,
+    const char* op_label
+) {
     VkSurfaceCapabilitiesKHR caps{};
     if (vk_.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device_, surface_, &caps) != VK_SUCCESS) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to query surface caps (%s)", op_label);
         return false;
     }
 
@@ -403,6 +495,7 @@ bool VkContext::create_swapchain_internal(std::uint32_t hint_width, std::uint32_
 
     VkSwapchainKHR new_sc = VK_NULL_HANDLE;
     if (vk_.vkCreateSwapchainKHR(device_, &ci, nullptr, &new_sc) != VK_SUCCESS) {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "vkCreateSwapchainKHR failed (%s)", op_label);
         return false;
     }
 
@@ -593,6 +686,10 @@ void VkContext::shutdown() noexcept {
     }
     vk_.unload();
     negotiated_version_ = 0;
+    use_dynamic_rendering_ = false;
+    use_sync2_ = false;
+    use_host_image_copy_ = false;
+    used_hic_ext_ = false;
 }
 
 } // namespace ptbf::vk

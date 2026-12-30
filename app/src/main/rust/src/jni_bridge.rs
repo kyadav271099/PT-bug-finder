@@ -26,7 +26,7 @@ use crate::models::{
     AnalysisReport, FlamegraphRequest, ParseProgress, PivotRequest, RuntimeMemoryBudget,
     TraceSummary,
 };
-use crate::parser::{ingest_from_fd, ingest_from_path};
+use crate::parser::{ingest_from_fd_named, ingest_from_path_named};
 use crate::query::{compute_pivot, list_presets, list_processes, run_sql};
 use crate::viewport_bridge::export_viewport_into;
 
@@ -47,6 +47,7 @@ struct TraceMeta {
     db: Option<TraceDatabase>,
     summary: Option<TraceSummary>,
     last_report: Option<AnalysisReport>,
+    format_label: Option<String>,
     load_error: Option<String>,
 }
 
@@ -98,17 +99,33 @@ fn to_jstring(env: &mut JNIEnv, res: Result<String, String>) -> jstring {
     }
 }
 
-fn ensure_report(handle: &TraceHandle, target_upid: Option<i64>, t0: Option<i64>, t1: Option<i64>) -> Result<AnalysisReport, String> {
+fn ensure_report(
+    handle: &TraceHandle,
+    target_upid: Option<i64>,
+    t0: Option<i64>,
+    t1: Option<i64>,
+) -> Result<AnalysisReport, String> {
     let (start_ts, end_ts) = {
-        let m = handle.meta.lock().map_err(|_| "Handle metadata lock poisoned".to_string())?;
+        let m = handle
+            .meta
+            .lock()
+            .map_err(|_| "Handle metadata lock poisoned".to_string())?;
         let s = m.summary.as_ref();
         (
             s.map(|x| x.start_ts_ns).unwrap_or(0),
             s.map(|x| x.end_ts_ns).unwrap_or(0),
         )
     };
-    let report = analyze_trace(&handle.db_path, handle.budget, start_ts, end_ts, target_upid, t0, t1)
-        .map_err(|e| e.to_string())?;
+    let report = analyze_trace(
+        &handle.db_path,
+        handle.budget,
+        start_ts,
+        end_ts,
+        target_upid,
+        t0,
+        t1,
+    )
+    .map_err(|e| e.to_string())?;
     if target_upid.is_none() && t0.is_none() && t1.is_none() {
         if let Ok(mut m) = handle.meta.lock() {
             m.last_report = Some(report.clone());
@@ -117,10 +134,8 @@ fn ensure_report(handle: &TraceHandle, target_upid: Option<i64>, t0: Option<i64>
     Ok(report)
 }
 
-fn spawn_load_job(
-    display_name: String,
-    source: LoadSource,
-) -> Result<i64, String> {
+fn spawn_load_job(display_name: String, source: LoadSource) -> Result<i64, String> {
+    init_logger();
     let handle_id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     let base_cache = cache_dir_store()
         .lock()
@@ -129,11 +144,13 @@ fn spawn_load_job(
     let trace_dir = base_cache.join(format!("trace_{handle_id}"));
     let budget = RuntimeMemoryBudget::detect();
     let progress = Arc::new(ParseProgress::new(0));
-    progress.stage.store(ParseProgress::STAGE_DETECT, Ordering::Release);
+    progress
+        .stage
+        .store(ParseProgress::STAGE_DETECT, Ordering::Release);
 
     let db_path = trace_dir.join("pt_active_trace.db");
     let handle = Arc::new(TraceHandle {
-        display_name,
+        display_name: display_name.clone(),
         db_path,
         budget,
         progress: progress.clone(),
@@ -141,6 +158,7 @@ fn spawn_load_job(
             db: None,
             summary: None,
             last_report: None,
+            format_label: None,
             load_error: None,
         }),
     });
@@ -149,28 +167,46 @@ fn spawn_load_job(
         map.insert(handle_id, handle.clone());
     }
 
+    let source_kind = match &source {
+        LoadSource::Fd(fd) => format!("fd={fd}"),
+        LoadSource::Path(p) => format!("path={}", p.display()),
+    };
+    log::info!("spawn_load_job[{handle_id}]: start '{display_name}' ({source_kind})");
+
     let spawn_res = std::thread::Builder::new()
         .name(format!("ptbf-load-{handle_id}"))
         .spawn(move || {
             let mut db = match TraceDatabase::create_or_reset(&trace_dir, budget) {
                 Ok(d) => d,
                 Err(e) => {
-                    progress.stage.store(ParseProgress::STAGE_ERROR, Ordering::Release);
+                    let msg = e.to_string();
+                    log::error!(
+                        "spawn_load_job[{handle_id}]: failed to create DB for '{display_name}': {msg}"
+                    );
                     if let Ok(mut m) = handle.meta.lock() {
-                        m.load_error = Some(e.to_string());
+                        m.load_error = Some(msg);
                     }
+                    progress
+                        .stage
+                        .store(ParseProgress::STAGE_ERROR, Ordering::Release);
                     return;
                 }
             };
 
             let res = match source {
-                LoadSource::Fd(fd) => ingest_from_fd(fd, &mut db, budget, &progress),
-                LoadSource::Path(p) => ingest_from_path(&p, &mut db, budget, &progress),
+                LoadSource::Fd(fd) => {
+                    ingest_from_fd_named(fd, &display_name, &mut db, budget, &progress)
+                }
+                LoadSource::Path(p) => {
+                    ingest_from_path_named(&p, &display_name, &mut db, budget, &progress)
+                }
             };
 
             match res {
-                Ok(summary) => {
-                    progress.stage.store(ParseProgress::STAGE_ANALYZE, Ordering::Release);
+                Ok(outcome) => {
+                    progress
+                        .stage
+                        .store(ParseProgress::STAGE_ANALYZE, Ordering::Release);
                     let report = analyze_trace(
                         &db.db_path,
                         budget,
@@ -181,18 +217,49 @@ fn spawn_load_job(
                         None,
                     )
                     .ok();
+                    let bug_count = report.as_ref().map(|r| r.total_findings).unwrap_or(0);
+                    let s = &outcome.summary;
+                    log::info!(
+                        "Loaded trace[{handle_id}] '{}' ok in {} ms: format={} mode={} st_size={}B read={}B packets={} comp_inflated={} tracks={} slices={} sched={} counters={} frames={} logs={} bugs={} bounds={}..{}",
+                        display_name,
+                        outcome.elapsed_ms,
+                        outcome.format_label,
+                        outcome.ingestion_mode,
+                        outcome.st_size_bytes,
+                        outcome.bytes_read,
+                        outcome.packets_decoded,
+                        outcome.compressed_packets_inflated,
+                        s.track_count,
+                        s.slice_count,
+                        s.sched_count,
+                        s.counter_count,
+                        s.frame_count,
+                        s.log_count,
+                        bug_count,
+                        s.start_ts_ns,
+                        s.end_ts_ns
+                    );
                     if let Ok(mut m) = handle.meta.lock() {
-                        m.summary = Some(summary);
+                        m.format_label = Some(outcome.format_label);
+                        m.summary = Some(outcome.summary);
                         m.last_report = report;
                         m.db = Some(db);
                     }
-                    progress.stage.store(ParseProgress::STAGE_DONE, Ordering::Release);
+                    progress
+                        .stage
+                        .store(ParseProgress::STAGE_DONE, Ordering::Release);
                 }
                 Err(e) => {
-                    progress.stage.store(ParseProgress::STAGE_ERROR, Ordering::Release);
+                    let msg = e.to_string();
+                    log::error!(
+                        "Failed to load trace[{handle_id}] '{display_name}': {msg}"
+                    );
                     if let Ok(mut m) = handle.meta.lock() {
-                        m.load_error = Some(e.to_string());
+                        m.load_error = Some(msg);
                     }
+                    progress
+                        .stage
+                        .store(ParseProgress::STAGE_ERROR, Ordering::Release);
                 }
             }
         });
@@ -201,6 +268,7 @@ fn spawn_load_job(
         if let Ok(mut map) = handle_map().lock() {
             map.remove(&handle_id);
         }
+        log::error!("Failed to spawn loader thread for handle {handle_id}: {e}");
         return Err(format!("Failed to spawn loader thread: {e}"));
     }
 
@@ -305,16 +373,31 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     level: jint,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        init_logger();
         if let Ok(map) = handle_map().lock() {
+            let mut db_count = 0usize;
             for handle in map.values() {
-                // Shrink SQLite caches safely without closing or invalidating any handle.
+                // Never drop active session metadata or track caches on TRIM_MEMORY_UI_HIDDEN (20).
                 if let Ok(m) = handle.meta.lock() {
                     if let Some(ref db) = m.db {
-                        db.shrink_memory();
+                        if level >= 40 {
+                            db.trim_background_caches();
+                        } else {
+                            db.shrink_memory();
+                        }
+                        db_count += 1;
                     }
                 }
             }
-            log::info!("onTrimMemory({level}): shrunk {} open trace DB caches", map.len());
+            let tier = if level >= 40 {
+                "background"
+            } else {
+                "ui_hidden_light"
+            };
+            log::info!(
+                "onTrimMemory({level}, tier={tier}): trimmed {db_count}/{} open trace DB caches",
+                map.len()
+            );
         }
     }));
 }
@@ -327,7 +410,9 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     display_name: JString,
 ) -> jlong {
     catch_unwind(AssertUnwindSafe(|| {
+        init_logger();
         if fd < 0 {
+            log::error!("nativeOpenTraceFd rejected negative fd={fd}");
             return -1;
         }
         let name = get_str(&mut env, &display_name).unwrap_or_else(|_| "trace.perfetto-trace".into());
@@ -344,7 +429,9 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     display_name: JString,
 ) -> jlong {
     catch_unwind(AssertUnwindSafe(|| {
+        init_logger();
         let Ok(p) = get_str(&mut env, &path) else {
+            log::error!("nativeOpenTracePath rejected invalid path");
             return -1;
         };
         let name = get_str(&mut env, &display_name).unwrap_or_else(|_| p.clone());
@@ -362,15 +449,81 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
         let handle = get_handle(handle_id)?;
         let snap = handle.progress.snapshot();
-        let err = handle.meta.lock().ok().and_then(|m| m.load_error.clone());
+        let (err, fmt_label, summary_opt) = match handle.meta.lock() {
+            Ok(m) => (m.load_error.clone(), m.format_label.clone(), m.summary.clone()),
+            Err(_) => (None, None, None),
+        };
+        let state = match snap.stage {
+            ParseProgress::STAGE_DONE => "READY",
+            ParseProgress::STAGE_ERROR => "ERROR",
+            _ => "LOADING",
+        };
+        let stage_name = match snap.stage {
+            ParseProgress::STAGE_DETECT => "detect",
+            ParseProgress::STAGE_DECOMPRESS => "decompress",
+            ParseProgress::STAGE_INGEST => "ingest",
+            ParseProgress::STAGE_INDEX => "index",
+            ParseProgress::STAGE_ANALYZE => "analyze",
+            ParseProgress::STAGE_DONE => "ready",
+            ParseProgress::STAGE_ERROR => "error",
+            _ => "idle",
+        };
+        let percent: u8 = if snap.stage == ParseProgress::STAGE_DONE {
+            100
+        } else if snap.stage == ParseProgress::STAGE_ERROR {
+            0
+        } else if snap.total_bytes > 0 {
+            ((snap.bytes_read.saturating_mul(100)) / snap.total_bytes).min(99) as u8
+        } else {
+            match snap.stage {
+                ParseProgress::STAGE_DETECT => 5,
+                ParseProgress::STAGE_DECOMPRESS => 20,
+                ParseProgress::STAGE_INGEST => 50,
+                ParseProgress::STAGE_INDEX => 80,
+                ParseProgress::STAGE_ANALYZE => 92,
+                _ => 0,
+            }
+        };
+        let slices = summary_opt
+            .as_ref()
+            .map(|s| s.slice_count.max(0) as u64)
+            .unwrap_or(snap.slices_ingested);
+        let sched = summary_opt
+            .as_ref()
+            .map(|s| s.sched_count.max(0) as u64)
+            .unwrap_or(snap.sched_ingested);
+        let tracks = summary_opt
+            .as_ref()
+            .map(|s| s.track_count.max(0) as u64)
+            .unwrap_or(snap.tracks_ingested);
+        let min_ns = summary_opt
+            .as_ref()
+            .map(|s| s.start_ts_ns)
+            .unwrap_or(snap.min_ts_ns);
+        let max_ns = summary_opt
+            .as_ref()
+            .map(|s| s.end_ts_ns)
+            .unwrap_or(snap.max_ts_ns);
+
         serde_json::to_string(&serde_json::json!({
             "handle": handle_id,
             "display_name": handle.display_name,
+            "state": state,
+            "percent": percent,
             "stage": snap.stage,
+            "stage_name": stage_name,
+            "format": fmt_label.unwrap_or_default(),
+            "packets": snap.packets_parsed,
+            "compressed_packets": snap.compressed_packets,
+            "slices": slices,
+            "sched": sched,
+            "tracks": tracks,
+            "minNs": min_ns,
+            "maxNs": max_ns,
             "total_bytes": snap.total_bytes,
             "bytes_read": snap.bytes_read,
             "packets_parsed": snap.packets_parsed,
-            "slices_ingested": snap.slices_ingested,
+            "slices_ingested": slices,
             "rss_bytes": snap.rss_bytes,
             "cancelled": snap.cancelled,
             "error": err,
@@ -408,7 +561,10 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
         let handle = get_handle(handle_id)?;
         let (summary, report) = {
-            let m = handle.meta.lock().map_err(|_| "Meta lock poisoned".to_string())?;
+            let m = handle
+                .meta
+                .lock()
+                .map_err(|_| "Meta lock poisoned".to_string())?;
             (m.summary.clone(), m.last_report.clone())
         };
         let conn = open_readonly_at(
@@ -453,7 +609,11 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
 ) -> jstring {
     let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
         let handle = get_handle(handle_id)?;
-        let upid_opt = if target_upid > 0 { Some(target_upid) } else { None };
+        let upid_opt = if target_upid > 0 {
+            Some(target_upid)
+        } else {
+            None
+        };
         let (t0, t1) = if end_ns > start_ns && start_ns >= 0 {
             (Some(start_ns), Some(end_ns))
         } else {
@@ -483,7 +643,8 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
             .ok()
             .and_then(|m| m.summary.as_ref().map(|s| (s.start_ts_ns, s.end_ts_ns)))
             .unwrap_or((0, 0));
-        let conn = open_readonly_at(&handle.db_path, handle.budget, s0, s1).map_err(|e| e.to_string())?;
+        let conn = open_readonly_at(&handle.db_path, handle.budget, s0, s1)
+            .map_err(|e| e.to_string())?;
         let res = run_sql(&conn, &query, max_rows.max(1) as usize).map_err(|e| e.to_string())?;
         serde_json::to_string(&res).map_err(|e| e.to_string())
     }))
@@ -508,7 +669,8 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
             .ok()
             .and_then(|m| m.summary.as_ref().map(|s| (s.start_ts_ns, s.end_ts_ns)))
             .unwrap_or((0, 0));
-        let conn = open_readonly_at(&handle.db_path, handle.budget, s0, s1).map_err(|e| e.to_string())?;
+        let conn = open_readonly_at(&handle.db_path, handle.budget, s0, s1)
+            .map_err(|e| e.to_string())?;
         let rows = compute_pivot(&conn, &req).map_err(|e| e.to_string())?;
         serde_json::to_string(&rows).map_err(|e| e.to_string())
     }))
@@ -533,7 +695,8 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
             .ok()
             .and_then(|m| m.summary.as_ref().map(|s| (s.start_ts_ns, s.end_ts_ns)))
             .unwrap_or((0, 0));
-        let conn = open_readonly_at(&handle.db_path, handle.budget, s0, s1).map_err(|e| e.to_string())?;
+        let conn = open_readonly_at(&handle.db_path, handle.budget, s0, s1)
+            .map_err(|e| e.to_string())?;
         let fg = build_flamegraph(&conn, &req).map_err(|e| e.to_string())?;
         serde_json::to_string(&fg).map_err(|e| e.to_string())
     }))
@@ -550,7 +713,8 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
 ) -> jstring {
     let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
         let handle = get_handle(handle_id)?;
-        let conn = open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
+        let conn =
+            open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
         let (name, cat, ts, dur, self_dur, depth, asid, tname, tid, pname): (
             String,
             String,
@@ -644,7 +808,8 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
                 }
             }
         }
-        let conn = open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
+        let conn =
+            open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
         let pivot = compute_pivot(
             &conn,
             &PivotRequest {
@@ -683,7 +848,8 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
         let q = get_str(&mut env, &query)?;
         let pattern = format!("%{}%", q.trim());
         let cap = limit.clamp(1, 500) as i64;
-        let conn = open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
+        let conn =
+            open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
         let mut hits = Vec::new();
         {
             let mut stmt = conn
@@ -695,7 +861,9 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
                      ORDER BY s.dur DESC LIMIT ?2",
                 )
                 .map_err(|e| e.to_string())?;
-            let mut rows = stmt.query(params![pattern, cap]).map_err(|e| e.to_string())?;
+            let mut rows = stmt
+                .query(params![pattern, cap])
+                .map_err(|e| e.to_string())?;
             while let Ok(Some(r)) = rows.next() {
                 hits.push(serde_json::json!({
                     "kind": "slice",
@@ -715,7 +883,9 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
                      ORDER BY ts ASC LIMIT ?2",
                 )
                 .map_err(|e| e.to_string())?;
-            let mut rows = stmt.query(params![pattern, cap / 2 + 10]).map_err(|e| e.to_string())?;
+            let mut rows = stmt
+                .query(params![pattern, cap / 2 + 10])
+                .map_err(|e| e.to_string())?;
             while let Ok(Some(r)) = rows.next() {
                 hits.push(serde_json::json!({
                     "kind": "log",
@@ -782,10 +952,20 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
         } else {
             None
         };
-        match export_viewport_into(&conn, req.ts_start_ns, req.ts_end_ns, req.max_slices, fg.as_ref(), dst) {
+        match export_viewport_into(
+            &conn,
+            req.ts_start_ns,
+            req.ts_end_ns,
+            req.max_slices,
+            fg.as_ref(),
+            dst,
+        ) {
             Ok(n) => n as i32,
             Err(crate::models::EngineError::BufferTooSmall { needed, .. }) => -(needed as i32),
-            Err(_) => -6,
+            Err(e) => {
+                log::error!("export_viewport_into failed for handle {handle_id}: {e}");
+                -6
+            }
         }
     }))
     .unwrap_or(-99)
@@ -840,7 +1020,12 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
         };
         let report = match report_opt {
             Some(r) => r,
-            None => match ensure_report(&handle, req.focus.target_upid, req.focus.ts_start_ns, req.focus.ts_end_ns) {
+            None => match ensure_report(
+                &handle,
+                req.focus.target_upid,
+                req.focus.ts_start_ns,
+                req.focus.ts_end_ns,
+            ) {
                 Ok(r) => r,
                 Err(_) => return -8,
             },
@@ -889,14 +1074,18 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
         let raw = get_str(&mut env, &options_json)?;
         let opts: ExportOptions = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         let (summary, report_opt) = {
-            let m = handle.meta.lock().map_err(|_| "Meta lock poisoned".to_string())?;
+            let m = handle
+                .meta
+                .lock()
+                .map_err(|_| "Meta lock poisoned".to_string())?;
             (m.summary.clone(), m.last_report.clone())
         };
         let report = match report_opt {
             Some(r) => r,
             None => ensure_report(&handle, opts.target_upid, None, None)?,
         };
-        let conn = open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
+        let conn =
+            open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
         generate_copy_payload(&conn, summary.as_ref(), &report, &opts).map_err(|e| e.to_string())
     }))
     .unwrap_or_else(|_| Err("Panic in nativeGenerateCopyPayload".into()));
@@ -916,14 +1105,18 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
         let raw = get_str(&mut env, &options_json)?;
         let opts: ExportOptions = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         let (summary, report_opt) = {
-            let m = handle.meta.lock().map_err(|_| "Meta lock poisoned".to_string())?;
+            let m = handle
+                .meta
+                .lock()
+                .map_err(|_| "Meta lock poisoned".to_string())?;
             (m.summary.clone(), m.last_report.clone())
         };
         let report = match report_opt {
             Some(r) => r,
             None => ensure_report(&handle, opts.target_upid, None, None)?,
         };
-        let conn = open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
+        let conn =
+            open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
         let res = export_to_fd(&conn, summary.as_ref(), &report, &opts, out_fd)
             .map_err(|e| e.to_string())?;
         serde_json::to_string(&res).map_err(|e| e.to_string())

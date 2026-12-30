@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -67,10 +66,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.window.core.layout.WindowSizeClass
 import com.perfetto.ptbugfinder.compat.LocalNetworkPermissionHelper
+import com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge
 import com.perfetto.ptbugfinder.ui.AppTab
 import com.perfetto.ptbugfinder.ui.ExportFormatSpec
 import com.perfetto.ptbugfinder.ui.MainUiState
 import com.perfetto.ptbugfinder.ui.MainViewModel
+import com.perfetto.ptbugfinder.ui.SearchHitUi
 import com.perfetto.ptbugfinder.ui.components.CopyExportBottomSheet
 import com.perfetto.ptbugfinder.ui.screens.AiAssistantScreen
 import com.perfetto.ptbugfinder.ui.screens.BugFinderScreen
@@ -86,6 +87,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // Initialize Vulkan render thread using Activity UI Context display density (never Application).
+        if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeInit(
+                applicationContext.cacheDir.absolutePath,
+                resources.displayMetrics.density.coerceIn(1f, 6f),
+            )
+        }
         handleIncomingIntent(intent)
         setContent {
             PTBugFinderTheme {
@@ -96,26 +104,33 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         val uri: Uri? = when (intent.action) {
-            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_VIEW -> intent.data ?: extractClipDataUri(intent)
             Intent.ACTION_SEND -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val streamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 } else {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
+                streamUri ?: extractClipDataUri(intent)
             }
             else -> null
         }
         if (uri != null) {
             viewModel.openTraceUri(uri)
         }
+    }
+
+    private fun extractClipDataUri(intent: Intent): Uri? {
+        val clip = intent.clipData ?: return null
+        return if (clip.itemCount > 0) clip.getItemAt(0)?.uri else null
     }
 }
 
@@ -148,13 +163,16 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
         viewModel.clearStatusMessage()
     }
 
-    val openTracePicker = {
-        openDocLauncher.launch(arrayOf("*/*"))
+    // Use */* so Android SAF never grays out .perfetto-trace / .pftrace files.
+    val openTracePicker: () -> Unit = remember(openDocLauncher) {
+        { openDocLauncher.launch(arrayOf("*/*")) }
     }
 
-    val triggerSave: (ExportFormatSpec, String) -> Unit = { spec, dataset ->
-        viewModel.setPendingSaveFormat(spec, dataset)
-        createDocLauncher.launch("pt_bug_finder_report.${spec.fileExt}")
+    val triggerSave: (ExportFormatSpec, String) -> Unit = remember(createDocLauncher, viewModel) {
+        { spec, dataset ->
+            viewModel.setPendingSaveFormat(spec, dataset)
+            createDocLauncher.launch("pt_bug_finder_report.${spec.fileExt}")
+        }
     }
 
     Scaffold(
@@ -183,6 +201,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
             if (!isExpanded) {
                 NavigationBar(
                     modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars),
+                    tonalElevation = 0.dp,
                 ) {
                     AppTab.entries.forEach { tab ->
                         NavigationBarItem(
@@ -223,12 +242,14 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                     state = state,
                     isExpanded = true,
                     onOpenTrace = openTracePicker,
+                    onDismissError = viewModel::clearLoadError,
                     onToggleSidebar = viewModel::toggleTrackSidebar,
                     onToggleJankOnly = viewModel::toggleJankOnly,
                     onTogglePinMain = viewModel::togglePinMainThreads,
                     onCycleClock = viewModel::cycleTimeDisplayMode,
                     onJumpWorstJank = viewModel::jumpToWorstJank,
                     onHitTest = viewModel::onVulkanHitTest,
+                    onSurfaceReady = viewModel::resubmitCurrentViewport,
                     onViewportChanged = { viewModel.refreshViewportBuffer(false) },
                     onSelectProcess = viewModel::selectTargetProcess,
                     onAskAiSlice = { s ->
@@ -264,12 +285,14 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                         state = state,
                         isExpanded = isExpanded,
                         onOpenTrace = openTracePicker,
+                        onDismissError = viewModel::clearLoadError,
                         onToggleSidebar = viewModel::toggleTrackSidebar,
                         onToggleJankOnly = viewModel::toggleJankOnly,
                         onTogglePinMain = viewModel::togglePinMainThreads,
                         onCycleClock = viewModel::cycleTimeDisplayMode,
                         onJumpWorstJank = viewModel::jumpToWorstJank,
                         onHitTest = viewModel::onVulkanHitTest,
+                        onSurfaceReady = viewModel::resubmitCurrentViewport,
                         onViewportChanged = { viewModel.refreshViewportBuffer(false) },
                         onSelectProcess = viewModel::selectTargetProcess,
                         onAskAiSlice = { s ->
@@ -316,6 +339,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                         onSelectSource = viewModel::setFlameSource,
                         onPivotQueryChange = viewModel::setFlamePivotQuery,
                         onApplyPivot = viewModel::refreshFlamegraph,
+                        onSurfaceReady = viewModel::resubmitCurrentViewport,
                         modifier = Modifier.weight(1f),
                     )
                     AppTab.AI_ASSISTANT -> AiAssistantScreen(
@@ -374,11 +398,15 @@ private fun WorkspaceOmnibox(
     onSelectProcess: (Long?) -> Unit,
     onOpenCommands: () -> Unit,
     onOpenExport: () -> Unit,
-    onSelectSearchHit: (com.perfetto.ptbugfinder.ui.SearchHitUi) -> Unit,
+    onSelectSearchHit: (SearchHitUi) -> Unit,
 ) {
     var procMenuOpen by remember { mutableStateOf(false) }
 
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 2.dp) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+    ) {
         Column {
             Row(
                 modifier = Modifier
@@ -448,7 +476,10 @@ private fun WorkspaceOmnibox(
                         .padding(horizontal = 16.dp, vertical = 4.dp)
                         .testTag("search_results_list"),
                 ) {
-                    items(state.searchResults.take(6)) { hit ->
+                    items(
+                        items = state.searchResults.take(6),
+                        key = { "${it.kind}_${it.id}_${it.tsNs}" },
+                    ) { hit ->
                         TextButton(
                             onClick = { onSelectSearchHit(hit) },
                             modifier = Modifier.fillMaxWidth(),

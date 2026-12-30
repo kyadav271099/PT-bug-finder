@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 
 use ahash::AHashMap;
 use serde::{Deserialize, Serialize};
@@ -119,7 +119,12 @@ pub struct ParseProgress {
     pub total_bytes: AtomicU64,
     pub bytes_read: AtomicU64,
     pub packets_parsed: AtomicU64,
+    pub compressed_packets: AtomicU64,
     pub slices_ingested: AtomicU64,
+    pub sched_ingested: AtomicU64,
+    pub tracks_ingested: AtomicU64,
+    pub min_ts_ns: AtomicI64,
+    pub max_ts_ns: AtomicI64,
     pub rss_bytes: AtomicU64,
     pub cancelled: AtomicBool,
 }
@@ -140,7 +145,12 @@ impl ParseProgress {
             total_bytes: AtomicU64::new(total_bytes),
             bytes_read: AtomicU64::new(0),
             packets_parsed: AtomicU64::new(0),
+            compressed_packets: AtomicU64::new(0),
             slices_ingested: AtomicU64::new(0),
+            sched_ingested: AtomicU64::new(0),
+            tracks_ingested: AtomicU64::new(0),
+            min_ts_ns: AtomicI64::new(0),
+            max_ts_ns: AtomicI64::new(0),
             rss_bytes: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
         }
@@ -152,7 +162,12 @@ impl ParseProgress {
             total_bytes: self.total_bytes.load(Ordering::Relaxed),
             bytes_read: self.bytes_read.load(Ordering::Relaxed),
             packets_parsed: self.packets_parsed.load(Ordering::Relaxed),
+            compressed_packets: self.compressed_packets.load(Ordering::Relaxed),
             slices_ingested: self.slices_ingested.load(Ordering::Relaxed),
+            sched_ingested: self.sched_ingested.load(Ordering::Relaxed),
+            tracks_ingested: self.tracks_ingested.load(Ordering::Relaxed),
+            min_ts_ns: self.min_ts_ns.load(Ordering::Relaxed),
+            max_ts_ns: self.max_ts_ns.load(Ordering::Relaxed),
             rss_bytes: self.rss_bytes.load(Ordering::Relaxed),
             cancelled: self.cancelled.load(Ordering::Acquire),
         }
@@ -174,7 +189,12 @@ pub struct ParseProgressSnapshot {
     pub total_bytes: u64,
     pub bytes_read: u64,
     pub packets_parsed: u64,
+    pub compressed_packets: u64,
     pub slices_ingested: u64,
+    pub sched_ingested: u64,
+    pub tracks_ingested: u64,
+    pub min_ts_ns: i64,
+    pub max_ts_ns: i64,
     pub rss_bytes: u64,
     pub cancelled: bool,
 }
@@ -273,6 +293,8 @@ impl StringArena {
 pub enum TraceFormat {
     PerfettoProtobuf,
     PerfettoGzip,
+    PerfettoZlib,
+    PerfettoZip,
     SystraceHtml,
     RawFtraceText,
     ChromeTraceJson,
@@ -284,6 +306,8 @@ impl TraceFormat {
         match self {
             Self::PerfettoProtobuf => "perfetto_pb",
             Self::PerfettoGzip => "perfetto_gz",
+            Self::PerfettoZlib => "perfetto_zlib",
+            Self::PerfettoZip => "perfetto_zip",
             Self::SystraceHtml => "systrace_html",
             Self::RawFtraceText => "raw_ftrace",
             Self::ChromeTraceJson => "chrome_json",

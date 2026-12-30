@@ -43,10 +43,10 @@ struct FrameResources {
     bool query_written = false;
 };
 
-/// Pure Vulkan instanced timeline & flamegraph renderer (< 5 draw calls/frame).
-/// Uses triple-buffered persistently mapped HOST_VISIBLE | HOST_COHERENT SSBOs,
-/// dynamic rendering (1.3/1.4) or VkRenderPass (1.1), and Host Image Copy (1.4)
-/// or staging buffer upload for the embedded SDF glyph atlas.
+/// Pure Vulkan instanced timeline & flamegraph renderer (<= 3 draw calls/frame).
+/// Pipelines, descriptor pools/sets, triple-buffered persistently mapped SSBOs, and the
+/// embedded SDF glyph atlas stay alive across surface detach/re-attach cycles and are
+/// destroyed strictly during `shutdown()` (app exit / `nativeDestroy`).
 class VkRenderer {
 public:
     VkRenderer(VkContext& ctx, const font::AtlasData& atlas);
@@ -59,6 +59,14 @@ public:
     bool rebuild_pipelines();
     void shutdown() noexcept;
 
+    /// Returns true if pipelines must be rebuilt for the current swapchain/render pass.
+    [[nodiscard]] bool needs_pipeline_rebuild(VkFormat swapchain_fmt) const noexcept {
+        return !initialized_ || !ctx_.use_dynamic_rendering() || pipeline_format_ != swapchain_fmt;
+    }
+
+    [[nodiscard]] VkFormat pipeline_format() const noexcept { return pipeline_format_; }
+    [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+
     /// Uploads geometry and submits one frame. Returns GPU frame duration (ns, or 0 if unavailable).
     bool render_frame(
         const timeline::FrameGeometry& geom,
@@ -69,7 +77,7 @@ public:
         bool& out_need_recreate_swapchain
     );
 
-    /// Trims oversized SSBO buffers on Android memory pressure.
+    /// Trims oversized SSBO buffers (> 2x initial capacity) on heavy memory pressure (level >= 40).
     void trim_buffers();
 
 private:
@@ -105,6 +113,7 @@ private:
     VkPipeline pipe_slice_ = VK_NULL_HANDLE;
     VkPipeline pipe_line_ = VK_NULL_HANDLE;
     VkPipeline pipe_text_ = VK_NULL_HANDLE;
+    VkFormat pipeline_format_ = VK_FORMAT_UNDEFINED;
 
     std::array<FrameResources, kMaxFramesInFlight> frames_{};
     std::uint32_t frame_index_ = 0;

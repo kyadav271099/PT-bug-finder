@@ -1,5 +1,6 @@
 package com.perfetto.ptbugfinder.ui
 
+import android.app.Activity
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -17,8 +18,10 @@ import com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge
 import com.perfetto.ptbugfinder.nativebridge.NativeRustBridge
 import com.perfetto.ptbugfinder.storage.SecureKeyStore
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -213,6 +216,7 @@ data class MainUiState(
     val traceHandle: Long = -1L,
     val isLoadingTrace: Boolean = false,
     val loadStageLabel: String = "",
+    val loadFormatLabel: String = "",
     val loadProgressFraction: Float = 0f,
     val loadError: String? = null,
     val summary: TraceSummaryUi? = null,
@@ -330,8 +334,31 @@ val BUILTIN_AI_PROVIDERS: List<AiProviderPreset> = listOf(
     ),
 )
 
+private val SYSTEM_PROCESS_NAMES = setOf(
+    "system_server",
+    "surfaceflinger",
+    "zygote",
+    "zygote64",
+    "init",
+    "logd",
+    "servicemanager",
+    "hwservicemanager",
+    "netd",
+    "vold",
+    "adbd",
+    "traced",
+    "traced_probes",
+    "perfetto",
+    "statsd",
+    "audioserver",
+    "cameraserver",
+    "mediaserver",
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
+    // Used strictly for non-UI services (cacheDir, ContentResolver, ClipboardManager, SharedPreferences).
+    // Never passed to WindowManager, Display, Toast, or UI metrics.
     private val appCtx: Context = application.applicationContext
     private val keyStore = SecureKeyStore(appCtx)
 
@@ -344,10 +371,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ByteBuffer.allocateDirect(4 * 1024 * 1024).order(ByteOrder.LITTLE_ENDIAN),
     )
     private var activePingPong = 0
+    private val viewportLock = Any()
+    private var lastUploadedSlot = -1
+    private var lastUploadedBytes = 0
+    private var lastUploadedIncludeFlame = false
+    private var lastBoundStartNs = 0L
+    private var lastBoundEndNs = 0L
+    private var activeTempImportFile: File? = null
 
     private var loadPollJob: Job? = null
     private var perfPollJob: Job? = null
     private var viewportRefreshJob: Job? = null
+    private var bugScanJob: Job? = null
     private val aiBuffer = StringBuilder()
 
     init {
@@ -375,6 +410,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         loadPollJob?.cancel()
         perfPollJob?.cancel()
         viewportRefreshJob?.cancel()
+        bugScanJob?.cancel()
+        cleanupTempImportFile()
         val jobId = _state.value.aiActiveJobId
         if (jobId > 0 && NativeRustBridge.isLoaded) {
             NativeRustBridge.nativeCancelAiAnalysis(jobId)
@@ -400,12 +437,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (tab == AppTab.FLAMEGRAPH && _state.value.traceHandle > 0) {
                 refreshFlamegraph()
             } else if (tab == AppTab.TIMELINE && _state.value.traceHandle > 0) {
-                refreshViewportBuffer(includeFlamegraph = false)
+                resubmitCurrentViewport()
             }
         }
     }
 
     fun clearStatusMessage() = _state.update { it.copy(statusMessage = null) }
+    fun clearLoadError() = _state.update { it.copy(loadError = null) }
     fun setShowCommandPalette(show: Boolean) = _state.update { it.copy(showCommandPalette = show) }
     fun setShowCopyExportSheet(show: Boolean) = _state.update { it.copy(showCopyExportSheet = show) }
     fun toggleTrackSidebar() = _state.update { it.copy(trackSidebarVisible = !it.trackSidebarVisible) }
@@ -442,36 +480,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(selectedUpid = upid) }
         if (_state.value.traceHandle > 0) {
             runBugScan()
-            refreshViewportBuffer(includeFlamegraph = false)
+            refreshViewportBuffer(includeFlamegraph = _state.value.activeTab == AppTab.FLAMEGRAPH)
         }
     }
 
     fun openTraceUri(uri: Uri) {
         if (!NativeRustBridge.isLoaded) {
-            postStatus("Rust trace engine not bundled in this build")
+            _state.update {
+                it.copy(
+                    isLoadingTrace = false,
+                    loadError = "Rust trace engine (libptbugfinder_rust.so) is not bundled in this build.",
+                )
+            }
             return
         }
-        val displayName = resolveDisplayName(uri) ?: "trace.perfetto-trace"
+        loadPollJob?.cancel()
+        bugScanJob?.cancel()
+        viewportRefreshJob?.cancel()
+
+        _state.update {
+            it.copy(
+                isLoadingTrace = true,
+                loadStageLabel = "Opening trace file…",
+                loadFormatLabel = "",
+                loadProgressFraction = 0.02f,
+                loadError = null,
+                selectedSlice = null,
+                areaSummaryText = null,
+                activeTab = AppTab.TIMELINE,
+            )
+        }
+
         viewModelScope.launch {
-            val handle = withContext(Dispatchers.IO) {
-                val pfd: ParcelFileDescriptor? = runCatching {
-                    appCtx.contentResolver.openFileDescriptor(uri, "r")
-                }.getOrNull()
-                if (pfd == null) {
-                    -1L
-                } else {
-                    // Ownership transfers strictly to Rust via detachFd(); NEVER close `pfd`.
-                    val detachedFd = pfd.detachFd()
-                    NativeRustBridge.nativeOpenTraceFd(detachedFd, displayName)
-                }
+            val openResult = withContext(Dispatchers.IO) {
+                openTraceFromUriOnIo(uri)
             }
+            val handle = openResult.first
+            val errorMsg = openResult.second
             if (handle <= 0L) {
-                _state.update { it.copy(isLoadingTrace = false, loadError = "Could not open trace descriptor ($handle)") }
+                _state.update {
+                    it.copy(
+                        isLoadingTrace = false,
+                        loadStageLabel = "",
+                        loadProgressFraction = 0f,
+                        loadError = errorMsg ?: "Could not open trace file (error $handle).",
+                    )
+                }
                 return@launch
             }
+
             val prev = _state.value.traceHandle
-            if (prev > 0L) {
-                withContext(Dispatchers.IO) { NativeRustBridge.nativeCloseTrace(prev) }
+            if (prev > 0L && prev != handle) {
+                withContext(Dispatchers.IO) {
+                    NativeRustBridge.nativeCloseTrace(prev)
+                }
+            }
+            synchronized(viewportLock) {
+                lastUploadedSlot = -1
+                lastUploadedBytes = 0
+                lastBoundStartNs = 0L
+                lastBoundEndNs = 0L
             }
             _state.update {
                 it.copy(
@@ -480,63 +548,222 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     loadStageLabel = "Detecting trace format…",
                     loadProgressFraction = 0.05f,
                     loadError = null,
-                    selectedSlice = null,
-                    areaSummaryText = null,
-                    activeTab = AppTab.TIMELINE,
+                    summary = null,
+                    processes = emptyList(),
+                    selectedUpid = null,
+                    report = AnalysisReportUi(),
                 )
             }
             pollTraceLoad(handle)
         }
     }
 
+    /**
+     * Safely opens a SAF/content/file URI with zero leaked Cursor/ParcelFileDescriptor/InputStream:
+     * 1. Queries DISPLAY_NAME with `.use { }`.
+     * 2. Tries `openFileDescriptor(uri, "r")`; detaches FD strictly when handing ownership to Rust,
+     *    closing `pfd` in `finally` if anything fails before detach.
+     * 3. Falls back to `openInputStream(uri)?.use { }` streaming into a cache temp file passed to
+     *    `nativeOpenTracePath` for virtual document providers (Drive, email attachments, etc.).
+     */
+    private fun openTraceFromUriOnIo(uri: Uri): Pair<Long, String?> {
+        val displayName = resolveDisplayNameOnIo(uri) ?: "trace.perfetto-trace"
+        var lastError: String? = null
+
+        val pfd: ParcelFileDescriptor? = try {
+            appCtx.contentResolver.openFileDescriptor(uri, "r")
+        } catch (e: Exception) {
+            lastError = "openFileDescriptor failed: ${e.message ?: e::class.java.simpleName}"
+            null
+        }
+
+        if (pfd != null) {
+            var detached = false
+            val fdHandle = try {
+                val detachedFd = pfd.detachFd()
+                detached = true
+                NativeRustBridge.nativeOpenTraceFd(detachedFd, displayName)
+            } catch (e: Exception) {
+                lastError = "Trace FD ingestion failed: ${e.message ?: e::class.java.simpleName}"
+                -1L
+            } finally {
+                if (!detached) {
+                    runCatching { pfd.close() }
+                }
+            }
+            if (fdHandle > 0L) {
+                cleanupTempImportFile()
+                return fdHandle to null
+            }
+            if (lastError == null) {
+                lastError = "Native FD open returned code $fdHandle"
+            }
+        }
+
+        // Virtual provider fallback: stream content URI into an app-private cache temp file.
+        val importsDir = File(appCtx.cacheDir, "imports").apply { mkdirs() }
+        val safeName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80).ifEmpty { "trace.bin" }
+        val tempFile = File(importsDir, "import_${System.currentTimeMillis()}_$safeName")
+        return try {
+            val stream = appCtx.contentResolver.openInputStream(uri)
+                ?: return -1L to (lastError ?: "Document provider returned null stream for $displayName")
+            stream.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                    output.flush()
+                }
+            }
+            if (tempFile.length() <= 0L) {
+                tempFile.delete()
+                return -1L to "Selected trace file is empty (0 bytes)."
+            }
+            val pathHandle = NativeRustBridge.nativeOpenTracePath(tempFile.absolutePath, displayName)
+            if (pathHandle > 0L) {
+                cleanupTempImportFile()
+                activeTempImportFile = tempFile
+                pathHandle to null
+            } else {
+                tempFile.delete()
+                pathHandle to "Could not open trace path (error $pathHandle)."
+            }
+        } catch (e: Exception) {
+            tempFile.delete()
+            -1L to (lastError ?: "Failed reading stream: ${e.message ?: e::class.java.simpleName}")
+        }
+    }
+
+    private fun cleanupTempImportFile() {
+        val old = activeTempImportFile
+        activeTempImportFile = null
+        if (old != null) {
+            runCatching { old.delete() }
+        }
+    }
+
     private fun pollTraceLoad(handle: Long) {
         loadPollJob?.cancel()
         loadPollJob = viewModelScope.launch(Dispatchers.Default) {
+            var badJsonCount = 0
             while (true) {
                 val raw = NativeRustBridge.nativeGetLoadProgress(handle)
                 val obj = runCatching { JSONObject(raw) }.getOrNull()
-                if (obj != null) {
-                    val stage = obj.optInt("stage", 0)
-                    val total = obj.optLong("total_bytes", 0L).coerceAtLeast(1L)
-                    val read = obj.optLong("bytes_read", 0L)
-                    val err = obj.optString("error").takeIf { it.isNotEmpty() && it != "null" }
-                    val frac = (read.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f)
-                    val label = when (stage) {
-                        1 -> "Detecting format…"
-                        2 -> "Decompressing stream…"
-                        3 -> "Streaming & indexing slices (${obj.optLong("slices_ingested")})…"
-                        4 -> "Building R-Tree & FTS5 indexes…"
-                        5 -> "Scanning bugs & improvements…"
+                if (obj == null) {
+                    badJsonCount++
+                    if (badJsonCount >= 12) {
+                        _state.update {
+                            it.copy(
+                                isLoadingTrace = false,
+                                loadError = "Trace loader returned invalid progress response: ${raw.take(180)}",
+                            )
+                        }
+                        break
+                    }
+                    delay(150L)
+                    continue
+                }
+                badJsonCount = 0
+
+                val stateStr = obj.optString("state", "")
+                val stage = obj.optInt("stage", 0)
+                val stageName = obj.optString("stage_name", "")
+                val fmt = obj.optString("format", "").takeIf { it.isNotEmpty() && it != "null" }.orEmpty()
+                val slices = obj.optLong("slices", obj.optLong("slices_ingested", 0L))
+                val total = obj.optLong("total_bytes", 0L)
+                val read = obj.optLong("bytes_read", 0L)
+                val percent = if (obj.has("percent")) {
+                    obj.optInt("percent", 0).coerceIn(0, 100)
+                } else if (total > 0L) {
+                    ((read.toDouble() / total.toDouble()) * 100.0).toInt().coerceIn(0, 99)
+                } else {
+                    0
+                }
+                val err = obj.optString("error").takeIf { it.isNotEmpty() && it != "null" }
+                val progressMinNs = obj.optLong("minNs", 0L)
+                val progressMaxNs = obj.optLong("maxNs", 0L)
+
+                val isReady = stateStr.equals("READY", ignoreCase = true) || stage == 6
+                val isError = stateStr.equals("ERROR", ignoreCase = true) || stage == 7
+
+                val baseLabel = when (stageName) {
+                    "detect" -> "Detecting format"
+                    "decompress" -> "Decompressing stream"
+                    "ingest" -> "Streaming & indexing slices"
+                    "index" -> "Building R-Tree & FTS5 indexes"
+                    "analyze" -> "Scanning bugs & improvements"
+                    "ready" -> "Ready"
+                    "error" -> "Failed"
+                    else -> when (stage) {
+                        1 -> "Detecting format"
+                        2 -> "Decompressing stream"
+                        3 -> "Streaming & indexing slices"
+                        4 -> "Building R-Tree & FTS5 indexes"
+                        5 -> "Scanning bugs & improvements"
                         6 -> "Ready"
                         7 -> "Failed"
-                        else -> "Loading…"
+                        else -> "Loading"
                     }
-                    _state.update { it.copy(loadStageLabel = label, loadProgressFraction = if (stage == 6) 1f else frac) }
-                    if (stage == 6) {
-                        loadOverviewAndBugs(handle)
-                        break
+                }
+                val fmtSuffix = if (fmt.isNotEmpty()) " ($fmt)" else ""
+                val sliceSuffix = if (slices > 0L) " · $slices slices" else ""
+                val label = if (isReady) {
+                    "Ready$fmtSuffix$sliceSuffix"
+                } else if (isError) {
+                    "Failed"
+                } else {
+                    "$baseLabel$fmtSuffix$sliceSuffix · $percent%"
+                }
+                val frac = if (isReady) 1f else (percent / 100f).coerceIn(0.02f, 0.99f)
+
+                _state.update {
+                    it.copy(
+                        loadStageLabel = label,
+                        loadFormatLabel = fmt,
+                        loadProgressFraction = frac,
+                    )
+                }
+
+                if (isReady) {
+                    loadOverviewAndDisplay(handle, progressMinNs, progressMaxNs)
+                    break
+                }
+                if (isError) {
+                    _state.update {
+                        it.copy(
+                            isLoadingTrace = false,
+                            loadStageLabel = "",
+                            loadProgressFraction = 0f,
+                            loadError = err ?: "Failed to parse trace file.",
+                        )
                     }
-                    if (stage == 7) {
-                        _state.update { it.copy(isLoadingTrace = false, loadError = err ?: "Failed to parse trace") }
-                        break
-                    }
+                    break
                 }
                 delay(120L)
             }
         }
     }
 
-    private suspend fun loadOverviewAndBugs(handle: Long) {
+    private suspend fun loadOverviewAndDisplay(handle: Long, fallbackMinNs: Long, fallbackMaxNs: Long) {
         val overviewRaw = NativeRustBridge.nativeGetTraceOverview(handle)
         val obj = runCatching { JSONObject(overviewRaw) }.getOrNull()
-        val summaryObj = obj?.optJSONObject("summary")
+        if (obj == null || obj.has("error")) {
+            val err = obj?.optString("error")?.takeIf { it.isNotEmpty() && it != "null" }
+                ?: "Failed to read trace overview."
+            _state.update { it.copy(isLoadingTrace = false, loadError = err) }
+            return
+        }
+
+        val summaryObj = obj.optJSONObject("summary")
         val summary = if (summaryObj != null) {
+            val rawStart = summaryObj.optLong("start_ts_ns", fallbackMinNs)
+            val rawEnd = summaryObj.optLong("end_ts_ns", fallbackMaxNs)
+            val minNs = if (rawEnd > rawStart) rawStart else fallbackMinNs
+            val maxNs = if (rawEnd > rawStart) rawEnd else fallbackMaxNs
             TraceSummaryUi(
                 displayName = obj.optString("display_name", "trace"),
                 format = summaryObj.optString("format", ""),
                 fileSizeBytes = summaryObj.optLong("file_size_bytes"),
-                startTsNs = summaryObj.optLong("start_ts_ns"),
-                endTsNs = summaryObj.optLong("end_ts_ns"),
+                startTsNs = minNs,
+                endTsNs = maxNs,
                 durationMs = summaryObj.optDouble("duration_ms"),
                 processCount = summaryObj.optLong("process_count"),
                 threadCount = summaryObj.optLong("thread_count"),
@@ -554,8 +781,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             null
         }
+
         val procs = buildList {
-            val arr = obj?.optJSONArray("processes")
+            val arr = obj.optJSONArray("processes")
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val p = arr.optJSONObject(i) ?: continue
@@ -564,7 +792,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         val presets = buildList {
-            val arr = obj?.optJSONArray("presets")
+            val arr = obj.optJSONArray("presets")
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val pr = arr.optJSONObject(i) ?: continue
@@ -572,49 +800,128 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+
+        // Auto-select the best user app process (prefer non-system process with the most slices).
+        val bestAppProcess = procs
+            .filter { p ->
+                val lower = p.name.trim().lowercase(Locale.US)
+                lower.isNotEmpty() && lower !in SYSTEM_PROCESS_NAMES && !lower.startsWith("kworker") && !lower.startsWith("migration")
+            }
+            .maxByOrNull { it.sliceCount }
+            ?: procs.maxByOrNull { it.sliceCount }
+        val autoUpid = bestAppProcess?.upid
+
         _state.update {
             it.copy(
                 isLoadingTrace = false,
+                loadError = null,
                 summary = summary,
                 processes = procs,
+                selectedUpid = autoUpid,
                 presets = presets,
                 statusMessage = "Loaded ${summary?.displayName ?: "trace"} (${summary?.sliceCount ?: 0} slices)",
             )
         }
-        if (summary != null && NativeRendererBridge.isLoaded) {
-            NativeRendererBridge.nativeFocusRange(summary.startTsNs, summary.endTsNs, -1L)
+
+        val minNs = summary?.startTsNs ?: fallbackMinNs
+        val maxNs = (summary?.endTsNs ?: fallbackMaxNs).coerceAtLeast(minNs + 1_000_000L)
+        synchronized(viewportLock) {
+            lastBoundStartNs = minNs
+            lastBoundEndNs = maxNs
         }
-        refreshViewportBuffer(includeFlamegraph = false)
+        if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
+            NativeRendererBridge.nativeFocusRange(minNs, maxNs, -1L)
+        }
+
+        // Trigger immediate viewport population + upload AND parallel bug scan on Dispatchers.Default.
+        refreshViewportBuffer(
+            includeFlamegraph = false,
+            overrideStartNs = minNs,
+            overrideEndNs = maxNs,
+        )
         runBugScan()
     }
 
     fun runBugScan() {
         val st = _state.value
         if (st.traceHandle <= 0L || !NativeRustBridge.isLoaded) return
-        viewModelScope.launch {
+        bugScanJob?.cancel()
+        bugScanJob = viewModelScope.launch(Dispatchers.Default) {
             _state.update { it.copy(isScanningBugs = true) }
-            val raw = withContext(Dispatchers.Default) {
-                NativeRustBridge.nativeRunBugScan(
-                    st.traceHandle,
-                    st.selectedUpid ?: 0L,
-                    0L,
-                    0L,
-                )
-            }
+            val raw = NativeRustBridge.nativeRunBugScan(
+                st.traceHandle,
+                st.selectedUpid ?: 0L,
+                0L,
+                0L,
+            )
             val parsed = parseAnalysisReport(raw)
             _state.update { it.copy(report = parsed, isScanningBugs = false) }
         }
     }
 
-    fun refreshViewportBuffer(includeFlamegraph: Boolean) {
+    /**
+     * Immediately re-submits the active viewport buffer and bounds when `VulkanTimelineSurfaceView`
+     * attaches (e.g., returning from SAF picker or switching back to Timeline/Flamegraph tab)
+     * so the trace renders on frame 1 without waiting for a touch event.
+     */
+    fun resubmitCurrentViewport() {
+        val st = _state.value
+        if (st.traceHandle <= 0L || !NativeRendererBridge.isLoaded) return
+
+        val mode = if (st.activeTab == AppTab.FLAMEGRAPH) {
+            NativeRendererBridge.VIEW_MODE_FLAMEGRAPH
+        } else {
+            NativeRendererBridge.VIEW_MODE_TIMELINE
+        }
+        NativeRendererBridge.nativeSetViewMode(mode)
+
+        val wantFlame = st.activeTab == AppTab.FLAMEGRAPH
+        val reuploaded = synchronized(viewportLock) {
+            if (lastUploadedSlot in viewportBuffers.indices && lastUploadedBytes > 0 && lastUploadedIncludeFlame == wantFlame) {
+                val buf = viewportBuffers[lastUploadedSlot]
+                buf.position(0)
+                buf.limit(lastUploadedBytes)
+                NativeRendererBridge.nativeUploadViewportBuffer(buf, lastUploadedBytes)
+            } else {
+                false
+            }
+        }
+        if (!reuploaded) {
+            val s = st.summary
+            refreshViewportBuffer(
+                includeFlamegraph = wantFlame,
+                overrideStartNs = s?.startTsNs,
+                overrideEndNs = s?.endTsNs,
+            )
+        }
+    }
+
+    fun refreshViewportBuffer(
+        includeFlamegraph: Boolean,
+        overrideStartNs: Long? = null,
+        overrideEndNs: Long? = null,
+    ) {
         val handle = _state.value.traceHandle
         if (handle <= 0L || !NativeRustBridge.isLoaded || !NativeRendererBridge.isLoaded) return
         viewportRefreshJob?.cancel()
         viewportRefreshJob = viewModelScope.launch(Dispatchers.Default) {
             val summary = _state.value.summary ?: return@launch
-            val range = NativeRendererBridge.nativeGetViewRange()
-            val t0 = if (range != null && range.size == 2 && range[1] > range[0]) range[0] else summary.startTsNs
-            val t1 = if (range != null && range.size == 2 && range[1] > range[0]) range[1] else summary.endTsNs
+            val range = if (overrideStartNs != null && overrideEndNs != null && overrideEndNs > overrideStartNs) {
+                null
+            } else {
+                NativeRendererBridge.nativeGetViewRange()
+            }
+            val t0 = when {
+                overrideStartNs != null && overrideEndNs != null && overrideEndNs > overrideStartNs -> overrideStartNs
+                range != null && range.size == 2 && range[1] > range[0] -> range[0]
+                else -> summary.startTsNs
+            }
+            val t1 = when {
+                overrideStartNs != null && overrideEndNs != null && overrideEndNs > overrideStartNs -> overrideEndNs
+                range != null && range.size == 2 && range[1] > range[0] -> range[1]
+                else -> summary.endTsNs.coerceAtLeast(t0 + 1_000_000L)
+            }
             val req = JSONObject()
                 .put("ts_start_ns", t0)
                 .put("ts_end_ns", t1)
@@ -622,21 +929,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .put("include_flamegraph", includeFlamegraph)
                 .toString()
 
-            val slot = activePingPong
-            activePingPong = 1 - activePingPong
-            var buf = viewportBuffers[slot]
-            buf.clear()
+            val slot: Int
+            var buf: ByteBuffer
+            synchronized(viewportLock) {
+                slot = activePingPong
+                activePingPong = 1 - activePingPong
+                buf = viewportBuffers[slot]
+                buf.clear()
+            }
             var written = NativeRustBridge.nativePopulateViewportBuffer(handle, req, buf)
             if (written < -1024) {
                 val needed = (-written).coerceAtMost(32 * 1024 * 1024)
-                buf = ByteBuffer.allocateDirect(needed).order(ByteOrder.LITTLE_ENDIAN)
-                viewportBuffers[slot] = buf
+                val grown = ByteBuffer.allocateDirect(needed).order(ByteOrder.LITTLE_ENDIAN)
+                synchronized(viewportLock) {
+                    viewportBuffers[slot] = grown
+                    buf = grown
+                }
+                buf.clear()
                 written = NativeRustBridge.nativePopulateViewportBuffer(handle, req, buf)
             }
             if (written > 0) {
-                buf.position(0)
-                buf.limit(written)
-                NativeRendererBridge.nativeUploadViewportBuffer(buf, written)
+                synchronized(viewportLock) {
+                    buf.position(0)
+                    buf.limit(written)
+                    val ok = NativeRendererBridge.nativeUploadViewportBuffer(buf, written)
+                    if (ok) {
+                        lastUploadedSlot = slot
+                        lastUploadedBytes = written
+                        lastUploadedIncludeFlame = includeFlamegraph
+                    }
+                }
             }
         }
     }
@@ -700,7 +1022,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
             NativeRendererBridge.nativeFocusRange(t0, t1, -1L)
         }
-        refreshViewportBuffer(includeFlamegraph = false)
+        refreshViewportBuffer(includeFlamegraph = false, overrideStartNs = t0, overrideEndNs = t1)
         if (sliceId != null && sliceId > 0L) {
             loadSliceDetails(sliceId)
         }
@@ -1110,9 +1432,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val res = withContext(Dispatchers.IO) {
                 val pfd = runCatching { appCtx.contentResolver.openFileDescriptor(uri, "wt") }.getOrNull()
                     ?: return@withContext "Could not open output file"
-                // Ownership transfers strictly to Rust via detachFd(); NEVER close `pfd`.
-                val fd = pfd.detachFd()
-                NativeRustBridge.nativeExportToFd(st.traceHandle, opts, fd)
+                var detached = false
+                try {
+                    val fd = pfd.detachFd()
+                    detached = true
+                    NativeRustBridge.nativeExportToFd(st.traceHandle, opts, fd)
+                } catch (e: Exception) {
+                    e.message ?: "Export failed"
+                } finally {
+                    if (!detached) {
+                        runCatching { pfd.close() }
+                    }
+                }
             }
             val obj = runCatching { JSONObject(res) }.getOrNull()
             if (obj?.optBoolean("ok") == true) {
@@ -1133,19 +1464,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val file = withContext(Dispatchers.IO) {
                 val dir = File(appCtx.cacheDir, "exports").apply { mkdirs() }
                 val target = File(dir, "pt_bug_finder_report.${format.fileExt}")
-                val pfd = ParcelFileDescriptor.open(
-                    target,
-                    ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE or ParcelFileDescriptor.MODE_WRITE_ONLY,
-                )
-                val opts = buildExportOptionsJson(format, dataset)
-                val raw = NativeRustBridge.nativeExportToFd(st.traceHandle, opts, pfd.detachFd())
+                val pfd = runCatching {
+                    ParcelFileDescriptor.open(
+                        target,
+                        ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE or ParcelFileDescriptor.MODE_WRITE_ONLY,
+                    )
+                }.getOrNull() ?: return@withContext null
+                var detached = false
+                val raw = try {
+                    val opts = buildExportOptionsJson(format, dataset)
+                    val fd = pfd.detachFd()
+                    detached = true
+                    NativeRustBridge.nativeExportToFd(st.traceHandle, opts, fd)
+                } catch (_: Exception) {
+                    return@withContext null
+                } finally {
+                    if (!detached) {
+                        runCatching { pfd.close() }
+                    }
+                }
                 val ok = runCatching { JSONObject(raw).optBoolean("ok") }.getOrDefault(false)
                 if (ok) target else null
             } ?: run {
                 postStatus("Failed to prepare share file")
                 return@launch
             }
-            val uri = FileProvider.getUriForFile(context, "${appCtx.packageName}.fileprovider", file)
+            val uri = FileProvider.getUriForFile(appCtx, "${appCtx.packageName}.fileprovider", file)
             val sendIntent = Intent(Intent.ACTION_SEND).apply {
                 type = format.mimeType
                 putExtra(Intent.EXTRA_STREAM, uri)
@@ -1155,8 +1499,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val chooser = Intent.createChooser(sendIntent, "Share ${format.label}").apply {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (context !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
             }
-            context.startActivity(chooser)
+            runCatching { context.startActivity(chooser) }
+                .onFailure { postStatus("No app available to share ${format.label}") }
         }
     }
 
@@ -1254,23 +1602,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (arr != null && arr.size >= 12) {
                         val maj = arr[8].toInt()
                         val min = arr[9].toInt()
-                        _state.update {
-                            it.copy(
-                                perfHud = PerfHudUi(
-                                    fps = arr[0],
-                                    cpuMs = arr[1],
-                                    gpuMs = arr[2],
-                                    thermalHeadroom = arr[3],
-                                    targetHz = arr[4],
-                                    drawCalls = arr[5].toInt(),
-                                    visibleRects = arr[6].toInt(),
-                                    coalescedSlices = arr[7].toInt(),
-                                    vkVersion = if (maj > 0) "$maj.$min" else "—",
-                                    hostImageCopy = arr[10] > 0.5f,
-                                    thermallyThrottled = arr[11] > 0.5f,
-                                )
-                            )
-                        }
+                        val nextHud = PerfHudUi(
+                            fps = arr[0],
+                            cpuMs = arr[1],
+                            gpuMs = arr[2],
+                            thermalHeadroom = arr[3],
+                            targetHz = arr[4],
+                            drawCalls = arr[5].toInt(),
+                            visibleRects = arr[6].toInt(),
+                            coalescedSlices = arr[7].toInt(),
+                            vkVersion = if (maj > 0) "$maj.$min" else "—",
+                            hostImageCopy = arr[10] > 0.5f,
+                            thermallyThrottled = arr[11] > 0.5f,
+                        )
+                        _state.update { if (it.perfHud == nextHud) it else it.copy(perfHud = nextHud) }
                     }
                 }
                 delay(500L)
@@ -1278,7 +1623,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun resolveDisplayName(uri: Uri): String? {
+    private fun resolveDisplayNameOnIo(uri: Uri): String? {
         return runCatching {
             appCtx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                 if (c.moveToFirst()) c.getString(0) else null

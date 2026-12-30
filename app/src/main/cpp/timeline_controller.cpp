@@ -428,6 +428,9 @@ HitResult TimelineController::hit_test(float x_px, float y_px) const {
 }
 
 void TimelineController::trim_memory(int level) {
+    if (level < 40) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     scratch_x0_.clear();
     scratch_x0_.shrink_to_fit();
@@ -435,9 +438,7 @@ void TimelineController::trim_memory(int level) {
     scratch_x1_.shrink_to_fit();
     scratch_visible_.clear();
     scratch_visible_.shrink_to_fit();
-    if (level >= 40) {
-        slice_id_to_index_.clear();
-    }
+    slice_id_to_index_.clear();
 }
 
 void TimelineController::emit_line(
@@ -857,6 +858,16 @@ float TimelineController::scroll_y_px() const noexcept {
 std::int32_t TimelineController::view_mode() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     return view_mode_;
+}
+
+std::uint32_t TimelineController::track_count() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return view_.valid() ? view_.header.track_count : 0u;
+}
+
+std::uint32_t TimelineController::slice_count() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return view_.valid() ? view_.header.slice_count : 0u;
 }
 
 bool TimelineController::consume_dirty() noexcept {

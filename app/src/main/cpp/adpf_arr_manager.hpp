@@ -17,8 +17,9 @@ struct AChoreographerFrameCallbackData;
 using VsyncDispatchFn = void (*)(std::int64_t frame_time_ns, std::int64_t deadline_ns, void* user_data);
 
 /// Dynamically loads Android 10–17 NDK performance, thermal, Choreographer, and
-/// Adaptive Refresh Rate (ARR) APIs via `dlsym(RTLD_DEFAULT, ...)` so `minSdk = 28`
-/// never triggers UnsatisfiedLinkError.
+/// Adaptive Refresh Rate (ARR) APIs via explicit `dlopen("libnativewindow.so")` /
+/// `dlopen("libandroid.so")` with `RTLD_DEFAULT` fallback so `minSdk = 28` never
+/// triggers UnsatisfiedLinkError and Android 17 linker namespaces resolve ARR symbols.
 class AdpfArrManager {
 public:
     AdpfArrManager() noexcept;
@@ -30,8 +31,11 @@ public:
     /// Initializes ADPF session for the calling render thread's TID.
     void init_for_render_thread(std::int32_t render_tid, std::int64_t target_frame_ns) noexcept;
 
-    /// Shuts down ADPF session and thermal manager cleanly.
+    /// Shuts down ADPF session, thermal manager, and dynamically loaded handles cleanly.
     void shutdown() noexcept;
+
+    /// Clears the deduplicated frame-rate cache when a surface detaches or changes.
+    void reset_frame_rate_cache() noexcept;
 
     /// Requests a display frame-rate hint via ARR APIs (120 Hz active, 60 Hz thermal, 0 Hz idle).
     void apply_frame_rate_hint(ANativeWindow* window, float hz, bool active_animation) noexcept;
@@ -60,6 +64,8 @@ public:
     [[nodiscard]] bool has_arr() const noexcept {
         return fn_set_frame_rate_strategy_ != nullptr || fn_set_frame_rate_ != nullptr;
     }
+    [[nodiscard]] bool has_arr_strategy() const noexcept { return fn_set_frame_rate_strategy_ != nullptr; }
+    [[nodiscard]] bool has_arr_simple() const noexcept { return fn_set_frame_rate_ != nullptr; }
     [[nodiscard]] bool has_work_duration() const noexcept { return fn_report_work_duration2_ != nullptr; }
     [[nodiscard]] bool has_thermal() const noexcept { return thermal_manager_ != nullptr; }
 
@@ -94,6 +100,13 @@ private:
 
     using FnSetFrameRate = int32_t (*)(ANativeWindow*, float, int8_t);
     using FnSetFrameRateStrategy = int32_t (*)(ANativeWindow*, float, int8_t, int8_t);
+
+    void resolve_symbols() noexcept;
+    void close_libraries() noexcept;
+
+    void* lib_nativewindow_ = nullptr;
+    void* lib_android_ = nullptr;
+    bool symbols_resolved_ = false;
 
     FnHintGetManager fn_hint_get_manager_ = nullptr;
     FnHintCreateSession fn_hint_create_session_ = nullptr;
@@ -132,7 +145,11 @@ private:
     std::int64_t last_thermal_poll_ns_ = 0;
     float last_headroom_ = -1.0f;
     float current_target_hz_ = 0.0f;
+
+    ANativeWindow* last_window_ = nullptr;
     float last_applied_hz_ = -1.0f;
+    bool last_active_anim_ = false;
+
     bool thermally_throttled_ = false;
     bool vsync_pending_ = false;
 

@@ -61,9 +61,18 @@ impl TraceDatabase {
         open_readonly_at(&self.db_path, self.budget, self.start_ts_ns, self.end_ts_ns)
     }
 
-    /// Immediately release SQLite page caches in response to Android `onTrimMemory`.
+    /// Lightweight cache shrink suitable for `TRIM_MEMORY_UI_HIDDEN` (`level <= 20`).
+    /// Never invalidates open trace handles, metadata, or track tables.
     pub fn shrink_memory(&self) {
-        let _ = self.conn.execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);");
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
+    /// Deeper cache release suitable for `TRIM_MEMORY_BACKGROUND` and higher (`level >= 40`).
+    /// Still preserves open trace handles, metadata, and track tables cleanly.
+    pub fn trim_background_caches(&self) {
+        let _ = self
+            .conn
+            .execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);");
     }
 
     pub fn begin_ingest(&mut self, budget: RuntimeMemoryBudget) -> EngineResult<IngestSink<'_>> {
@@ -99,6 +108,8 @@ impl TraceDatabase {
             samples: Vec::new(),
             min_ts: i64::MAX,
             max_ts: i64::MIN,
+            slices_flushed: 0,
+            scheds_flushed: 0,
         })
     }
 }
@@ -369,6 +380,47 @@ pub fn register_custom_functions(
     Ok(())
 }
 
+/// Queries accurate `(min_ts, max_ts)` across every populated trace table so camera bounds
+/// are never `(0, 0)` when a trace contains only `sched`, `counter`, `android_logs`, etc.
+pub fn query_table_bounds(conn: &Connection) -> (i64, i64) {
+    let mut min_ts = i64::MAX;
+    let mut max_ts = i64::MIN;
+
+    let mut fold = |sql: &str| {
+        if let Ok((lo, hi)) = conn.query_row(sql, [], |r| {
+            Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
+        }) {
+            if let Some(v) = lo {
+                if v < min_ts {
+                    min_ts = v;
+                }
+            }
+            if let Some(v) = hi {
+                if v > max_ts {
+                    max_ts = v;
+                }
+            }
+        }
+    };
+
+    fold("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM slice");
+    fold("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM sched");
+    fold("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM thread_state");
+    fold("SELECT MIN(ts), MAX(ts) FROM counter");
+    fold("SELECT MIN(ts), MAX(ts) FROM android_logs");
+    fold("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM frame_timeline");
+    fold("SELECT MIN(ts), MAX(ts + MAX(dur, 0)) FROM binder_txns");
+    fold("SELECT MIN(ts), MAX(ts) FROM callstack_sample");
+
+    if min_ts == i64::MAX {
+        (0, 0)
+    } else if max_ts < min_ts {
+        (min_ts, min_ts)
+    } else {
+        (min_ts, max_ts)
+    }
+}
+
 pub struct IngestSink<'a> {
     db: &'a mut TraceDatabase,
     budget: RuntimeMemoryBudget,
@@ -400,6 +452,8 @@ pub struct IngestSink<'a> {
     samples: Vec<CallstackSampleRecord>,
     pub min_ts: i64,
     pub max_ts: i64,
+    pub slices_flushed: u64,
+    pub scheds_flushed: u64,
 }
 
 impl<'a> IngestSink<'a> {
@@ -411,6 +465,21 @@ impl<'a> IngestSink<'a> {
         if ts > self.max_ts {
             self.max_ts = ts;
         }
+    }
+
+    #[inline]
+    pub fn total_slices_seen(&self) -> u64 {
+        self.slices_flushed.saturating_add(self.slices.len() as u64)
+    }
+
+    #[inline]
+    pub fn total_scheds_seen(&self) -> u64 {
+        self.scheds_flushed.saturating_add(self.scheds.len() as u64)
+    }
+
+    #[inline]
+    pub fn total_tracks_seen(&self) -> u64 {
+        self.tracks.len() as u64
     }
 
     #[inline]
@@ -442,7 +511,11 @@ impl<'a> IngestSink<'a> {
             pid,
             ppid: 0,
             uid: 0,
-            name: if name.is_empty() { format!("pid_{pid}") } else { name.to_string() },
+            name: if name.is_empty() {
+                format!("pid_{pid}")
+            } else {
+                name.to_string()
+            },
             cmdline: cmdline.to_string(),
         });
         upid
@@ -456,7 +529,14 @@ impl<'a> IngestSink<'a> {
         }
     }
 
-    pub fn update_process_meta(&mut self, upid: i64, ppid: i32, uid: i32, name: &str, cmdline: &str) {
+    pub fn update_process_meta(
+        &mut self,
+        upid: i64,
+        ppid: i32,
+        uid: i32,
+        name: &str,
+        cmdline: &str,
+    ) {
         if let Some(p) = self.processes.get_mut((upid - 1) as usize) {
             if ppid > 0 {
                 p.ppid = ppid;
@@ -492,7 +572,11 @@ impl<'a> IngestSink<'a> {
             utid,
             tid,
             upid,
-            name: if name.is_empty() { format!("tid_{tid}") } else { name.to_string() },
+            name: if name.is_empty() {
+                format!("tid_{tid}")
+            } else {
+                name.to_string()
+            },
             is_main_thread: tid == pid,
         });
         utid
@@ -581,24 +665,37 @@ impl<'a> IngestSink<'a> {
 
     #[inline]
     pub fn push_slice(&mut self, rec: SliceRecord) -> EngineResult<()> {
+        self.observe_ts(rec.ts);
+        if rec.dur > 0 {
+            self.observe_ts(rec.ts.saturating_add(rec.dur));
+        }
         self.slices.push(rec);
         self.flush_if_needed()
     }
 
     #[inline]
     pub fn push_sched(&mut self, rec: SchedRecord) -> EngineResult<()> {
+        self.observe_ts(rec.ts);
+        if rec.dur > 0 {
+            self.observe_ts(rec.ts.saturating_add(rec.dur));
+        }
         self.scheds.push(rec);
         self.flush_if_needed()
     }
 
     #[inline]
     pub fn push_thread_state(&mut self, rec: ThreadStateRecord) -> EngineResult<()> {
+        self.observe_ts(rec.ts);
+        if rec.dur > 0 {
+            self.observe_ts(rec.ts.saturating_add(rec.dur));
+        }
         self.thread_states.push(rec);
         self.flush_if_needed()
     }
 
     #[inline]
     pub fn push_counter(&mut self, rec: CounterRecord) -> EngineResult<()> {
+        self.observe_ts(rec.ts);
         self.counters.push(rec);
         self.flush_if_needed()
     }
@@ -617,18 +714,27 @@ impl<'a> IngestSink<'a> {
 
     #[inline]
     pub fn push_log(&mut self, rec: AndroidLogRecord) -> EngineResult<()> {
+        self.observe_ts(rec.ts);
         self.logs.push(rec);
         self.flush_if_needed()
     }
 
     #[inline]
     pub fn push_frame(&mut self, rec: FrameTimelineRecord) -> EngineResult<()> {
+        self.observe_ts(rec.ts);
+        if rec.dur > 0 {
+            self.observe_ts(rec.ts.saturating_add(rec.dur));
+        }
         self.frames.push(rec);
         self.flush_if_needed()
     }
 
     #[inline]
     pub fn push_binder_txn(&mut self, rec: BinderTxnRecord) -> EngineResult<()> {
+        self.observe_ts(rec.ts);
+        if rec.dur > 0 {
+            self.observe_ts(rec.ts.saturating_add(rec.dur));
+        }
         self.binders.push(rec);
         self.flush_if_needed()
     }
@@ -647,6 +753,7 @@ impl<'a> IngestSink<'a> {
 
     #[inline]
     pub fn push_callstack_sample(&mut self, rec: CallstackSampleRecord) -> EngineResult<()> {
+        self.observe_ts(rec.ts);
         self.samples.push(rec);
         self.flush_if_needed()
     }
@@ -674,6 +781,7 @@ impl<'a> IngestSink<'a> {
         let tx = self.db.conn.transaction()?;
 
         if !self.slices.is_empty() {
+            let flushed = self.slices.len() as u64;
             let mut stmt_s = tx.prepare_cached(
                 "INSERT INTO slice(id, track_id, ts, dur, depth, name, category, arg_set_id, parent_id, utid, upid, self_dur)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
@@ -701,9 +809,11 @@ impl<'a> IngestSink<'a> {
                 let end_ts = s.ts.saturating_add(s.dur.max(0));
                 stmt_r.execute(params![s.id, s.ts as f64, end_ts as f64])?;
             }
+            self.slices_flushed = self.slices_flushed.saturating_add(flushed);
         }
 
         if !self.scheds.is_empty() {
+            let flushed = self.scheds.len() as u64;
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO sched(ts, dur, cpu, utid, end_state, prio) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
@@ -711,6 +821,7 @@ impl<'a> IngestSink<'a> {
                 let state = self.arena.resolve(r.end_state_id);
                 stmt.execute(params![r.ts, r.dur, r.cpu, r.utid, state, r.prio])?;
             }
+            self.scheds_flushed = self.scheds_flushed.saturating_add(flushed);
         }
 
         if !self.thread_states.is_empty() {
@@ -774,7 +885,9 @@ impl<'a> IngestSink<'a> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for r in self.logs.drain(..) {
-                stmt.execute(params![r.ts, r.upid, r.utid, r.pid, r.tid, r.prio, r.tag, r.msg])?;
+                stmt.execute(params![
+                    r.ts, r.upid, r.utid, r.pid, r.tid, r.prio, r.tag, r.msg
+                ])?;
             }
         }
 
@@ -831,7 +944,13 @@ impl<'a> IngestSink<'a> {
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             for r in self.heap_objects.drain(..) {
-                stmt.execute(params![r.upid, r.graph_object_id, r.class_name, r.self_size, r.root_type])?;
+                stmt.execute(params![
+                    r.upid,
+                    r.graph_object_id,
+                    r.class_name,
+                    r.self_size,
+                    r.root_type
+                ])?;
             }
         }
 
@@ -874,8 +993,23 @@ impl<'a> IngestSink<'a> {
         file_size_bytes: u64,
         packets_lost: i64,
     ) -> EngineResult<TraceSummary> {
+        self.finalize_with_meta(format, format.as_str(), "unknown", 0, 0, file_size_bytes, packets_lost)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_with_meta(
+        mut self,
+        format: TraceFormat,
+        format_label: &str,
+        ingestion_mode: &str,
+        packets_decoded: u64,
+        compressed_packets: u64,
+        file_size_bytes: u64,
+        packets_lost: i64,
+    ) -> EngineResult<TraceSummary> {
         self.flush_all()?;
 
+        // Commit entity tables first so bounds queries reflect every row.
         {
             let tx = self.db.conn.transaction()?;
             {
@@ -917,9 +1051,33 @@ impl<'a> IngestSink<'a> {
                     ])?;
                 }
             }
+            tx.commit()?;
+        }
 
-            let start_ts = if self.min_ts == i64::MAX { 0 } else { self.min_ts };
-            let end_ts = if self.max_ts == i64::MIN { start_ts } else { self.max_ts };
+        // Compute bounds across ALL tables AND observed packet timestamps so Vulkan camera
+        // never receives (0, 0) when a trace contains only sched/counter/log/frame rows.
+        let (tbl_min, tbl_max) = query_table_bounds(&self.db.conn);
+        let mut start_ts = i64::MAX;
+        let mut end_ts = i64::MIN;
+        if self.min_ts != i64::MAX {
+            start_ts = start_ts.min(self.min_ts);
+        }
+        if self.max_ts != i64::MIN {
+            end_ts = end_ts.max(self.max_ts);
+        }
+        if tbl_min != 0 || tbl_max != 0 {
+            start_ts = start_ts.min(tbl_min);
+            end_ts = end_ts.max(tbl_max);
+        }
+        if start_ts == i64::MAX {
+            start_ts = 0;
+        }
+        if end_ts == i64::MIN || end_ts < start_ts {
+            end_ts = start_ts;
+        }
+
+        {
+            let tx = self.db.conn.transaction()?;
             tx.execute("DELETE FROM trace_bounds", [])?;
             tx.execute(
                 "INSERT INTO trace_bounds(start_ts, end_ts) VALUES (?1, ?2)",
@@ -927,7 +1085,23 @@ impl<'a> IngestSink<'a> {
             )?;
             tx.execute(
                 "INSERT OR REPLACE INTO trace_metadata(key, value) VALUES ('format', ?1)",
+                params![format_label],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO trace_metadata(key, value) VALUES ('base_format', ?1)",
                 params![format.as_str()],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO trace_metadata(key, value) VALUES ('ingestion_mode', ?1)",
+                params![ingestion_mode],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO trace_metadata(key, value) VALUES ('packets_decoded', ?1)",
+                params![packets_decoded.to_string()],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO trace_metadata(key, value) VALUES ('compressed_packets', ?1)",
+                params![compressed_packets.to_string()],
             )?;
             tx.execute(
                 "INSERT OR REPLACE INTO trace_metadata(key, value) VALUES ('file_size_bytes', ?1)",
@@ -948,7 +1122,9 @@ impl<'a> IngestSink<'a> {
 
         self.arena.clear_and_shrink();
         create_secondary_indexes(&self.db.conn)?;
-        self.db.conn.execute_batch("PRAGMA synchronous = NORMAL; ANALYZE;")?;
+        self.db
+            .conn
+            .execute_batch("PRAGMA synchronous = NORMAL; ANALYZE;")?;
         register_custom_functions(&self.db.conn, self.db.start_ts_ns, self.db.end_ts_ns)?;
 
         let count = |table: &str| -> i64 {
@@ -961,7 +1137,7 @@ impl<'a> IngestSink<'a> {
         let dur_ms = (self.db.end_ts_ns - self.db.start_ts_ns).max(0) as f64 / 1_000_000.0;
 
         Ok(TraceSummary {
-            format: format.as_str().to_string(),
+            format: format_label.to_string(),
             file_size_bytes,
             start_ts_ns: self.db.start_ts_ns,
             end_ts_ns: self.db.end_ts_ns,

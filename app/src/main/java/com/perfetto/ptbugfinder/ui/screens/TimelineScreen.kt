@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Menu
@@ -33,6 +34,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,18 +47,21 @@ import com.perfetto.ptbugfinder.ui.MainUiState
 import com.perfetto.ptbugfinder.ui.SliceDetailUi
 import com.perfetto.ptbugfinder.ui.components.VulkanTimelineSurfaceView
 import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
+import java.util.Locale
 
 @Composable
 fun TimelineScreen(
     state: MainUiState,
     isExpanded: Boolean,
     onOpenTrace: () -> Unit,
+    onDismissError: () -> Unit,
     onToggleSidebar: () -> Unit,
     onToggleJankOnly: () -> Unit,
     onTogglePinMain: () -> Unit,
     onCycleClock: () -> Unit,
     onJumpWorstJank: () -> Unit,
     onHitTest: (Float, Float) -> Unit,
+    onSurfaceReady: () -> Unit,
     onViewportChanged: () -> Unit,
     onSelectProcess: (Long?) -> Unit,
     onAskAiSlice: (SliceDetailUi) -> Unit,
@@ -64,7 +69,7 @@ fun TimelineScreen(
     modifier: Modifier = Modifier,
 ) {
     Column(modifier = modifier.fillMaxSize()) {
-        // Compact control ribbon matching ui.perfetto.dev ergonomics.
+        // Compact flat control ribbon matching ui.perfetto.dev ergonomics (avoids HWUI shadow shaders).
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -110,6 +115,8 @@ fun TimelineScreen(
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    tonalElevation = 0.dp,
+                    shadowElevation = 0.dp,
                 ) {
                     Text(
                         text = "VK ${state.perfHud.vkVersion} · ${state.perfHud.drawCalls} dc · ${state.perfHud.cpuMs.format1()}ms",
@@ -126,12 +133,30 @@ fun TimelineScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.surfaceContainer)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .testTag("trace_loading_banner"),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(state.loadStageLabel, style = MaterialTheme.typography.bodySmall)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = state.loadStageLabel.ifEmpty { "Loading trace…" },
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                    )
+                    Text(
+                        text = "${(state.loadProgressFraction * 100f).toInt()}%",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
                 LinearProgressIndicator(
-                    progress = { state.loadProgressFraction },
+                    progress = { state.loadProgressFraction.coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -140,16 +165,36 @@ fun TimelineScreen(
         state.loadError?.let { err ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .testTag("trace_error_banner"),
             ) {
-                Text(
-                    text = err,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                    style = MaterialTheme.typography.bodySmall,
+                Column(
                     modifier = Modifier.padding(12.dp),
-                )
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = err,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = onOpenTrace,
+                            modifier = Modifier.testTag("error_open_trace_button"),
+                        ) {
+                            Text("Open Another Trace")
+                        }
+                        TextButton(
+                            onClick = onDismissError,
+                            modifier = Modifier.testTag("error_dismiss_button"),
+                        ) {
+                            Text("Dismiss")
+                        }
+                    }
+                }
             }
         }
 
@@ -170,6 +215,7 @@ fun TimelineScreen(
                 Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                     VulkanTimelineSurfaceView(
                         modifier = Modifier.fillMaxSize(),
+                        onSurfaceReady = onSurfaceReady,
                         onTapHitTest = onHitTest,
                         onViewportChanged = onViewportChanged,
                     )
@@ -218,6 +264,7 @@ private fun EmptyTraceHero(
     ) {
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
@@ -263,13 +310,15 @@ private fun TrackSidebarPane(
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
         modifier = modifier,
     ) {
         Column(modifier = Modifier.fillMaxSize().padding(10.dp)) {
             Text("Target App / Processes", style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.height(6.dp))
             LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                item {
+                item(key = "proc_all") {
                     FilterChip(
                         selected = state.selectedUpid == null,
                         onClick = { onSelectProcess(null) },
@@ -305,6 +354,8 @@ private fun SliceDetailsPane(
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
         modifier = modifier,
     ) {
         Column(
@@ -346,7 +397,7 @@ private fun SliceDetailsPane(
                     }
                 }
                 LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    items(slice.args) { (k, v) ->
+                    itemsIndexed(slice.args, key = { idx, arg -> "${idx}_${arg.first}" }) { _, (k, v) ->
                         Text(
                             text = "$k: $v",
                             style = MaterialTheme.typography.labelSmall,
@@ -359,5 +410,5 @@ private fun SliceDetailsPane(
     }
 }
 
-private fun Double.format2(): String = String.format(java.util.Locale.US, "%.2f", this)
-private fun Float.format1(): String = String.format(java.util.Locale.US, "%.1f", this)
+private fun Double.format2(): String = String.format(Locale.US, "%.2f", this)
+private fun Float.format1(): String = String.format(Locale.US, "%.1f", this)

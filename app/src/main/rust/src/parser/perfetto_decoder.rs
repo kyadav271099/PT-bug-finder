@@ -6,7 +6,7 @@
 use std::io::Read;
 
 use ahash::AHashMap;
-use flate2::read::ZlibDecoder;
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 
 use crate::db::IngestSink;
 use crate::models::{
@@ -15,7 +15,9 @@ use crate::models::{
     HeapGraphReferenceRecord, ParseProgress, SchedRecord, SliceRecord, ThreadStateKind,
     ThreadStateRecord,
 };
-use crate::parser::proto_wire::{decode_packed_varints, ProtoReader};
+use crate::parser::proto_wire::{
+    decode_packed_i32s, decode_packed_i64s, decode_packed_u32s, decode_packed_varints, ProtoReader,
+};
 
 #[derive(Default)]
 struct InternedFrame {
@@ -117,6 +119,9 @@ pub struct PerfettoDecoder {
     profile_scratch: ProfileScratch,
     clock_offset_ns: i64,
     pub packets_lost: i64,
+    pub packets_decoded: u64,
+    pub compressed_packets_inflated: u64,
+    malformed_packets_skipped: u64,
     last_packet_ts: i64,
 }
 
@@ -143,6 +148,9 @@ impl PerfettoDecoder {
             profile_scratch: ProfileScratch::default(),
             clock_offset_ns: 0,
             packets_lost: 0,
+            packets_decoded: 0,
+            compressed_packets_inflated: 0,
+            malformed_packets_skipped: 0,
             last_packet_ts: 0,
         }
     }
@@ -257,7 +265,27 @@ impl PerfettoDecoder {
             .packets_parsed
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        if pkt_count % 2048 == 0 {
+        self.packets_decoded = self.packets_decoded.saturating_add(1);
+        if pkt_count % 1024 == 0 {
+            progress
+                .slices_ingested
+                .store(sink.total_slices_seen(), std::sync::atomic::Ordering::Relaxed);
+            progress
+                .sched_ingested
+                .store(sink.total_scheds_seen(), std::sync::atomic::Ordering::Relaxed);
+            progress
+                .tracks_ingested
+                .store(sink.total_tracks_seen(), std::sync::atomic::Ordering::Relaxed);
+            if sink.min_ts != i64::MAX {
+                progress
+                    .min_ts_ns
+                    .store(sink.min_ts, std::sync::atomic::Ordering::Relaxed);
+            }
+            if sink.max_ts != i64::MIN {
+                progress
+                    .max_ts_ns
+                    .store(sink.max_ts, std::sync::atomic::Ordering::Relaxed);
+            }
             sink.flush_if_needed()?;
         }
         Ok(())
@@ -269,19 +297,66 @@ impl PerfettoDecoder {
         sink: &mut IngestSink<'_>,
         progress: &ParseProgress,
     ) -> EngineResult<()> {
+        if compressed.is_empty() {
+            return Ok(());
+        }
         // Bounded inflate cap (64 MiB per compressed bundle) to avoid zip-bomb OOM on Android 17.
         const MAX_INFLATE_BYTES: u64 = 64 * 1024 * 1024;
-        let mut decoder = ZlibDecoder::new(compressed).take(MAX_INFLATE_BYTES);
         let mut inflated = Vec::new();
-        decoder.read_to_end(&mut inflated)?;
+        let inflate_ok = if compressed.len() >= 2 && compressed[0] == 0x1F && compressed[1] == 0x8B {
+            MultiGzDecoder::new(compressed)
+                .take(MAX_INFLATE_BYTES)
+                .read_to_end(&mut inflated)
+                .is_ok()
+        } else {
+            let ok = ZlibDecoder::new(compressed)
+                .take(MAX_INFLATE_BYTES)
+                .read_to_end(&mut inflated)
+                .is_ok();
+            if ok && !inflated.is_empty() {
+                true
+            } else {
+                inflated.clear();
+                DeflateDecoder::new(compressed)
+                    .take(MAX_INFLATE_BYTES)
+                    .read_to_end(&mut inflated)
+                    .is_ok()
+            }
+        };
+
+        if !inflate_ok || inflated.is_empty() {
+            self.malformed_packets_skipped = self.malformed_packets_skipped.saturating_add(1);
+            if self.malformed_packets_skipped <= 10 {
+                log::warn!(
+                    "Skipped unreadable compressed_packets bundle ({} B)",
+                    compressed.len()
+                );
+            }
+            return Ok(());
+        }
+
+        self.compressed_packets_inflated = self.compressed_packets_inflated.saturating_add(1);
+        progress
+            .compressed_packets
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let mut reader = ProtoReader::new(&inflated);
-        while let Some(field) = reader.next_field()? {
+        while let Ok(Some(field)) = reader.next_field() {
             if progress.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
             if field.number == 1 {
-                self.decode_packet(field.as_bytes(), sink, progress)?;
+                match self.decode_packet(field.as_bytes(), sink, progress) {
+                    Ok(()) => {}
+                    Err(EngineError::CorruptTrace(msg)) => {
+                        self.malformed_packets_skipped =
+                            self.malformed_packets_skipped.saturating_add(1);
+                        if self.malformed_packets_skipped <= 10 {
+                            log::warn!("Skipped malformed inner compressed packet: {msg}");
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(())
@@ -903,11 +978,213 @@ impl PerfettoDecoder {
     fn decode_ftrace_bundle(&mut self, buf: &[u8], sink: &mut IngestSink<'_>) -> EngineResult<()> {
         let mut r = ProtoReader::new(buf);
         let mut cpu = 0i32;
+        let mut compact_buf: Option<&[u8]> = None;
+        let mut events: Vec<&[u8]> = Vec::new();
         while let Some(field) = r.next_field()? {
             match field.number {
                 1 => cpu = field.as_i32(),
-                2 => self.decode_ftrace_event(cpu, field.as_bytes(), sink)?,
+                2 => events.push(field.as_bytes()),
+                4 => compact_buf = Some(field.as_bytes()),
                 _ => {}
+            }
+        }
+        // Decode `cpu` (field 1) first regardless of field order so sched rows land on the right core.
+        if let Some(cb) = compact_buf {
+            self.decode_compact_sched(cpu, cb, sink)?;
+        }
+        for ev in events {
+            if let Err(EngineError::CorruptTrace(msg)) = self.decode_ftrace_event(cpu, ev, sink) {
+                self.malformed_packets_skipped = self.malformed_packets_skipped.saturating_add(1);
+                if self.malformed_packets_skipped <= 10 {
+                    log::warn!("Skipped malformed ftrace event on cpu {cpu}: {msg}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes Perfetto `FtraceEventBundle.CompactSched` (field 4), enabled by default on
+    /// Android 12–17 Perfetto captures for compact `sched_switch` and `sched_waking` telemetry.
+    fn decode_compact_sched(
+        &mut self,
+        cpu: i32,
+        buf: &[u8],
+        sink: &mut IngestSink<'_>,
+    ) -> EngineResult<()> {
+        let mut r = ProtoReader::new(buf);
+        let mut intern_table: Vec<String> = Vec::new();
+        let mut switch_ts_deltas: Vec<u64> = Vec::new();
+        let mut switch_prev_state: Vec<i64> = Vec::new();
+        let mut switch_next_pid: Vec<i32> = Vec::new();
+        let mut switch_next_prio: Vec<i32> = Vec::new();
+        let mut switch_next_comm_idx: Vec<u32> = Vec::new();
+
+        let mut waking_ts_deltas: Vec<u64> = Vec::new();
+        let mut waking_pid: Vec<i32> = Vec::new();
+        let mut waking_target_cpu: Vec<i32> = Vec::new();
+        let mut waking_prio: Vec<i32> = Vec::new();
+        let mut waking_comm_idx: Vec<u32> = Vec::new();
+
+        while let Some(field) = r.next_field()? {
+            match field.number {
+                1 => intern_table.push(field.as_str().to_string()),
+                2 => switch_ts_deltas.extend(decode_packed_varints(field.as_bytes())),
+                3 => switch_prev_state.extend(decode_packed_i64s(field.as_bytes())),
+                4 => switch_next_pid.extend(decode_packed_i32s(field.as_bytes())),
+                5 => switch_next_prio.extend(decode_packed_i32s(field.as_bytes())),
+                6 => switch_next_comm_idx.extend(decode_packed_u32s(field.as_bytes())),
+                7 => waking_ts_deltas.extend(decode_packed_varints(field.as_bytes())),
+                8 => waking_pid.extend(decode_packed_i32s(field.as_bytes())),
+                9 => waking_target_cpu.extend(decode_packed_i32s(field.as_bytes())),
+                10 => waking_prio.extend(decode_packed_i32s(field.as_bytes())),
+                11 => waking_comm_idx.extend(decode_packed_u32s(field.as_bytes())),
+                _ => {}
+            }
+        }
+
+        // First expand compact waking events (delta-encoded timestamps: first is absolute).
+        let mut waking_ts = 0u64;
+        let waking_count = waking_ts_deltas.len().min(waking_pid.len());
+        for i in 0..waking_count {
+            if i == 0 {
+                waking_ts = waking_ts_deltas[i];
+            } else {
+                waking_ts = waking_ts.saturating_add(waking_ts_deltas[i]);
+            }
+            let ts_ns = (waking_ts as i64).saturating_add(self.clock_offset_ns);
+            let pid = waking_pid[i];
+            if pid <= 0 {
+                continue;
+            }
+            let comm = waking_comm_idx
+                .get(i)
+                .and_then(|&idx| intern_table.get(idx as usize))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let _tcpu = waking_target_cpu.get(i).copied().unwrap_or(cpu);
+            let _prio = waking_prio.get(i).copied().unwrap_or(120);
+            sink.observe_ts(ts_ns);
+            let upid = sink.ensure_process(pid, comm, comm);
+            let utid = sink.ensure_thread(pid, upid, comm);
+            if !comm.is_empty() {
+                sink.update_thread_name(utid, comm);
+            }
+            if let Some(prev) = self.active_state.insert(
+                utid,
+                PendingThreadState {
+                    ts: ts_ns,
+                    state: ThreadStateKind::Runnable,
+                    io_wait: 0,
+                    waker_utid: None,
+                },
+            ) {
+                let dur = (ts_ns - prev.ts).max(0);
+                if dur > 0 {
+                    sink.push_thread_state(ThreadStateRecord {
+                        ts: prev.ts,
+                        dur,
+                        utid,
+                        cpu: -1,
+                        state: prev.state,
+                        io_wait: prev.io_wait,
+                        blocked_function_id: 0,
+                        waker_utid: prev.waker_utid,
+                    })?;
+                }
+            }
+        }
+
+        // Next expand compact sched_switch events (delta-encoded timestamps: first is absolute).
+        let mut switch_ts = 0u64;
+        let switch_count = switch_ts_deltas.len().min(switch_next_pid.len());
+        for i in 0..switch_count {
+            if i == 0 {
+                switch_ts = switch_ts_deltas[i];
+            } else {
+                switch_ts = switch_ts.saturating_add(switch_ts_deltas[i]);
+            }
+            let ts_ns = (switch_ts as i64).saturating_add(self.clock_offset_ns);
+            let prev_state_raw = switch_prev_state.get(i).copied().unwrap_or(0) as u64;
+            let next_pid = switch_next_pid[i];
+            let next_prio = switch_next_prio.get(i).copied().unwrap_or(120);
+            let next_comm = switch_next_comm_idx
+                .get(i)
+                .and_then(|&idx| intern_table.get(idx as usize))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+
+            sink.observe_ts(ts_ns);
+            let end_kind = ThreadStateKind::from_kernel_prev_state(prev_state_raw);
+
+            if let Some(prev) = self.active_sched.remove(&cpu) {
+                let dur = (ts_ns - prev.ts).max(0);
+                if dur > 0 {
+                    let end_state_id = sink.arena.intern(end_kind.as_str());
+                    sink.push_sched(SchedRecord {
+                        ts: prev.ts,
+                        dur,
+                        cpu,
+                        utid: prev.utid,
+                        end_state_id,
+                        prio: prev.prio,
+                    })?;
+                    sink.push_thread_state(ThreadStateRecord {
+                        ts: prev.ts,
+                        dur,
+                        utid: prev.utid,
+                        cpu,
+                        state: ThreadStateKind::Running,
+                        io_wait: 0,
+                        blocked_function_id: 0,
+                        waker_utid: None,
+                    })?;
+                }
+                self.active_state.insert(
+                    prev.utid,
+                    PendingThreadState {
+                        ts: ts_ns,
+                        state: end_kind,
+                        io_wait: if end_kind == ThreadStateKind::UninterruptibleSleep {
+                            1
+                        } else {
+                            0
+                        },
+                        waker_utid: None,
+                    },
+                );
+            }
+
+            if next_pid > 0 {
+                let n_upid = sink.ensure_process(next_pid, next_comm, next_comm);
+                let n_utid = sink.ensure_thread(next_pid, n_upid, next_comm);
+                if !next_comm.is_empty() {
+                    sink.update_thread_name(n_utid, next_comm);
+                }
+                if let Some(wait) = self.active_state.remove(&n_utid) {
+                    let dur = (ts_ns - wait.ts).max(0);
+                    if dur > 0 {
+                        sink.push_thread_state(ThreadStateRecord {
+                            ts: wait.ts,
+                            dur,
+                            utid: n_utid,
+                            cpu,
+                            state: wait.state,
+                            io_wait: wait.io_wait,
+                            blocked_function_id: 0,
+                            waker_utid: wait
+                                .waker_utid
+                                .or_else(|| self.pending_wakers.remove(&n_utid)),
+                        })?;
+                    }
+                }
+                self.active_sched.insert(
+                    cpu,
+                    PendingSched {
+                        ts: ts_ns,
+                        utid: n_utid,
+                        prio: next_prio,
+                    },
+                );
             }
         }
         Ok(())
@@ -919,14 +1196,25 @@ impl PerfettoDecoder {
         buf: &[u8],
         sink: &mut IngestSink<'_>,
     ) -> EngineResult<()> {
-        let mut r = ProtoReader::new(buf);
+        // Two-pass header extraction guarantees `ts_ns` and `pid` are available even if
+        // protobuf fields are serialized out of tag order.
         let mut ts_ns = 0i64;
         let mut pid = 0i32;
+        {
+            let mut hdr = ProtoReader::new(buf);
+            while let Some(field) = hdr.next_field()? {
+                match field.number {
+                    1 => ts_ns = field.as_i64().saturating_add(self.clock_offset_ns),
+                    2 => pid = field.as_i32(),
+                    _ => {}
+                }
+            }
+        }
 
+        let mut r = ProtoReader::new(buf);
         while let Some(field) = r.next_field()? {
             match field.number {
-                1 => ts_ns = field.as_i64().saturating_add(self.clock_offset_ns),
-                2 => pid = field.as_i32(),
+                1 | 2 => {}
                 3 => {
                     // print (atrace B/E/C/I/S/F)
                     let mut pr = field.reader();
@@ -1136,18 +1424,17 @@ impl PerfettoDecoder {
         raw: &str,
         sink: &mut IngestSink<'_>,
     ) -> EngineResult<()> {
-        let trimmed = raw.trim_end_matches('\n');
+        let trimmed = raw.trim_end_matches(&['\n', '\r'][..]);
         let mut parts = trimmed.split('|');
         let phase = match parts.next() {
             Some(p) if !p.is_empty() => p.as_bytes()[0],
             _ => return Ok(()),
         };
-        let tgid = parts
-            .next()
-            .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(tid);
-        let upid = sink.ensure_process(tgid, "", "");
-        let utid = sink.ensure_thread(tid, upid, "");
+        // Support both `E|<pid>` and bare `E` (falling back to ftrace event `tid`).
+        let parsed_tgid = parts.next().and_then(|s| s.trim().parse::<i32>().ok());
+        let tgid = parsed_tgid.filter(|&v| v > 0).unwrap_or(tid);
+        let upid = sink.ensure_process(tgid.max(0), "", "");
+        let utid = sink.ensure_thread(tid.max(0), upid, "");
 
         match phase {
             b'B' => {
@@ -1201,10 +1488,14 @@ impl PerfettoDecoder {
                     })?;
                 }
             }
-            b'I' => {
+            b'I' | b'N' => {
                 let name = parts.next().unwrap_or("");
                 let track_id = sink.ensure_thread_track(utid, upid, "");
-                let depth = self.slice_stacks.get(&track_id).map(|s| s.len() as i32).unwrap_or(0);
+                let depth = self
+                    .slice_stacks
+                    .get(&track_id)
+                    .map(|s| s.len() as i32)
+                    .unwrap_or(0);
                 let sid = sink.next_slice_id();
                 let name_id = sink.arena.intern(name);
                 let category_id = sink.arena.intern("atrace");

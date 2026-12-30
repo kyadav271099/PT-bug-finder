@@ -12,7 +12,9 @@ namespace ptbf::vk {
 
 /// Manages Vulkan Instance, Physical/Logical Device, Surface, Swapchain (honoring
 /// `currentTransform` preTransform), persistent VkPipelineCache, dynamic rendering
-/// vs VkRenderPass fallback, and GPU timestamp query pool.
+/// vs VkRenderPass fallback, VK_EXT_host_image_copy / Vulkan 1.4 Host Image Copy,
+/// and GPU timestamp query pool.
+/// Device and pipeline cache stay warm across surface detach/re-attach cycles.
 class VkContext {
 public:
     VkContext() = default;
@@ -21,13 +23,14 @@ public:
     VkContext(const VkContext&) = delete;
     VkContext& operator=(const VkContext&) = delete;
 
-    /// Initializes instance, device, queue, and persistent pipeline cache.
+    /// Initializes instance, device, queue, and persistent pipeline cache (once per session).
     bool init_device(const std::string& cache_dir);
 
     /// Creates/replaces Android surface & swapchain for `window`.
     bool attach_surface(ANativeWindow* window);
 
-    /// Destroys swapchain & surface safely (keeps device/pipeline cache warm).
+    /// Destroys ONLY swapchain, swapchain image views, fallback framebuffers/render pass,
+    /// and surface. Keeps instance, device, queue, pipeline cache, and query pool alive.
     void detach_surface() noexcept;
 
     /// Race-free swapchain recreation on resize / rotation / App Bubble transform change.
@@ -36,7 +39,7 @@ public:
     /// Persists VkPipelineCache to disk (`vk_pipeline_cache.bin`).
     void save_pipeline_cache() const;
 
-    /// Shuts down all Vulkan handles cleanly.
+    /// Shuts down all Vulkan handles cleanly (app exit / nativeDestroy only).
     void shutdown() noexcept;
 
     /// Finds a memory type matching `type_filter` and `properties`.
@@ -75,12 +78,13 @@ public:
     bool use_dynamic_rendering() const noexcept { return use_dynamic_rendering_; }
     bool use_sync2() const noexcept { return use_sync2_; }
     bool use_host_image_copy() const noexcept { return use_host_image_copy_; }
+    bool uses_host_image_copy_ext() const noexcept { return used_hic_ext_; }
     std::uint32_t api_version() const noexcept { return negotiated_version_; }
     bool has_swapchain() const noexcept { return swapchain_ != VK_NULL_HANDLE; }
     bool is_device_ready() const noexcept { return device_ != VK_NULL_HANDLE; }
 
 private:
-    bool create_swapchain_internal(std::uint32_t hint_width, std::uint32_t hint_height);
+    bool create_swapchain_internal(std::uint32_t hint_width, std::uint32_t hint_height, const char* op_label);
     void destroy_swapchain_internal() noexcept;
     bool create_render_pass_fallback();
     bool create_framebuffers_fallback();
@@ -118,6 +122,7 @@ private:
     bool use_dynamic_rendering_ = false;
     bool use_sync2_ = false;
     bool use_host_image_copy_ = false;
+    bool used_hic_ext_ = false;
 };
 
 } // namespace ptbf::vk

@@ -27,7 +27,8 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.PTBugFinder">
 
-        <!-- No screenOrientation lock and resizeableActivity=true for Android 17 sw>=600dp,
+        <!-- singleTop delivers VIEW/SEND intents directly to onNewIntent() when already open.
+             No screenOrientation lock and resizeableActivity=true for Android 17 sw>=600dp,
              foldables, desktop mode, and System-Wide App Bubbles. -->
         <activity
             android:name=".MainActivity"
@@ -66,12 +67,12 @@
                 <data android:scheme="content" />
                 <data android:scheme="file" />
                 <data android:host="*" />
-                <data android:pathPattern=".*\\.perfetto-trace" />
-                <data android:pathPattern=".*\\.pftrace" />
-                <data android:pathPattern=".*\\.pb" />
-                <data android:pathPattern=".*\\.gz" />
-                <data android:pathPattern=".*\\.json" />
-                <data android:pathPattern=".*\\.html" />
+                <data android:pathPattern=".*\.perfetto-trace" />
+                <data android:pathPattern=".*\.pftrace" />
+                <data android:pathPattern=".*\.pb" />
+                <data android:pathPattern=".*\.gz" />
+                <data android:pathPattern=".*\.json" />
+                <data android:pathPattern=".*\.html" />
             </intent-filter>
 
             <!-- Share-to-app support from bugreport tools, adb pull helpers, or messengers. -->

@@ -30,6 +30,7 @@
 namespace {
 
 constexpr const char* kTag = "PTBF_JNI_VK";
+constexpr const char* kRendTag = "PTBF_VKREND";
 
 std::int64_t now_monotonic_ns() noexcept {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -55,6 +56,8 @@ std::string jstring_to_utf8(JNIEnv* env, jstring s) {
 
 /// Deterministic single-thread Vulkan engine hosting VkContext, VkRenderer, TimelineController,
 /// and AdpfArrManager. Uses event-driven AChoreographer + ALooper (0 FPS idle).
+/// Device, pipelines, descriptor sets, triple-buffered SSBOs, font atlas, and viewport data
+/// remain alive across surface detach/attach cycles (tab switches / SAF picker returns).
 class RendererEngine {
 public:
     RendererEngine() : atlas_(ptbf::font::build_sdf_atlas()) {}
@@ -84,6 +87,7 @@ public:
         pending_height_ = height;
         surface_op_ = SurfaceOp::Attach;
         controller_.set_viewport_size(static_cast<float>(width), static_cast<float>(height), density_);
+        controller_.mark_dirty();
         wake_locked();
     }
 
@@ -137,7 +141,13 @@ public:
     bool upload_viewport(const void* data, std::size_t len) {
         const bool ok = controller_.upload_viewport_buffer(data, len);
         if (ok) {
+            viewport_upload_rev_.fetch_add(1, std::memory_order_release);
             request_render();
+        } else {
+            __android_log_print(
+                ANDROID_LOG_WARN, kRendTag,
+                "Viewport upload rejected (byte_len=%zu)", len
+            );
         }
         return ok;
     }
@@ -149,6 +159,11 @@ public:
     }
 
     void trim_memory(int level) {
+        // TRIM_MEMORY_UI_HIDDEN (20) fires on every SAF picker open / tab switch:
+        // NEVER destroy pipelines, SSBOs, font atlas, or retained viewport data at level <= 20.
+        if (level < 40) {
+            return;
+        }
         controller_.trim_memory(level);
         std::lock_guard<std::mutex> lock(state_mu_);
         trim_pending_level_ = level;
@@ -204,7 +219,8 @@ private:
             cache_dir = cache_dir_;
         }
 
-        if (trim_lvl >= 0 && renderer_ != nullptr) {
+        // Only shrink oversized SSBOs / flush pipeline cache under genuine memory pressure (level >= 40).
+        if (trim_lvl >= 40 && renderer_ != nullptr) {
             renderer_->trim_buffers();
             vk_ctx_.save_pipeline_cache();
         }
@@ -222,31 +238,33 @@ private:
                 if (renderer_ == nullptr) {
                     renderer_ = std::make_unique<ptbf::vk::VkRenderer>(vk_ctx_, atlas_);
                     renderer_->init();
-                } else if (!vk_ctx_.use_dynamic_rendering()) {
+                } else if (renderer_->needs_pipeline_rebuild(vk_ctx_.swapchain_format())) {
                     renderer_->rebuild_pipelines();
                 }
                 float lw = static_cast<float>(w), lh = static_cast<float>(h);
                 vk_ctx_.get_logical_extent(lw, lh);
                 controller_.set_viewport_size(lw, lh, density_);
                 controller_.mark_dirty();
+                adpf_.reset_frame_rate_cache();
+                adpf_.request_vsync(&RendererEngine::vsync_callback, this);
             }
         } else if (op == SurfaceOp::Resize && active_window_ != nullptr && vk_ctx_.is_device_ready()) {
             if (vk_ctx_.recreate_swapchain(w, h)) {
-                if (renderer_ != nullptr && !vk_ctx_.use_dynamic_rendering()) {
+                if (renderer_ != nullptr && renderer_->needs_pipeline_rebuild(vk_ctx_.swapchain_format())) {
                     renderer_->rebuild_pipelines();
                 }
                 float lw = static_cast<float>(w), lh = static_cast<float>(h);
                 vk_ctx_.get_logical_extent(lw, lh);
                 controller_.set_viewport_size(lw, lh, density_);
                 controller_.mark_dirty();
+                adpf_.request_vsync(&RendererEngine::vsync_callback, this);
             }
         } else if (op == SurfaceOp::Detach) {
-            if (renderer_ != nullptr) {
-                renderer_->shutdown();
-                renderer_.reset();
-            }
-            vk_ctx_.save_pipeline_cache();
+            // Keep VkInstance, VkDevice, VkPipelineCache, VkRenderer (pipelines, descriptor sets,
+            // 3-buffered SSBOs, font atlas), and retained viewport buffer alive across tab switches
+            // and SAF picker returns. Destroy ONLY swapchain + surface + release ANativeWindow.
             vk_ctx_.detach_surface();
+            adpf_.reset_frame_rate_cache();
             if (active_window_ != nullptr) {
                 ANativeWindow_release(active_window_);
                 active_window_ = nullptr;
@@ -273,7 +291,20 @@ private:
         adpf_.apply_frame_rate_hint(active_window_, desired_hz, animating);
 
         const std::int64_t cpu_start_ns = now_monotonic_ns();
+        const std::uint64_t upload_rev = viewport_upload_rev_.load(std::memory_order_acquire);
         controller_.build_frame_geometry(atlas_, throttled, geom_);
+
+        if (upload_rev != last_logged_upload_rev_) {
+            last_logged_upload_rev_ = upload_rev;
+            __android_log_print(
+                ANDROID_LOG_INFO, kRendTag,
+                "Viewport uploaded: tracks=%u slices=%u lines=%zu glyphs=%zu",
+                controller_.track_count(),
+                controller_.slice_count(),
+                geom_.lines.size(),
+                geom_.glyphs.size()
+            );
+        }
 
         std::uint64_t gpu_ns = 0;
         std::uint32_t draw_calls = 0;
@@ -284,7 +315,7 @@ private:
         if (need_recreate) {
             const auto rw = static_cast<std::uint32_t>(std::max(1, ANativeWindow_getWidth(active_window_)));
             const auto rh = static_cast<std::uint32_t>(std::max(1, ANativeWindow_getHeight(active_window_)));
-            if (vk_ctx_.recreate_swapchain(rw, rh) && !vk_ctx_.use_dynamic_rendering()) {
+            if (vk_ctx_.recreate_swapchain(rw, rh) && renderer_->needs_pipeline_rebuild(vk_ctx_.swapchain_format())) {
                 renderer_->rebuild_pipelines();
             }
             controller_.mark_dirty();
@@ -340,6 +371,7 @@ private:
             ALooper_pollOnce(250, nullptr, nullptr, nullptr);
         }
 
+        // Full teardown strictly on nativeDestroy / process exit.
         if (renderer_ != nullptr) {
             renderer_->shutdown();
             renderer_.reset();
@@ -379,6 +411,9 @@ private:
     std::uint64_t surface_ack_target_ = 0;
     std::uint64_t surface_ack_done_ = 0;
     int trim_pending_level_ = -1;
+
+    std::atomic<std::uint64_t> viewport_upload_rev_{ 0 };
+    std::uint64_t last_logged_upload_rev_ = 0;
 
     std::int64_t start_ns_ = 0;
     std::int64_t last_frame_ns_ = 0;

@@ -116,6 +116,8 @@ public:
     [[nodiscard]] std::int64_t view_end_ns() const noexcept;
     [[nodiscard]] float scroll_y_px() const noexcept;
     [[nodiscard]] std::int32_t view_mode() const noexcept;
+    [[nodiscard]] std::uint32_t track_count() const noexcept;
+    [[nodiscard]] std::uint32_t slice_count() const noexcept;
     [[nodiscard]] bool consume_dirty() noexcept;
     void mark_dirty() noexcept;
 

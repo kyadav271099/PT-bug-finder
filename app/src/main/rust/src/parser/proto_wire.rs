@@ -2,6 +2,11 @@
 
 use crate::models::{EngineError, EngineResult};
 
+/// Maximum single top-level `TracePacket` payload accepted during framing (128 MiB).
+/// Accommodates large Android `CompressedPackets` (field 50) and `HeapGraph` bundles
+/// while rejecting corrupt varint lengths before allocating carry buffers.
+pub const MAX_PACKET_FRAME_BYTES: usize = 128 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireType {
     Varint = 0,
@@ -102,6 +107,11 @@ impl<'a> ProtoReader<'a> {
     }
 
     #[inline]
+    pub fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    #[inline]
     pub fn read_varint(&mut self) -> EngineResult<u64> {
         let mut result: u64 = 0;
         let mut shift: u32 = 0;
@@ -110,13 +120,18 @@ impl<'a> ProtoReader<'a> {
             self.pos += 1;
             if shift < 64 {
                 result |= ((b & 0x7F) as u64) << shift;
+            } else if (b & 0x7F) > 1 {
+                return Err(EngineError::CorruptTrace("varint overflows u64".into()));
             }
             if (b & 0x80) == 0 {
                 return Ok(result);
             }
             shift = shift.saturating_add(7);
-            if shift > 70 {
-                return Err(EngineError::CorruptTrace("varint exceeds 10 bytes".into()));
+            if shift > 63 {
+                // Allow standard 10-byte negative int64/int32 sign-extended varints (bit 63 = b & 1).
+                if shift >= 70 {
+                    return Err(EngineError::CorruptTrace("varint exceeds 10 bytes".into()));
+                }
             }
         }
         Err(EngineError::CorruptTrace("truncated varint".into()))
@@ -154,14 +169,18 @@ impl<'a> ProtoReader<'a> {
 
     #[inline]
     pub fn read_length_delimited(&mut self) -> EngineResult<&'a [u8]> {
-        let len = self.read_varint()? as usize;
+        let len_u64 = self.read_varint()?;
+        let avail = self.remaining() as u64;
+        if len_u64 > avail {
+            return Err(EngineError::CorruptTrace(format!(
+                "truncated length-delimited field (need {len_u64} B, have {avail} B)"
+            )));
+        }
+        let len = len_u64 as usize;
         let end = self
             .pos
             .checked_add(len)
             .ok_or_else(|| EngineError::CorruptTrace("length-delimited overflow".into()))?;
-        if end > self.data.len() {
-            return Err(EngineError::CorruptTrace("truncated length-delimited field".into()));
-        }
         let slice = &self.data[self.pos..end];
         self.pos = end;
         Ok(slice)
@@ -175,7 +194,9 @@ impl<'a> ProtoReader<'a> {
         let tag = self.read_varint()?;
         let number = (tag >> 3) as u32;
         if number == 0 {
-            return Err(EngineError::CorruptTrace("invalid protobuf field number 0".into()));
+            return Err(EngineError::CorruptTrace(
+                "invalid protobuf field number 0".into(),
+            ));
         }
         let wire_type = match tag & 0x07 {
             0 => WireType::Varint,
@@ -186,7 +207,7 @@ impl<'a> ProtoReader<'a> {
             5 => WireType::Fixed32,
             other => {
                 return Err(EngineError::CorruptTrace(format!(
-                    "unsupported wire type {other}"
+                    "unsupported wire type {other} on field {number}"
                 )))
             }
         };
@@ -206,10 +227,14 @@ impl<'a> ProtoReader<'a> {
             WireType::Fixed32 => field.raw_fixed32 = self.read_fixed32()?,
             WireType::LengthDelimited => field.bytes = self.read_length_delimited()?,
             WireType::StartGroup => {
+                // Safely consume deprecated protobuf group blocks without breaking alignment.
                 self.skip_group(number)?;
             }
             WireType::EndGroup => {
-                return Ok(None);
+                // Unexpected stray end-group outside StartGroup indicates malformed framing.
+                return Err(EngineError::CorruptTrace(format!(
+                    "unexpected end-group tag for field {number}"
+                )));
             }
         }
         Ok(Some(field))
@@ -233,27 +258,72 @@ impl<'a> ProtoReader<'a> {
                 3 => depth = depth.saturating_add(1),
                 4 => {
                     if depth == 1 && number != expected_field {
-                        return Err(EngineError::CorruptTrace("mismatched end group tag".into()));
+                        return Err(EngineError::CorruptTrace(format!(
+                            "mismatched end group tag (got {number}, expected {expected_field})"
+                        )));
                     }
                     depth -= 1;
                 }
                 5 => {
                     let _ = self.read_fixed32()?;
                 }
-                _ => return Err(EngineError::CorruptTrace("invalid wire type in group".into())),
+                other => {
+                    return Err(EngineError::CorruptTrace(format!(
+                        "invalid wire type {other} in group"
+                    )))
+                }
             }
         }
         Ok(())
     }
 }
 
-/// Iterator helper over packed repeated varints (e.g. `frame_ids`, `reference_object_id`).
+/// Iterator helper over packed repeated varints (e.g. `frame_ids`, `switch_timestamp`).
 pub fn decode_packed_varints(bytes: &[u8]) -> Vec<u64> {
     let mut r = ProtoReader::new(bytes);
     let mut out = Vec::new();
     while !r.is_eof() {
         match r.read_varint() {
             Ok(v) => out.push(v),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Packed repeated `int64` varints (used by `compact_sched.switch_prev_state`).
+pub fn decode_packed_i64s(bytes: &[u8]) -> Vec<i64> {
+    let mut r = ProtoReader::new(bytes);
+    let mut out = Vec::new();
+    while !r.is_eof() {
+        match r.read_varint() {
+            Ok(v) => out.push(v as i64),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Packed repeated `int32` varints (used by `compact_sched.switch_next_pid`, `prio`, etc.).
+pub fn decode_packed_i32s(bytes: &[u8]) -> Vec<i32> {
+    let mut r = ProtoReader::new(bytes);
+    let mut out = Vec::new();
+    while !r.is_eof() {
+        match r.read_varint() {
+            Ok(v) => out.push(v as i32),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Packed repeated `uint32` varints (used by `compact_sched.switch_next_comm_index`, etc.).
+pub fn decode_packed_u32s(bytes: &[u8]) -> Vec<u32> {
+    let mut r = ProtoReader::new(bytes);
+    let mut out = Vec::new();
+    while !r.is_eof() {
+        match r.read_varint() {
+            Ok(v) => out.push(v as u32),
             Err(_) => break,
         }
     }
@@ -268,7 +338,7 @@ pub fn zigzag_decode_i64(n: u64) -> i64 {
 
 /// Parse a top-level Perfetto `TracePacket` tag+length framing header from a streaming window.
 /// Returns `Ok(Some((payload_start, payload_end)))` if a full packet is present in `buf`,
-/// or `Ok(None)` if more bytes are needed from the next mmap window.
+/// or `Ok(None)` if more bytes are needed from the next streaming/mmap window.
 pub fn peek_trace_packet_frame(buf: &[u8]) -> EngineResult<Option<(usize, usize)>> {
     if buf.is_empty() {
         return Ok(None);
@@ -276,7 +346,15 @@ pub fn peek_trace_packet_frame(buf: &[u8]) -> EngineResult<Option<(usize, usize)
     let mut r = ProtoReader::new(buf);
     let tag = match r.read_varint() {
         Ok(v) => v,
-        Err(_) => return Ok(None),
+        Err(_) => {
+            // Only wait for more bytes if the buffer truly ended mid-varint (< 10 bytes).
+            if buf.len() < 10 && buf.iter().all(|b| (b & 0x80) != 0) {
+                return Ok(None);
+            }
+            return Err(EngineError::CorruptTrace(
+                "invalid top-level TracePacket tag varint".into(),
+            ));
+        }
     };
     let field_num = (tag >> 3) as u32;
     let wire = tag & 0x07;
@@ -285,14 +363,32 @@ pub fn peek_trace_packet_frame(buf: &[u8]) -> EngineResult<Option<(usize, usize)
             "unexpected top-level Trace field={field_num} wire={wire}"
         )));
     }
-    let len = match r.read_varint() {
-        Ok(v) => v as usize,
-        Err(_) => return Ok(None),
+    let len_u64 = match r.read_varint() {
+        Ok(v) => v,
+        Err(_) => {
+            let rem = buf.len().saturating_sub(r.position());
+            if rem < 10 {
+                return Ok(None);
+            }
+            return Err(EngineError::CorruptTrace(
+                "invalid top-level TracePacket length varint".into(),
+            ));
+        }
     };
+    if len_u64 > MAX_PACKET_FRAME_BYTES as u64 {
+        return Err(EngineError::CorruptTrace(format!(
+            "TracePacket length {len_u64} exceeds {MAX_PACKET_FRAME_BYTES} B safety cap"
+        )));
+    }
+    let len = len_u64 as usize;
     let header_len = r.position();
     let total = match header_len.checked_add(len) {
         Some(v) => v,
-        None => return Err(EngineError::CorruptTrace("packet frame size overflow".into())),
+        None => {
+            return Err(EngineError::CorruptTrace(
+                "packet frame size overflow".into(),
+            ))
+        }
     };
     if total > buf.len() {
         return Ok(None);

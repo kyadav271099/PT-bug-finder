@@ -39,6 +39,7 @@ fun FlamegraphInfoScreen(
     onSelectSource: (String) -> Unit,
     onPivotQueryChange: (String) -> Unit,
     onApplyPivot: () -> Unit,
+    onSurfaceReady: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -80,9 +81,13 @@ fun FlamegraphInfoScreen(
         // Pure Vulkan flamegraph surface reusing NativeRendererBridge flamegraph mode.
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest),
+            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
             modifier = Modifier.fillMaxWidth().height(260.dp),
         ) {
-            VulkanTimelineSurfaceView(modifier = Modifier.fillMaxSize())
+            VulkanTimelineSurfaceView(
+                modifier = Modifier.fillMaxSize(),
+                onSurfaceReady = onSurfaceReady,
+            )
         }
 
         LazyColumn(

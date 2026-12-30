@@ -7,7 +7,13 @@ import com.perfetto.ptbugfinder.nativebridge.NativeRustBridge
 
 /**
  * Loads native libraries in strict dependency order (`c++_shared` -> `ptbugfinder_rust` ->
- * `ptbugfinder_cpp`) and forwards Android memory-trim signals directly to native caches.
+ * `ptbugfinder_cpp`), initializes Rust with `cacheDir`, and forwards Android memory-trim
+ * signals natively.
+ *
+ * Intentionally does NOT read `resources.displayMetrics` here: Android 17 flags display/UI
+ * queries on an `Application` instance as a non-UI Context violation (`UiContextUtils`).
+ * `NativeRendererBridge.nativeInit(cacheDir, density)` is invoked from `MainActivity` with a
+ * real Activity UI Context.
  */
 class PTBugFinderApp : Application() {
 
@@ -17,17 +23,11 @@ class PTBugFinderApp : Application() {
         if (NativeRustBridge.isLoaded) {
             NativeRustBridge.nativeInit(cacheDir.absolutePath)
         }
-        if (NativeRendererBridge.isLoaded) {
-            NativeRendererBridge.nativeInit(
-                cacheDir.absolutePath,
-                resources.displayMetrics.density.coerceIn(1f, 6f),
-            )
-        }
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // Android 14+ deprecated TRIM_MEMORY_RUNNING_*; forward all UI_HIDDEN / BACKGROUND / higher trims natively.
+        // Android 14+ deprecated TRIM_MEMORY_RUNNING_*; forward UI_HIDDEN / BACKGROUND / higher trims natively.
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             if (NativeRustBridge.isLoaded) {
                 NativeRustBridge.nativeOnTrimMemory(level)

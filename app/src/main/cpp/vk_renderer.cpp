@@ -55,7 +55,10 @@ bool VkRenderer::init() {
         return false;
     }
     initialized_ = true;
-    __android_log_print(ANDROID_LOG_INFO, kTag, "Vulkan renderer initialized (3-buffered SSBOs, <=3 draw calls/frame)");
+    __android_log_print(
+        ANDROID_LOG_INFO, kTag,
+        "Vulkan renderer initialized (3-buffered SSBOs, <=3 draw calls/frame)"
+    );
     return true;
 }
 
@@ -80,10 +83,18 @@ bool VkRenderer::create_atlas_texture() {
     auto& vk = ctx_.loader();
     VkDevice dev = ctx_.device();
 
-    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const VkImageUsageFlags base_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImageUsageFlags usage = base_usage;
+    bool try_host_copy = false;
 #if defined(VK_VERSION_1_4)
     if (ctx_.use_host_image_copy()) {
         usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+        try_host_copy = true;
+    }
+#elif defined(VK_EXT_host_image_copy)
+    if (ctx_.use_host_image_copy()) {
+        usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+        try_host_copy = true;
     }
 #endif
 
@@ -101,7 +112,15 @@ bool VkRenderer::create_atlas_texture() {
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     if (vk.vkCreateImage(dev, &ici, nullptr, &atlas_image_) != VK_SUCCESS) {
-        return false;
+        if (!try_host_copy) {
+            return false;
+        }
+        // Fallback if driver rejects HOST_TRANSFER_BIT on R8_UNORM.
+        try_host_copy = false;
+        ici.usage = base_usage;
+        if (vk.vkCreateImage(dev, &ici, nullptr, &atlas_image_) != VK_SUCCESS) {
+            return false;
+        }
     }
 
     VkMemoryRequirements req{};
@@ -123,11 +142,25 @@ bool VkRenderer::create_atlas_texture() {
     }
 
     bool uploaded = false;
-    if (ctx_.use_host_image_copy()) {
+    if (try_host_copy) {
         uploaded = upload_atlas_host_copy();
+        if (uploaded) {
+            __android_log_print(
+                ANDROID_LOG_INFO, kTag,
+                "Glyph atlas (%ux%u) uploaded via hostImageCopy (ext=%d)",
+                atlas_.width, atlas_.height, ctx_.uses_host_image_copy_ext() ? 1 : 0
+            );
+        }
     }
-    if (!uploaded && !upload_atlas_staging()) {
-        return false;
+    if (!uploaded) {
+        if (!upload_atlas_staging()) {
+            return false;
+        }
+        __android_log_print(
+            ANDROID_LOG_INFO, kTag,
+            "Glyph atlas (%ux%u) uploaded via staging buffer",
+            atlas_.width, atlas_.height
+        );
     }
 
     VkImageViewCreateInfo ivci{};
@@ -153,15 +186,29 @@ bool VkRenderer::create_atlas_texture() {
 }
 
 bool VkRenderer::upload_atlas_host_copy() {
-#if defined(VK_VERSION_1_4)
+#if defined(VK_VERSION_1_4) || defined(VK_EXT_host_image_copy)
     auto& vk = ctx_.loader();
     if (!vk.has_host_image_copy()) {
         return false;
     }
     VkDevice dev = ctx_.device();
 
+#if defined(VK_VERSION_1_4)
     VkHostImageLayoutTransitionInfo tr{};
     tr.sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO;
+    VkMemoryToImageCopy region{};
+    region.sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY;
+    VkCopyMemoryToImageInfo copy{};
+    copy.sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO;
+#else
+    VkHostImageLayoutTransitionInfoEXT tr{};
+    tr.sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT;
+    VkMemoryToImageCopyEXT region{};
+    region.sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT;
+    VkCopyMemoryToImageInfoEXT copy{};
+    copy.sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT;
+#endif
+
     tr.image = atlas_image_;
     tr.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     tr.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -170,14 +217,10 @@ bool VkRenderer::upload_atlas_host_copy() {
         return false;
     }
 
-    VkMemoryToImageCopy region{};
-    region.sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY;
     region.pHostPointer = atlas_.pixels.data();
     region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
     region.imageExtent = { atlas_.width, atlas_.height, 1u };
 
-    VkCopyMemoryToImageInfo copy{};
-    copy.sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO;
     copy.dstImage = atlas_image_;
     copy.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
     copy.regionCount = 1;
@@ -244,7 +287,11 @@ bool VkRenderer::upload_atlas_staging() {
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    vk.vkAllocateCommandBuffers(dev, &cbai, &cmd);
+    if (vk.vkAllocateCommandBuffers(dev, &cbai, &cmd) != VK_SUCCESS) {
+        vk.vkDestroyBuffer(dev, staging_buf, nullptr);
+        vk.vkFreeMemory(dev, staging_mem, nullptr);
+        return false;
+    }
 
     VkCommandBufferBeginInfo cbbi{};
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -482,6 +529,7 @@ VkShaderModule VkRenderer::create_shader_module(const std::uint32_t* words, std:
 bool VkRenderer::create_graphics_pipelines() {
     auto& vk = ctx_.loader();
     VkDevice dev = ctx_.device();
+    const VkFormat color_fmt = ctx_.swapchain_format();
 
     auto make_pipe = [&](const std::uint32_t* vs_words, std::size_t vs_cnt,
                          const std::uint32_t* fs_words, std::size_t fs_cnt,
@@ -562,7 +610,6 @@ bool VkRenderer::create_graphics_pipelines() {
         gpci.pDynamicState = &ds;
         gpci.layout = pipeline_layout_;
 
-        const VkFormat color_fmt = ctx_.swapchain_format();
         VkPipelineRenderingCreateInfo prci{};
         if (ctx_.use_dynamic_rendering()) {
             prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
@@ -599,7 +646,14 @@ bool VkRenderer::create_graphics_pipelines() {
         ptbugfinder::shaders::kTEXT_FRAG_SPV.data(), ptbugfinder::shaders::kTEXT_FRAG_SPV.size(),
         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
     );
-    return pipe_slice_ != VK_NULL_HANDLE && pipe_line_ != VK_NULL_HANDLE && pipe_text_ != VK_NULL_HANDLE;
+
+    const bool ok = (pipe_slice_ != VK_NULL_HANDLE && pipe_line_ != VK_NULL_HANDLE && pipe_text_ != VK_NULL_HANDLE);
+    if (ok) {
+        pipeline_format_ = color_fmt;
+    } else {
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "Failed to create graphics pipelines (format=%d)", static_cast<int>(color_fmt));
+    }
+    return ok;
 }
 
 void VkRenderer::destroy_pipelines() noexcept {
@@ -609,6 +663,7 @@ void VkRenderer::destroy_pipelines() noexcept {
     if (pipe_slice_ != VK_NULL_HANDLE) { vk.vkDestroyPipeline(dev, pipe_slice_, nullptr); pipe_slice_ = VK_NULL_HANDLE; }
     if (pipe_line_ != VK_NULL_HANDLE) { vk.vkDestroyPipeline(dev, pipe_line_, nullptr); pipe_line_ = VK_NULL_HANDLE; }
     if (pipe_text_ != VK_NULL_HANDLE) { vk.vkDestroyPipeline(dev, pipe_text_, nullptr); pipe_text_ = VK_NULL_HANDLE; }
+    pipeline_format_ = VK_FORMAT_UNDEFINED;
 }
 
 void VkRenderer::transition_image_layout(
@@ -734,6 +789,7 @@ bool VkRenderer::render_frame(
     }
 
     const VkExtent2D extent = ctx_.swapchain_extent();
+    // Always clear to #0B1019 dark theme background so empty traces render cleanly with zero flicker.
     const VkClearValue clear_col{ { { 0.043f, 0.063f, 0.098f, 1.0f } } };
 
     if (ctx_.use_dynamic_rendering()) {
@@ -785,21 +841,21 @@ bool VkRenderer::render_frame(
     vk.vkCmdBindDescriptorSets(fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1, &fr.desc_set, 0, nullptr);
 
     // Draw call 1: All instanced slices, flamegraph bars, sched, states, jank markers, headers, selection.
-    if (!geom.rects.empty()) {
+    if (!geom.rects.empty() && pipe_slice_ != VK_NULL_HANDLE) {
         vk.vkCmdBindPipeline(fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_slice_);
         vk.vkCmdDraw(fr.cmd, 6, static_cast<std::uint32_t>(geom.rects.size()), 0, 0);
         ++out_draw_calls;
     }
 
     // Draw call 2: Grid ticks, track dividers, counter step lines, Bezier flow arrows, selection edges.
-    if (!geom.lines.empty()) {
+    if (!geom.lines.empty() && pipe_line_ != VK_NULL_HANDLE) {
         vk.vkCmdBindPipeline(fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_line_);
         vk.vkCmdDraw(fr.cmd, static_cast<std::uint32_t>(geom.lines.size()), 1, 0, 0);
         ++out_draw_calls;
     }
 
     // Draw call 3: SDF anti-aliased text glyphs.
-    if (!geom.glyphs.empty()) {
+    if (!geom.glyphs.empty() && pipe_text_ != VK_NULL_HANDLE) {
         vk.vkCmdBindPipeline(fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_text_);
         vk.vkCmdDraw(fr.cmd, 6, static_cast<std::uint32_t>(geom.glyphs.size()), 0, 0);
         ++out_draw_calls;
@@ -860,12 +916,15 @@ void VkRenderer::trim_buffers() {
     ctx_.loader().vkDeviceWaitIdle(ctx_.device());
     for (auto& fr : frames_) {
         if (fr.rect_ssbo.capacity_bytes > kInitialRectBytes * 2u) {
+            destroy_ssbo(fr.rect_ssbo);
             ensure_ssbo_capacity(fr.rect_ssbo, kInitialRectBytes, fr.desc_set, 0);
         }
         if (fr.line_ssbo.capacity_bytes > kInitialLineBytes * 2u) {
+            destroy_ssbo(fr.line_ssbo);
             ensure_ssbo_capacity(fr.line_ssbo, kInitialLineBytes, fr.desc_set, 1);
         }
         if (fr.glyph_ssbo.capacity_bytes > kInitialGlyphBytes * 2u) {
+            destroy_ssbo(fr.glyph_ssbo);
             ensure_ssbo_capacity(fr.glyph_ssbo, kInitialGlyphBytes, fr.desc_set, 2);
         }
     }

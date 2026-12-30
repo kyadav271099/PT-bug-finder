@@ -10,6 +10,7 @@ use std::mem::size_of;
 use ahash::AHashMap;
 use rusqlite::{params, Connection};
 
+use crate::db::query_table_bounds;
 use crate::models::{EngineError, EngineResult, FlamegraphResult};
 
 pub const VIEWPORT_MAGIC: u32 = 0x5054_4246; // "PTBF"
@@ -195,8 +196,33 @@ pub fn hash_slice_color(name: &str) -> u32 {
     palette[(h as usize) % palette.len()]
 }
 
+fn resolve_viewport_window(conn: &Connection, req_start: i64, req_end: i64) -> (i64, i64) {
+    if req_end > req_start {
+        return (req_start, req_end);
+    }
+    if let Ok((lo, hi)) = conn.query_row(
+        "SELECT start_ts, end_ts FROM trace_bounds LIMIT 1",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    ) {
+        if hi > lo {
+            return (lo, hi);
+        }
+    }
+    let (lo, hi) = query_table_bounds(conn);
+    if hi > lo {
+        (lo, hi)
+    } else if lo > 0 {
+        (lo, lo.saturating_add(1_000_000))
+    } else {
+        (0, 1_000_000)
+    }
+}
+
 /// Export visible viewport window `[ts_start_ns, ts_end_ns]` into caller's DirectByteBuffer slice.
 /// Returns total bytes written, or `EngineError::BufferTooSmall` with exact required byte count.
+/// Synthesizes fallback tracks when a trace contains only `sched`, `counter`, `frame_timeline`,
+/// or `android_logs` rows so Vulkan always receives valid headers & drawable data.
 pub fn export_viewport_into(
     conn: &Connection,
     ts_start_ns: i64,
@@ -205,6 +231,7 @@ pub fn export_viewport_into(
     flamegraph: Option<&FlamegraphResult>,
     dst: &mut [u8],
 ) -> EngineResult<usize> {
+    let (win_start, win_end) = resolve_viewport_window(conn, ts_start_ns, ts_end_ns);
     let mut pool = StrPool::new();
     let mut tracks: Vec<BinaryTrack> = Vec::new();
     let mut track_idx_map: AHashMap<i64, u32> = AHashMap::new();
@@ -252,7 +279,7 @@ pub fn export_viewport_into(
              ORDER BY s.dur DESC
              LIMIT ?3",
         )?;
-        let mut rows = stmt.query(params![ts_start_ns as f64, ts_end_ns as f64, cap])?;
+        let mut rows = stmt.query(params![win_start as f64, win_end as f64, cap])?;
         while let Some(r) = rows.next()? {
             let sid: i64 = r.get(0)?;
             let trk: i64 = r.get(1)?;
@@ -261,7 +288,25 @@ pub fn export_viewport_into(
             let depth: i32 = r.get(4)?;
             let name: String = r.get(5)?;
             let (no, nl) = pool.intern(&name);
-            let trk_idx = track_idx_map.get(&trk).copied().unwrap_or(0);
+            let trk_idx = match track_idx_map.get(&trk).copied() {
+                Some(idx) => idx,
+                None => {
+                    // Synthesize missing track header for orphan slice rows.
+                    let idx = tracks.len() as u32;
+                    let (tno, tnl) = pool.intern(&format!("Track {trk}"));
+                    track_idx_map.insert(trk, idx);
+                    tracks.push(BinaryTrack {
+                        track_id: trk,
+                        name_offset: tno,
+                        name_len: tnl,
+                        kind: 0,
+                        flags: 0,
+                        upid: 0,
+                        utid: 0,
+                    });
+                    idx
+                }
+            };
             slice_ids_visible.push(sid);
             slices.push(BinarySlice {
                 slice_id: sid,
@@ -280,6 +325,7 @@ pub fn export_viewport_into(
 
     // CPU sched intervals intersecting viewport.
     let mut scheds: Vec<BinarySched> = Vec::new();
+    let mut cpu_ids: Vec<i32> = Vec::new();
     {
         let mut stmt = conn.prepare(
             "SELECT ts, dur, cpu, prio, utid
@@ -287,13 +333,17 @@ pub fn export_viewport_into(
              WHERE (ts + dur) >= ?1 AND ts <= ?2
              LIMIT 30000",
         )?;
-        let mut rows = stmt.query(params![ts_start_ns, ts_end_ns])?;
+        let mut rows = stmt.query(params![win_start, win_end])?;
         while let Some(r) = rows.next()? {
+            let cpu: i32 = r.get(2)?;
             let utid: i32 = r.get(4)?;
+            if !cpu_ids.contains(&cpu) && cpu_ids.len() < 32 {
+                cpu_ids.push(cpu);
+            }
             scheds.push(BinarySched {
                 ts_start_ns: r.get(0)?,
                 dur_ns: r.get(1)?,
-                cpu: r.get(2)?,
+                cpu,
                 prio: r.get(3)?,
                 utid,
                 color_rgba: hash_slice_color(&format!("utid_{utid}")),
@@ -310,7 +360,7 @@ pub fn export_viewport_into(
              WHERE (ts + dur) >= ?1 AND ts <= ?2
              LIMIT 30000",
         )?;
-        let mut rows = stmt.query(params![ts_start_ns, ts_end_ns])?;
+        let mut rows = stmt.query(params![win_start, win_end])?;
         while let Some(r) = rows.next()? {
             let st_str: String = r.get(3)?;
             let code = match st_str.as_str() {
@@ -341,13 +391,31 @@ pub fn export_viewport_into(
              WHERE ts >= ?1 AND ts <= ?2
              LIMIT 30000",
         )?;
-        let mut rows = stmt.query(params![ts_start_ns, ts_end_ns])?;
+        let mut rows = stmt.query(params![win_start, win_end])?;
         while let Some(r) = rows.next()? {
             let trk: i64 = r.get(2)?;
+            let trk_idx = match track_idx_map.get(&trk).copied() {
+                Some(idx) => idx,
+                None => {
+                    let idx = tracks.len() as u32;
+                    let (tno, tnl) = pool.intern(&format!("Counter {trk}"));
+                    track_idx_map.insert(trk, idx);
+                    tracks.push(BinaryTrack {
+                        track_id: trk,
+                        name_offset: tno,
+                        name_len: tnl,
+                        kind: 1,
+                        flags: 0,
+                        upid: 0,
+                        utid: 0,
+                    });
+                    idx
+                }
+            };
             counters.push(BinaryCounterPoint {
                 ts_ns: r.get(0)?,
                 value: r.get(1)?,
-                track_index: track_idx_map.get(&trk).copied().unwrap_or(0),
+                track_index: trk_idx,
                 reserved: 0,
             });
         }
@@ -362,7 +430,7 @@ pub fn export_viewport_into(
              WHERE is_expected = 0 AND jank_type != 0 AND (ts + dur) >= ?1 AND ts <= ?2
              LIMIT 10000",
         )?;
-        let mut rows = stmt.query(params![ts_start_ns, ts_end_ns])?;
+        let mut rows = stmt.query(params![win_start, win_end])?;
         while let Some(r) = rows.next()? {
             let mask: u32 = r.get::<_, i32>(3)? as u32;
             janks.push(BinaryJankMarker {
@@ -370,7 +438,11 @@ pub fn export_viewport_into(
                 dur_ns: r.get(1)?,
                 pid: r.get(2)?,
                 jank_mask: mask,
-                color_rgba: if (mask & 8) != 0 { 0xFFEF4444 } else { 0xFFF59E0B },
+                color_rgba: if (mask & 8) != 0 {
+                    0xFFEF4444
+                } else {
+                    0xFFF59E0B
+                },
                 reserved: 0,
             });
         }
@@ -387,6 +459,84 @@ pub fn export_viewport_into(
                 slice_out: r.get(1)?,
                 slice_in: r.get(2)?,
             });
+        }
+    }
+
+    // Synthesize virtual CPU / FrameTimeline / Logcat tracks whenever those data types are present
+    // and no explicit track headers exist (e.g. sched-only or logcat-only traces).
+    if !cpu_ids.is_empty() && tracks.is_empty() {
+        cpu_ids.sort_unstable();
+        for cpu in cpu_ids {
+            let (no, nl) = pool.intern(&format!("CPU {cpu}"));
+            tracks.push(BinaryTrack {
+                track_id: -(1000 + cpu as i64),
+                name_offset: no,
+                name_len: nl,
+                kind: 2,
+                flags: 1,
+                upid: 0,
+                utid: 0,
+            });
+        }
+    }
+    if tracks.is_empty() && !janks.is_empty() {
+        let (no, nl) = pool.intern("FrameTimeline");
+        tracks.push(BinaryTrack {
+            track_id: -2000,
+            name_offset: no,
+            name_len: nl,
+            kind: 2,
+            flags: 1,
+            upid: 0,
+            utid: 0,
+        });
+    }
+    if tracks.is_empty() {
+        let log_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM android_logs", [], |r| r.get(0))
+            .unwrap_or(0);
+        if log_count > 0 {
+            let (no, nl) = pool.intern("Android Logcat");
+            tracks.push(BinaryTrack {
+                track_id: -3000,
+                name_offset: no,
+                name_len: nl,
+                kind: 2,
+                flags: 1,
+                upid: 0,
+                utid: 0,
+            });
+            // Surface logcat entries as instant slices so timeline view is visibly populated.
+            let mut stmt = conn.prepare(
+                "SELECT id, ts, tag, msg FROM android_logs
+                 WHERE ts >= ?1 AND ts <= ?2
+                 ORDER BY ts ASC LIMIT 2000",
+            )?;
+            if let Ok(mut rows) = stmt.query(params![win_start, win_end]) {
+                while let Ok(Some(r)) = rows.next() {
+                    let lid: i64 = r.get(0).unwrap_or(0);
+                    let lts: i64 = r.get(1).unwrap_or(0);
+                    let tag: String = r.get(2).unwrap_or_default();
+                    let label = if tag.is_empty() {
+                        String::from("log")
+                    } else {
+                        tag
+                    };
+                    let (no, nl) = pool.intern(&label);
+                    slices.push(BinarySlice {
+                        slice_id: lid,
+                        track_index: 0,
+                        depth: 0,
+                        flags: 1,
+                        ts_start_ns: lts,
+                        dur_ns: 0,
+                        name_offset: no,
+                        name_len: nl,
+                        color_rgba: hash_slice_color(&label),
+                        reserved: 0,
+                    });
+                }
+            }
         }
     }
 
@@ -455,8 +605,8 @@ pub fn export_viewport_into(
         version: VIEWPORT_FORMAT_VERSION,
         total_bytes: total_bytes as u32,
         flags: 0,
-        ts_start_ns,
-        ts_end_ns,
+        ts_start_ns: win_start,
+        ts_end_ns: win_end,
         track_offset: track_offset as u32,
         track_count: tracks.len() as u32,
         slice_offset: slice_offset as u32,
