@@ -1080,12 +1080,12 @@ class MainViewModel(
             val hasNativeRange = viewportWindowBounds[1] > viewportWindowBounds[0]
 
             val baseStart = when {
-                hasOverride -> spec.overrideStartNs!!
+                hasOverride -> spec.overrideStartNs
                 hasNativeRange -> viewportWindowBounds[0]
                 else -> traceStart
             }
             val baseEnd = when {
-                hasOverride -> spec.overrideEndNs!!
+                hasOverride -> spec.overrideEndNs
                 hasNativeRange -> viewportWindowBounds[1]
                 else -> traceEnd
             }

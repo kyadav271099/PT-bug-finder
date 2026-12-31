@@ -22,21 +22,64 @@ pub const THREAD_NAME_PRIO_TRACK_DESC: u8 = 5;
 static RAYON_INIT: Once = Once::new();
 
 /// Releases freed heap arenas back to the OS without risking crashes across Android 9–17
-/// (Scudo/jemalloc `M_PURGE` on Android Bionic; guarded `dlsym("malloc_trim")` on Linux).
+/// (Scudo/jemalloc `M_PURGE` resolved dynamically via `dlsym` on Android Bionic;
+/// guarded `dlsym("malloc_trim")` on non-Android Linux hosts; safe no-op elsewhere).
 pub fn release_allocator_memory() {
     #[cfg(target_os = "android")]
-    unsafe {
+    {
+        use std::sync::OnceLock;
+        type MalloptFn = unsafe extern "C" fn(libc::c_int, libc::c_int) -> libc::c_int;
         // Android Bionic M_PURGE = -101 (Scudo/jemalloc); returns 0 on success or -1 if unsupported.
         const M_PURGE: libc::c_int = -101;
-        let _ = libc::mallopt(M_PURGE, 0);
+        static MALLOPT_FN: OnceLock<Option<MalloptFn>> = OnceLock::new();
+
+        let mallopt_opt = *MALLOPT_FN.get_or_init(|| {
+            // SAFETY: `RTLD_DEFAULT` is valid on Android Bionic and `"mallopt\0"` is NUL-terminated.
+            let sym = unsafe {
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    b"mallopt\0".as_ptr().cast::<libc::c_char>(),
+                )
+            };
+            if sym.is_null() {
+                None
+            } else {
+                // SAFETY: Bionic `libc.so` exports `int mallopt(int param, int value)`.
+                Some(unsafe { std::mem::transmute::<*mut libc::c_void, MalloptFn>(sym) })
+            }
+        });
+
+        if let Some(mallopt_fn) = mallopt_opt {
+            // SAFETY: `mallopt_fn` was verified non-null from `dlsym`; `M_PURGE` with value `0`
+            // asks Scudo/jemalloc to release unused pages back to the OS.
+            let _ = unsafe { mallopt_fn(M_PURGE, 0) };
+        }
     }
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    unsafe {
-        type MallocTrimFn = extern "C" fn(libc::size_t) -> libc::c_int;
-        let sym = libc::dlsym(libc::RTLD_DEFAULT, b"malloc_trim\0".as_ptr() as *const libc::c_char);
-        if !sym.is_null() {
-            let trim: MallocTrimFn = std::mem::transmute(sym);
-            let _ = trim(0);
+    {
+        use std::sync::OnceLock;
+        type MallocTrimFn = unsafe extern "C" fn(libc::size_t) -> libc::c_int;
+        static MALLOC_TRIM_FN: OnceLock<Option<MallocTrimFn>> = OnceLock::new();
+
+        let trim_opt = *MALLOC_TRIM_FN.get_or_init(|| {
+            // SAFETY: `RTLD_DEFAULT` is valid on Linux glibc and `"malloc_trim\0"` is NUL-terminated.
+            let sym = unsafe {
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    b"malloc_trim\0".as_ptr().cast::<libc::c_char>(),
+                )
+            };
+            if sym.is_null() {
+                None
+            } else {
+                // SAFETY: glibc exports `int malloc_trim(size_t pad)`.
+                Some(unsafe { std::mem::transmute::<*mut libc::c_void, MallocTrimFn>(sym) })
+            }
+        });
+
+        if let Some(trim_fn) = trim_opt {
+            // SAFETY: `trim_fn` was verified non-null from `dlsym`; `pad = 0` trims free top pages.
+            let _ = unsafe { trim_fn(0) };
         }
     }
 }
