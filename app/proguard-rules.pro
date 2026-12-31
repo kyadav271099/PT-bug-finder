@@ -7,9 +7,11 @@
 # Preserve Rust JNI bridge exact FQCN (prevents repackaging/obfuscation) and native signatures.
 -keep class com.perfetto.ptbugfinder.nativebridge.NativeRustBridge {
     native <methods>;
+    public static native java.lang.String nativeExportToPath(long, java.lang.String, java.lang.String);
 }
 -keepclassmembers,includedescriptorclasses class com.perfetto.ptbugfinder.nativebridge.NativeRustBridge {
     native <methods>;
+    public static native java.lang.String nativeExportToPath(long, java.lang.String, java.lang.String);
 }
 
 # Preserve C++20 Vulkan renderer JNI bridge exact FQCN and native signatures.

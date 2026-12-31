@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection};
 
@@ -117,6 +117,7 @@ impl TraceDatabase {
             track_idx_by_id: AHashMap::new(),
             relinked_utid_upid: AHashMap::new(),
             last_counter_by_track: AHashMap::new(),
+            active_upids: AHashSet::with_capacity(512),
             counters_coalesced: 0,
             processes: vec![unmapped],
             threads: Vec::new(),
@@ -292,7 +293,8 @@ fn init_schema(conn: &Connection) -> EngineResult<()> {
             jank_type INTEGER NOT NULL DEFAULT 0,
             jank_label TEXT NOT NULL DEFAULT '',
             on_time_finish INTEGER NOT NULL DEFAULT 1,
-            gpu_composition INTEGER NOT NULL DEFAULT 0
+            gpu_composition INTEGER NOT NULL DEFAULT 0,
+            is_jank INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS binder_txns (
@@ -736,6 +738,7 @@ pub struct IngestSink<'a> {
     track_idx_by_id: AHashMap<i64, usize>,
     relinked_utid_upid: AHashMap<i64, i64>,
     last_counter_by_track: AHashMap<i64, f64>,
+    active_upids: AHashSet<i64>,
     pub counters_coalesced: u64,
     processes: Vec<ProcessRecord>,
     threads: Vec<ThreadRecord>,
@@ -776,6 +779,24 @@ impl<'a> IngestSink<'a> {
         }
         if ts > self.max_ts {
             self.max_ts = ts;
+        }
+    }
+
+    #[inline]
+    fn mark_upid_active(&mut self, upid: i64) {
+        if upid > 0 {
+            self.active_upids.insert(upid);
+        }
+    }
+
+    #[inline]
+    fn mark_utid_active(&mut self, utid: i64) {
+        if utid > 0 {
+            if let Some(t) = self.threads.get((utid - 1) as usize) {
+                if t.upid > 0 {
+                    self.active_upids.insert(t.upid);
+                }
+            }
         }
     }
 
@@ -1277,6 +1298,7 @@ impl<'a> IngestSink<'a> {
         });
         self.track_dedup_map.insert(key, id);
         self.track_idx_by_id.insert(id, idx);
+        self.mark_upid_active(upid);
         id
     }
 
@@ -1307,6 +1329,9 @@ impl<'a> IngestSink<'a> {
         });
         self.track_dedup_map.insert(key, id);
         self.track_idx_by_id.insert(id, idx);
+        if let Some(u) = upid {
+            self.mark_upid_active(u);
+        }
         id
     }
 
@@ -1332,6 +1357,9 @@ impl<'a> IngestSink<'a> {
         });
         self.track_dedup_map.insert(key, id);
         self.track_idx_by_id.insert(id, idx);
+        if let Some(u) = upid {
+            self.mark_upid_active(u);
+        }
         id
     }
 
@@ -1346,6 +1374,12 @@ impl<'a> IngestSink<'a> {
                 self.max_slice_dur = rec.dur;
             }
         }
+        if let Some(u) = rec.upid {
+            self.mark_upid_active(u);
+        }
+        if let Some(ut) = rec.utid {
+            self.mark_utid_active(ut);
+        }
         self.slices.push(rec);
         self.flush_if_needed()
     }
@@ -1357,6 +1391,7 @@ impl<'a> IngestSink<'a> {
         if rec.dur > 0 {
             self.observe_ts(rec.ts.saturating_add(rec.dur));
         }
+        self.mark_utid_active(rec.utid);
         self.scheds.push(rec);
         self.flush_if_needed()
     }
@@ -1367,6 +1402,7 @@ impl<'a> IngestSink<'a> {
         if rec.dur > 0 {
             self.observe_ts(rec.ts.saturating_add(rec.dur));
         }
+        self.mark_utid_active(rec.utid);
         self.thread_states.push(rec);
         self.flush_if_needed()
     }
@@ -1402,6 +1438,12 @@ impl<'a> IngestSink<'a> {
     #[inline]
     pub fn push_log(&mut self, rec: AndroidLogRecord) -> EngineResult<()> {
         self.observe_ts(rec.ts);
+        if let Some(u) = rec.upid {
+            self.mark_upid_active(u);
+        }
+        if let Some(ut) = rec.utid {
+            self.mark_utid_active(ut);
+        }
         self.logs.push(rec);
         self.flush_if_needed()
     }
@@ -1411,6 +1453,9 @@ impl<'a> IngestSink<'a> {
         self.observe_ts(rec.ts);
         if rec.dur > 0 {
             self.observe_ts(rec.ts.saturating_add(rec.dur));
+        }
+        if let Some(u) = rec.upid {
+            self.mark_upid_active(u);
         }
         self.frames.push(rec);
         self.flush_if_needed()
@@ -1422,18 +1467,22 @@ impl<'a> IngestSink<'a> {
         if rec.dur > 0 {
             self.observe_ts(rec.ts.saturating_add(rec.dur));
         }
+        self.mark_upid_active(rec.client_upid);
+        self.mark_utid_active(rec.client_utid);
         self.binders.push(rec);
         self.flush_if_needed()
     }
 
     #[inline]
     pub fn push_heap_object(&mut self, rec: HeapGraphObjectRecord) -> EngineResult<()> {
+        self.mark_upid_active(rec.upid);
         self.heap_objects.push(rec);
         self.flush_if_needed()
     }
 
     #[inline]
     pub fn push_heap_ref(&mut self, rec: HeapGraphReferenceRecord) -> EngineResult<()> {
+        self.mark_upid_active(rec.upid);
         self.heap_refs.push(rec);
         self.flush_if_needed()
     }
@@ -1441,6 +1490,7 @@ impl<'a> IngestSink<'a> {
     #[inline]
     pub fn push_callstack_sample(&mut self, rec: CallstackSampleRecord) -> EngineResult<()> {
         self.observe_ts(rec.ts);
+        self.mark_upid_active(rec.upid);
         self.samples.push(rec);
         self.flush_if_needed()
     }
@@ -1619,10 +1669,16 @@ impl<'a> IngestSink<'a> {
         if !self.frames.is_empty() {
             let cnt = self.frames.len();
             let mut stmt = self.db.conn.prepare_cached(
-                "INSERT INTO frame_timeline(ts, dur, upid, pid, layer_name, display_frame_token, surface_frame_token, is_expected, is_display_frame, present_type, jank_type, jank_label, on_time_finish, gpu_composition)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                "INSERT INTO frame_timeline(ts, dur, upid, pid, layer_name, display_frame_token, surface_frame_token, is_expected, is_display_frame, present_type, jank_type, jank_label, on_time_finish, gpu_composition, is_jank)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
             for r in self.frames.drain(..) {
+                let is_jank = !r.is_expected
+                    && (r.jank_type > 1
+                        || r.present_type == "LATE"
+                        || r.present_type == "DROPPED"
+                        || !r.on_time_finish
+                        || r.dur > 16_666_667);
                 stmt.execute(params![
                     r.ts,
                     r.dur,
@@ -1638,6 +1694,7 @@ impl<'a> IngestSink<'a> {
                     r.jank_label,
                     if r.on_time_finish { 1 } else { 0 },
                     if r.gpu_composition { 1 } else { 0 },
+                    if is_jank { 1 } else { 0 },
                 ])?;
             }
             flushed_now = flushed_now.saturating_add(cnt);
@@ -1861,7 +1918,22 @@ impl<'a> IngestSink<'a> {
         self.commit_tx()?;
         self.resolve_android_packages();
 
-        // Commit entity tables in one transaction.
+        // Include relinked process upids and track owners before filtering orphan processes.
+        for &new_upid in self.relinked_utid_upid.values() {
+            if new_upid > 0 {
+                self.active_upids.insert(new_upid);
+            }
+        }
+        for tr in &self.tracks {
+            if let Some(u) = tr.upid {
+                if u > 0 {
+                    self.active_upids.insert(u);
+                }
+            }
+        }
+
+        // Commit entity tables in one transaction (skipping zero-event orphan processes upfront).
+        let mut skipped_orphans = 0usize;
         {
             let tx = self.db.conn.transaction()?;
             {
@@ -1870,6 +1942,10 @@ impl<'a> IngestSink<'a> {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?;
                 for p in &self.processes {
+                    if p.upid > 0 && !p.is_android_app && !self.active_upids.contains(&p.upid) {
+                        skipped_orphans += 1;
+                        continue;
+                    }
                     stmt.execute(params![
                         p.upid,
                         p.pid,
@@ -1963,13 +2039,8 @@ impl<'a> IngestSink<'a> {
             self.relinked_utid_upid.shrink_to_fit();
         }
 
-        // Prune zero-event orphan processes so pickers and RSS stay compact.
-        let pruned_procs = self.db.conn.execute(
-            "DELETE FROM process WHERE upid > 0 AND upid NOT IN (SELECT DISTINCT upid FROM track WHERE upid IS NOT NULL)",
-            [],
-        ).unwrap_or(0);
-        if pruned_procs > 0 {
-            log::info!("Pruned {pruned_procs} zero-event orphan processes after ingest");
+        if skipped_orphans > 0 {
+            log::info!("Skipped {skipped_orphans} zero-event orphan processes during insert");
         }
 
         // Compute cluster-anchored bounds eliminating stray low/epoch outliers.
@@ -2009,6 +2080,8 @@ impl<'a> IngestSink<'a> {
         self.track_idx_by_id.shrink_to_fit();
         self.last_counter_by_track.clear();
         self.last_counter_by_track.shrink_to_fit();
+        self.active_upids.clear();
+        self.active_upids.shrink_to_fit();
         self.processes.clear();
         self.processes.shrink_to_fit();
         self.threads.clear();

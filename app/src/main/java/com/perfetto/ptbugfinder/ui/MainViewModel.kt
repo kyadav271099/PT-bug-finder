@@ -21,6 +21,7 @@ import com.perfetto.ptbugfinder.nativebridge.NativeRustBridge
 import com.perfetto.ptbugfinder.storage.SecureKeyStore
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
@@ -712,17 +713,20 @@ class MainViewModel(
         if (pfd != null) {
             var detached = false
             val fdHandle = try {
-                val detachedFd = pfd.detachFd()
+                val localPfd = pfd
+                pfd = null
+                val detachedFd = localPfd.detachFd()
                 detached = true
                 NativeRustBridge.nativeOpenTraceFd(detachedFd, displayName)
             } catch (e: Exception) {
                 lastError = "Trace FD ingestion failed: ${e.message ?: e::class.java.simpleName}"
                 -1L
             } finally {
-                if (!detached) {
-                    runCatching { pfd.close() }
-                }
+                val leftover = pfd
                 pfd = null
+                if (!detached && leftover != null) {
+                    runCatching { leftover.close() }
+                }
             }
             if (fdHandle > 0L) {
                 cleanupTempImportFile()
@@ -1701,8 +1705,19 @@ class MainViewModel(
     // --- Copy & Export (Explicit FLAG_GRANT_READ_URI_PERMISSION on ALL share intents) ---
 
     fun copyRawText(label: String, text: String) {
+        if (text.isBlank()) {
+            postStatus("Nothing to copy for $label")
+            return
+        }
         _copyEvents.tryEmit(label to text)
-        postStatus("Copied $label to clipboard")
+    }
+
+    fun onCopyResult(label: String, byteLen: Long, succeeded: Boolean, tooLarge: Boolean) {
+        when {
+            succeeded -> postStatus("Copied $label (${formatBytes(byteLen)})")
+            tooLarge -> postStatus("Too large for clipboard (${formatBytes(byteLen)}) — use Save (.txt)")
+            else -> postStatus("Could not copy $label to clipboard")
+        }
     }
 
     fun copyBugFinding(bug: BugFindingUi) {
@@ -1736,9 +1751,15 @@ class MainViewModel(
             return
         }
         viewModelScope.launch {
-            val opts = buildExportOptionsJson(format, dataset)
-            val payload = withContext(Dispatchers.Default) {
-                NativeRustBridge.nativeGenerateCopyPayload(st.traceHandle, opts)
+            val opts = buildExportOptionsJson(format, dataset, forClipboard = true)
+            val payload = withContext(Dispatchers.IO) {
+                runCatching {
+                    NativeRustBridge.nativeGenerateCopyPayload(st.traceHandle, opts)
+                }.getOrDefault("")
+            }
+            if (payload.isBlank()) {
+                postStatus("Export returned empty content for ${format.label}")
+                return@launch
             }
             copyRawText(format.label, payload)
         }
@@ -1764,41 +1785,53 @@ class MainViewModel(
         val st = _state.value
         val spec = st.pendingSaveFormat ?: return
         _state.update { it.copy(pendingSaveFormat = null) }
-        if (st.traceHandle <= 0L || !NativeRustBridge.isLoaded) {
+        val opts = buildExportOptionsJson(spec, st.pendingExportDataset, forClipboard = false)
+        exportToUri(contentResolver, cacheDir, uri, opts)
+    }
+
+    fun exportToUri(
+        contentResolver: ContentResolver,
+        cacheDir: File,
+        uri: Uri,
+        optionsJson: String,
+    ) {
+        val handle = _state.value.traceHandle
+        if (handle <= 0L || !NativeRustBridge.isLoaded) {
             postStatus("Open a trace first")
             return
         }
         viewModelScope.launch {
-            val opts = buildExportOptionsJson(spec, st.pendingExportDataset)
-            val res = withContext(Dispatchers.IO) {
-                var pfd: ParcelFileDescriptor? = runCatching {
-                    contentResolver.openFileDescriptor(uri, "wt")
-                }.getOrNull() ?: runCatching {
-                    contentResolver.openFileDescriptor(uri, "w")
-                }.getOrNull()
-                if (pfd == null) {
-                    return@withContext "Could not open output file"
-                }
-                var detached = false
+            val status = withContext(Dispatchers.IO) {
+                val tmpFile = File(cacheDir, "export_${System.nanoTime()}.tmp")
                 try {
-                    val fd = pfd.detachFd()
-                    detached = true
-                    NativeRustBridge.nativeExportToFd(st.traceHandle, opts, fd)
-                } catch (e: Exception) {
-                    e.message ?: "Export failed"
-                } finally {
-                    if (!detached) {
-                        runCatching { pfd.close() }
+                    val resultJson = NativeRustBridge.nativeExportToPath(handle, optionsJson, tmpFile.absolutePath)
+                    val obj = runCatching { JSONObject(resultJson) }.getOrNull()
+                    val ok = obj?.optBoolean("ok") == true
+                    val bytesWritten = obj?.optLong("bytesWritten", 0L)?.takeIf { it > 0L } ?: tmpFile.length()
+                    val findingCount = obj?.optInt("findingCount", 0) ?: 0
+                    val errMsg = obj?.optString("error")?.takeIf { it.isNotBlank() && it != "null" }
+                    if (!ok || !tmpFile.exists() || tmpFile.length() == 0L) {
+                        return@withContext "Export failed: ${errMsg ?: "Generated file was empty"}"
                     }
-                    pfd = null
+                    // Copy via ContentResolver OutputStream WITHOUT detachFd() so Android SAF
+                    // DocumentsProvider receives the ParcelFileDescriptor peer close commit signal.
+                    val outStream = contentResolver.openOutputStream(uri, "wt")
+                        ?: contentResolver.openOutputStream(uri, "w")
+                        ?: throw IOException("Storage provider refused write stream for $uri")
+                    outStream.use { out ->
+                        tmpFile.inputStream().buffered(65536).use { input ->
+                            input.copyTo(out, 65536)
+                        }
+                        out.flush()
+                    }
+                    "Saved ${formatBytes(bytesWritten)} ($findingCount bugs)"
+                } catch (e: Exception) {
+                    "Export failed: ${e.message ?: e::class.java.simpleName}"
+                } finally {
+                    runCatching { tmpFile.delete() }
                 }
             }
-            val obj = runCatching { JSONObject(res) }.getOrNull()
-            if (obj?.optBoolean("ok") == true) {
-                postStatus("Saved ${spec.label} (${obj.optLong("bytes_written")} B)")
-            } else {
-                postStatus("Export failed: ${obj?.optString("error") ?: res}")
-            }
+            postStatus(status)
         }
     }
 
@@ -1811,32 +1844,22 @@ class MainViewModel(
         viewModelScope.launch {
             val file = withContext(Dispatchers.IO) {
                 val dir = File(cacheDir, "exports").apply { mkdirs() }
-                val target = File(dir, suggestedExportFileName(format))
-                var pfd: ParcelFileDescriptor? = runCatching {
-                    ParcelFileDescriptor.open(
-                        target,
-                        ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE or ParcelFileDescriptor.MODE_WRITE_ONLY,
-                    )
-                }.getOrNull()
-                if (pfd == null) {
-                    return@withContext null
-                }
-                var detached = false
-                val raw = try {
-                    val opts = buildExportOptionsJson(format, dataset)
-                    val fd = pfd.detachFd()
-                    detached = true
-                    NativeRustBridge.nativeExportToFd(st.traceHandle, opts, fd)
-                } catch (_: Exception) {
-                    return@withContext null
-                } finally {
-                    if (!detached) {
-                        runCatching { pfd.close() }
-                    }
-                    pfd = null
-                }
+                val cleanName = suggestedExportFileName(format)
+                    .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    .trim('_')
+                    .ifEmpty { "pt_bug_finder_report.${format.fileExt}" }
+                val target = File(dir, cleanName)
+                val opts = buildExportOptionsJson(format, dataset, forClipboard = false)
+                val raw = runCatching {
+                    NativeRustBridge.nativeExportToPath(st.traceHandle, opts, target.absolutePath)
+                }.getOrNull() ?: return@withContext null
                 val ok = runCatching { JSONObject(raw).optBoolean("ok") }.getOrDefault(false)
-                if (ok) target else null
+                if (ok && target.exists() && target.length() > 0L) {
+                    target
+                } else {
+                    runCatching { target.delete() }
+                    null
+                }
             } ?: run {
                 postStatus("Failed to prepare share file")
                 return@launch
@@ -1861,31 +1884,44 @@ class MainViewModel(
         }
     }
 
-    private fun buildExportOptionsJson(spec: ExportFormatSpec, dataset: String): String {
+    private fun buildExportOptionsJson(
+        spec: ExportFormatSpec,
+        dataset: String,
+        forClipboard: Boolean = false,
+    ): String {
         val st = _state.value
         return JSONObject()
             .put("format", spec.wireName)
             .put("dataset", dataset)
-            .put("as_markdown", spec.fileExt == "md")
+            .put("asMarkdown", spec.fileExt == "md")
+            .put("forClipboard", forClipboard)
             .apply {
-                st.summary?.displayName?.takeIf { it.isNotBlank() }?.let { put("trace_name", it) }
+                st.summary?.displayName?.takeIf { it.isNotBlank() }?.let { put("traceName", it) }
                 when (spec) {
                     ExportFormatSpec.ALL_APPS_BUGS_TXT -> {
-                        // Omit target_upid so Rust exports findings across every Android app.
-                        put("include_system", false)
+                        // Omit targetUpid so Rust exports findings across every Android app.
+                        put("includeSystem", false)
                     }
                     ExportFormatSpec.SELECTED_APP_BUGS_TXT -> {
-                        st.selectedUpid?.let { put("target_upid", it) }
+                        st.selectedUpid?.let { put("targetUpid", it) }
                     }
                     else -> {
-                        st.selectedUpid?.let { put("target_upid", it) }
+                        st.selectedUpid?.let { put("targetUpid", it) }
                     }
                 }
                 if (dataset == "sql") put("sql", st.sqlText)
-                if (st.aiResponseText.isNotBlank()) put("ai_diagnosis", st.aiResponseText)
-                st.selectedSlice?.let { put("focus_ts_start_ns", it.tsNs) }
+                if (st.aiResponseText.isNotBlank()) put("aiDiagnosis", st.aiResponseText)
+                st.selectedSlice?.let { put("focusTsStartNs", it.tsNs) }
             }
             .toString()
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        if (bytes < 1024L) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
+        val mb = kb / 1024.0
+        return String.format(Locale.US, "%.2f MB", mb)
     }
 
     private fun buildProviderJson(id: String, baseUrl: String, apiKey: String, modelId: String): JSONObject {
@@ -2029,7 +2065,7 @@ class MainViewModel(
     private fun resolveDisplayNameOnIo(uri: Uri): String? {
         return runCatching {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
+                if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
             }
         }.getOrNull() ?: uri.lastPathSegment
     }

@@ -8,6 +8,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -26,6 +27,7 @@ import com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge
 @Composable
 fun VulkanTimelineSurfaceView(
     modifier: Modifier = Modifier,
+    rendererKey: Long = 1L,
     inputLocked: Boolean = false,
     onSurfaceReady: () -> Unit = {},
     onTapHitTest: (xPx: Float, yPx: Float) -> Unit = { _, _ -> },
@@ -38,8 +40,9 @@ fun VulkanTimelineSurfaceView(
     val currentOnViewportChanged by rememberUpdatedState(onViewportChanged)
     val currentOnViewportSizeChanged by rememberUpdatedState(onViewportSizeChanged)
 
-    AndroidView(
-        modifier = modifier.testTag("vulkan_timeline_surface"),
+    key(rendererKey, NativeRendererBridge.isLoaded) {
+        AndroidView(
+            modifier = modifier.testTag("vulkan_timeline_surface"),
         factory = { context ->
             val uiDensity = context.resources.displayMetrics.density.coerceIn(1f, 6f)
             SurfaceView(context).apply {
@@ -327,5 +330,6 @@ fun VulkanTimelineSurfaceView(
                 NativeRendererBridge.nativeSurfaceDestroyed()
             }
         },
-    )
+        )
+    }
 }

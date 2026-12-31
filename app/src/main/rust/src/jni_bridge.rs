@@ -20,7 +20,10 @@ use serde::Deserialize;
 use crate::ai::{cancel_job, fetch_models_blocking, spawn_ai_analysis, AiAnalysisRequest, StreamSink};
 use crate::analyzer::bug_finder::analyze_trace;
 use crate::db::{list_processes_rich, open_readonly_at, TraceDatabase};
-use crate::export::{export_to_fd, generate_copy_payload, ExportFormat, ExportOptions};
+use crate::export::{
+    export_to_fd, export_to_path, generate_copy_payload, truncate_for_clipboard, ExportFormat,
+    ExportOptions, ExportResult, CLIPBOARD_MAX_BYTES,
+};
 use crate::flamegraph::build_flamegraph;
 use crate::models::{
     init_rayon_pool, AnalysisReport, FlamegraphRequest, ParseProgress, PivotRequest,
@@ -1278,6 +1281,42 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     }));
 }
 
+fn export_error_json(format: &str, msg: impl Into<String>) -> String {
+    let res = ExportResult {
+        ok: false,
+        bytes_written: 0,
+        finding_count: 0,
+        format: format.to_string(),
+        error: Some(msg.into()),
+    };
+    serde_json::to_string(&res).unwrap_or_else(|_| {
+        String::from(r#"{"ok":false,"bytesWritten":0,"findingCount":0,"format":"unknown","error":"Export serialization failed"}"#)
+    })
+}
+
+fn prepare_export_context(
+    handle: &TraceHandle,
+    raw_opts: &str,
+) -> Result<(ExportOptions, Option<TraceSummary>, AnalysisReport, rusqlite::Connection), (String, String)> {
+    let mut opts: ExportOptions =
+        serde_json::from_str(raw_opts).map_err(|e| (String::from("unknown"), e.to_string()))?;
+    let fmt = opts.format.wire_name().to_string();
+    if opts.trace_name.is_none() {
+        opts.trace_name = Some(handle.display_name.clone());
+    }
+    let (summary, report_opt) = {
+        let m = handle
+            .meta
+            .lock()
+            .map_err(|_| (fmt.clone(), String::from("Meta lock poisoned")))?;
+        (m.summary.clone(), m.last_report.clone())
+    };
+    let report = resolve_export_report(handle, report_opt, &opts).map_err(|e| (fmt.clone(), e))?;
+    let conn = open_readonly_at(&handle.db_path, handle.budget, 0, 0)
+        .map_err(|e| (fmt.clone(), e.to_string()))?;
+    Ok((opts, summary, report, conn))
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeGenerateCopyPayload(
     mut env: JNIEnv,
@@ -1288,24 +1327,50 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
         let handle = get_handle(handle_id)?;
         let raw = get_str(&mut env, &options_json)?;
-        let mut opts: ExportOptions = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        if opts.trace_name.is_none() {
-            opts.trace_name = Some(handle.display_name.clone());
-        }
-        let (summary, report_opt) = {
-            let m = handle
-                .meta
-                .lock()
-                .map_err(|_| "Meta lock poisoned".to_string())?;
-            (m.summary.clone(), m.last_report.clone())
-        };
-        let report = resolve_export_report(&handle, report_opt, &opts)?;
-        let conn =
-            open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
-        generate_copy_payload(&conn, summary.as_ref(), &report, &opts).map_err(|e| e.to_string())
+        let (opts, summary, report, conn) =
+            prepare_export_context(&handle, &raw).map_err(|(_, msg)| msg)?;
+        let payload = generate_copy_payload(&conn, summary.as_ref(), &report, &opts)
+            .map_err(|e| e.to_string())?;
+        Ok(truncate_for_clipboard(payload, CLIPBOARD_MAX_BYTES))
     }))
     .unwrap_or_else(|_| Err("Panic in nativeGenerateCopyPayload".into()));
     to_jstring(&mut env, out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBridge_nativeExportToPath(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle_id: jlong,
+    options_json: JString,
+    dest_path: JString,
+) -> jstring {
+    let payload = catch_unwind(AssertUnwindSafe(|| -> String {
+        let handle = match get_handle(handle_id) {
+            Ok(h) => h,
+            Err(e) => return export_error_json("unknown", e),
+        };
+        let raw = match get_str(&mut env, &options_json) {
+            Ok(s) => s,
+            Err(e) => return export_error_json("unknown", e),
+        };
+        let path = match get_str(&mut env, &dest_path) {
+            Ok(s) => s,
+            Err(e) => return export_error_json("unknown", e),
+        };
+        let (opts, summary, report, conn) = match prepare_export_context(&handle, &raw) {
+            Ok(ctx) => ctx,
+            Err((fmt, msg)) => return export_error_json(&fmt, msg),
+        };
+        let fmt = opts.format.wire_name().to_string();
+        match export_to_path(&conn, summary.as_ref(), &report, &opts, &path) {
+            Ok(res) => serde_json::to_string(&res)
+                .unwrap_or_else(|e| export_error_json(&fmt, e.to_string())),
+            Err(e) => export_error_json(&fmt, e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| export_error_json("unknown", "Panic in nativeExportToPath"));
+    to_jstring(&mut env, Ok(payload))
 }
 
 #[no_mangle]
@@ -1316,29 +1381,28 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     options_json: JString,
     out_fd: jint,
 ) -> jstring {
-    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
-        let handle = get_handle(handle_id)?;
-        let raw = get_str(&mut env, &options_json)?;
-        let mut opts: ExportOptions = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        if opts.trace_name.is_none() {
-            opts.trace_name = Some(handle.display_name.clone());
-        }
-        let (summary, report_opt) = {
-            let m = handle
-                .meta
-                .lock()
-                .map_err(|_| "Meta lock poisoned".to_string())?;
-            (m.summary.clone(), m.last_report.clone())
+    let payload = catch_unwind(AssertUnwindSafe(|| -> String {
+        let handle = match get_handle(handle_id) {
+            Ok(h) => h,
+            Err(e) => return export_error_json("unknown", e),
         };
-        let report = resolve_export_report(&handle, report_opt, &opts)?;
-        let conn =
-            open_readonly_at(&handle.db_path, handle.budget, 0, 0).map_err(|e| e.to_string())?;
-        let res = export_to_fd(&conn, summary.as_ref(), &report, &opts, out_fd)
-            .map_err(|e| e.to_string())?;
-        serde_json::to_string(&res).map_err(|e| e.to_string())
+        let raw = match get_str(&mut env, &options_json) {
+            Ok(s) => s,
+            Err(e) => return export_error_json("unknown", e),
+        };
+        let (opts, summary, report, conn) = match prepare_export_context(&handle, &raw) {
+            Ok(ctx) => ctx,
+            Err((fmt, msg)) => return export_error_json(&fmt, msg),
+        };
+        let fmt = opts.format.wire_name().to_string();
+        match export_to_fd(&conn, summary.as_ref(), &report, &opts, out_fd) {
+            Ok(res) => serde_json::to_string(&res)
+                .unwrap_or_else(|e| export_error_json(&fmt, e.to_string())),
+            Err(e) => export_error_json(&fmt, e.to_string()),
+        }
     }))
-    .unwrap_or_else(|_| Err("Panic in nativeExportToFd".into()));
-    to_jstring(&mut env, out)
+    .unwrap_or_else(|_| export_error_json("unknown", "Panic in nativeExportToFd"));
+    to_jstring(&mut env, Ok(payload))
 }
 
 fn resolve_export_report(
@@ -1346,24 +1410,35 @@ fn resolve_export_report(
     cached: Option<AnalysisReport>,
     opts: &ExportOptions,
 ) -> Result<AnalysisReport, String> {
+    let scan_done = handle.bug_scan_state.load(Ordering::Acquire) == BUG_SCAN_DONE;
     match opts.format {
         ExportFormat::AllAppsBugsTxt => match cached {
-            Some(r) if r.target_upid.is_none() => Ok(r),
+            Some(r) if r.target_upid.is_none() && (scan_done || !r.findings.is_empty()) => Ok(r),
             _ => ensure_report(handle, None, None, None),
         },
         ExportFormat::SelectedAppBugsTxt => match opts.target_upid.filter(|&u| u > 0) {
             Some(target) => match cached {
-                Some(r) if r.target_upid == Some(target) => Ok(r),
+                Some(r) if r.target_upid == Some(target) && (scan_done || !r.findings.is_empty()) => {
+                    Ok(r)
+                }
                 _ => ensure_report(handle, Some(target), None, None),
             },
             None => match cached {
-                Some(r) => Ok(r),
-                None => ensure_report(handle, None, None, None),
+                Some(r) if scan_done || !r.findings.is_empty() => Ok(r),
+                _ => ensure_report(handle, None, None, None),
             },
         },
-        _ => match cached {
-            Some(r) => Ok(r),
-            None => ensure_report(handle, opts.target_upid, None, None),
+        _ => match opts.target_upid.filter(|&u| u > 0) {
+            Some(target) => match cached {
+                Some(r) if r.target_upid == Some(target) && (scan_done || !r.findings.is_empty()) => {
+                    Ok(r)
+                }
+                _ => ensure_report(handle, Some(target), None, None),
+            },
+            None => match cached {
+                Some(r) if scan_done || !r.findings.is_empty() => Ok(r),
+                _ => ensure_report(handle, None, None, None),
+            },
         },
     }
 }

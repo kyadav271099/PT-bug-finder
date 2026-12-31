@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.TransactionTooLargeException
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -204,8 +205,20 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
     // Use Activity UI Context for ClipboardManager to avoid Android 17 UiContextUtils non-UI warnings.
     LaunchedEffect(viewModel, uiContext) {
         viewModel.copyEvents.collect { (label, text) ->
+            val byteLen = text.toByteArray(Charsets.UTF_8).size.toLong()
             val cm = uiContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+            if (cm == null) {
+                viewModel.onCopyResult(label, byteLen, succeeded = false, tooLarge = false)
+                return@collect
+            }
+            try {
+                cm.setPrimaryClip(ClipData.newPlainText(label, text))
+                viewModel.onCopyResult(label, byteLen, succeeded = true, tooLarge = false)
+            } catch (_: TransactionTooLargeException) {
+                viewModel.onCopyResult(label, byteLen, succeeded = false, tooLarge = true)
+            } catch (_: Exception) {
+                viewModel.onCopyResult(label, byteLen, succeeded = false, tooLarge = false)
+            }
         }
     }
 
@@ -357,76 +370,12 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                     VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
 
-                // On sw>=600dp tablets/foldables/App Bubbles, pair Vulkan Timeline with Live Bug Inspector.
-                if (isExpanded && state.activeTab == AppTab.TIMELINE && state.summary != null) {
-                    TimelineScreen(
-                        state = state,
-                        viewportHudTextFlow = viewModel.viewportHudText,
-                        loadProgressFlow = viewModel.loadProgress,
-                        isExpanded = true,
-                        onOpenTrace = openTracePicker,
-                        onDismissError = viewModel::clearLoadError,
-                        onToggleSidebar = viewModel::toggleTrackSidebar,
-                        onToggleGutter = viewModel::toggleTrackGutter,
-                        onZoomIn = viewModel::zoomIn,
-                        onZoomOut = viewModel::zoomOut,
-                        onResetZoom = viewModel::resetZoomFitAll,
-                        onPrevBug = viewModel::jumpPrevBug,
-                        onNextBug = viewModel::jumpNextBug,
-                        onToggleJankOnly = viewModel::toggleJankOnly,
-                        onTogglePinMain = viewModel::togglePinMainThreads,
-                        onCycleClock = viewModel::cycleTimeDisplayMode,
-                        onJumpWorstJank = viewModel::jumpToWorstJank,
-                        onHitTest = viewModel::onVulkanHitTest,
-                        onSurfaceReady = viewModel::resubmitCurrentViewport,
-                        onViewportChanged = viewModel::onViewportGestureMoved,
-                        onViewportSizeChanged = viewModel::updateViewportSizePx,
-                        onDismissDetails = viewModel::dismissDetailsDrawer,
-                        onSelectProcess = viewModel::selectTargetProcess,
-                        onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
-                        onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
-                        onAskAiSlice = { s ->
-                            viewModel.startAiAnalysis(
-                                mode = "explain_slice",
-                                sliceId = s.id,
-                                customQuestion = "Explain slice ${s.name} (${s.durMs} ms) and give concrete fixes.",
-                            )
-                        },
-                        onCopySlice = viewModel::copySliceContext,
-                        modifier = Modifier.weight(1.4f).fillMaxHeight(),
-                    )
-                    VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    BugFinderScreen(
-                        state = state,
-                        onRescan = viewModel::runBugScan,
-                        onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
-                        onCopySelectedAppTxt = { viewModel.copyGeneratedPayload(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
-                        onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
-                        onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
-                        onShareBugsTxt = {
-                            val spec = if (state.selectedUpid != null) {
-                                ExportFormatSpec.SELECTED_APP_BUGS_TXT
-                            } else {
-                                ExportFormatSpec.ALL_APPS_BUGS_TXT
-                            }
-                            viewModel.shareExport(uiContext, spec, "bugs")
-                        },
-                        onSeverityFilter = viewModel::setSeverityFilter,
-                        onCategoryFilter = viewModel::setCategoryFilter,
-                        onJumpToBug = { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) },
-                        onCopyBug = viewModel::copyBugFinding,
-                        onAiDeepFix = { b ->
-                            viewModel.startAiAnalysis(
-                                mode = "full_audit",
-                                sliceId = b.sliceId,
-                                customQuestion = "Deep-fix bug: [${b.severity}] ${b.title}. Root cause: ${b.rootCause}",
-                            )
-                        },
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                    )
-                } else {
-                    when (state.activeTab) {
-                        AppTab.TIMELINE -> TimelineScreen(
+                // Keep TimelineScreen in one stable Row slot across trace load & overlay toggles on
+                // sw>=600dp tablets/foldables/App Bubbles so Vulkan SurfaceView is never recreated.
+                when (state.activeTab) {
+                    AppTab.TIMELINE -> {
+                        val showDetailPane = isExpanded && state.summary != null
+                        TimelineScreen(
                             state = state,
                             viewportHudTextFlow = viewModel.viewportHudText,
                             loadProgressFlow = viewModel.loadProgress,
@@ -460,76 +409,109 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                                 )
                             },
                             onCopySlice = viewModel::copySliceContext,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(if (showDetailPane) 1.4f else 1f)
+                                .fillMaxHeight(),
                         )
-                        AppTab.BUG_FINDER -> BugFinderScreen(
-                            state = state,
-                            onRescan = viewModel::runBugScan,
-                            onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
-                            onCopySelectedAppTxt = { viewModel.copyGeneratedPayload(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
-                            onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
-                            onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
-                            onShareBugsTxt = {
-                                val spec = if (state.selectedUpid != null) {
-                                    ExportFormatSpec.SELECTED_APP_BUGS_TXT
-                                } else {
-                                    ExportFormatSpec.ALL_APPS_BUGS_TXT
-                                }
-                                viewModel.shareExport(uiContext, spec, "bugs")
-                            },
-                            onSeverityFilter = viewModel::setSeverityFilter,
-                            onCategoryFilter = viewModel::setCategoryFilter,
-                            onJumpToBug = { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) },
-                            onCopyBug = viewModel::copyBugFinding,
-                            onAiDeepFix = { b ->
-                                viewModel.startAiAnalysis(
-                                    mode = "full_audit",
-                                    sliceId = b.sliceId,
-                                    customQuestion = "Deep-fix bug: [${b.severity}] ${b.title}. Root cause: ${b.rootCause}",
-                                )
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        AppTab.SQL_PIVOT -> SqlPivotScreen(
-                            state = state,
-                            onSqlChanged = viewModel::setSqlText,
-                            onRunSql = { viewModel.runSql() },
-                            onRunPreset = viewModel::runSqlPreset,
-                            onNlToSql = { q -> viewModel.startAiAnalysis(mode = "natural_language_to_sql", customQuestion = q) },
-                            onPivotGroupChange = viewModel::setPivotGroupBy,
-                            onPivotSortChange = viewModel::setPivotSortBy,
-                            onRunPivot = viewModel::runPivot,
-                            onCopyCsv = { ds -> viewModel.copyGeneratedPayload(ExportFormatSpec.CSV, ds) },
-                            onExport = triggerSave,
-                            modifier = Modifier.weight(1f),
-                        )
-                        AppTab.FLAMEGRAPH -> FlamegraphInfoScreen(
-                            state = state,
-                            onSelectSource = viewModel::setFlameSource,
-                            onPivotQueryChange = viewModel::setFlamePivotQuery,
-                            onApplyPivot = viewModel::refreshFlamegraph,
-                            onSurfaceReady = viewModel::resubmitCurrentViewport,
-                            modifier = Modifier.weight(1f),
-                        )
-                        AppTab.AI_ASSISTANT -> AiAssistantScreen(
-                            state = state,
-                            onSelectProvider = viewModel::selectAiProvider,
-                            onUpdateConfig = viewModel::updateProviderConfig,
-                            onDiscoverModels = viewModel::discoverModels,
-                            onModelSearchChange = viewModel::setModelSearchFilter,
-                            onSelectBudget = viewModel::setTokenBudget,
-                            onQuestionChange = viewModel::setAiQuestion,
-                            onRunFullAudit = { viewModel.startAiAnalysis(mode = "full_audit") },
-                            onRunSecondOpinion = { viewModel.startAiAnalysis(mode = "second_opinion", useSecondOpinion = true) },
-                            onCancel = viewModel::cancelAiAnalysis,
-                            onCopyResponse = { viewModel.copyRawText("AI fix", state.aiResponseText) },
-                            onExportReport = { spec -> triggerSave(spec, "bugs") },
-                            onRequestLocalNetworkPermission = {
-                                localNetLauncher.launch(LocalNetworkPermissionHelper.PERMISSION_ACCESS_LOCAL_NETWORK)
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
+                        if (showDetailPane) {
+                            VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            BugFinderScreen(
+                                state = state,
+                                onRescan = viewModel::runBugScan,
+                                onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
+                                onCopySelectedAppTxt = { viewModel.copyGeneratedPayload(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
+                                onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
+                                onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
+                                onShareBugsTxt = {
+                                    val spec = if (state.selectedUpid != null) {
+                                        ExportFormatSpec.SELECTED_APP_BUGS_TXT
+                                    } else {
+                                        ExportFormatSpec.ALL_APPS_BUGS_TXT
+                                    }
+                                    viewModel.shareExport(uiContext, spec, "bugs")
+                                },
+                                onSeverityFilter = viewModel::setSeverityFilter,
+                                onCategoryFilter = viewModel::setCategoryFilter,
+                                onJumpToBug = { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) },
+                                onCopyBug = viewModel::copyBugFinding,
+                                onAiDeepFix = { b ->
+                                    viewModel.startAiAnalysis(
+                                        mode = "full_audit",
+                                        sliceId = b.sliceId,
+                                        customQuestion = "Deep-fix bug: [${b.severity}] ${b.title}. Root cause: ${b.rootCause}",
+                                    )
+                                },
+                                modifier = Modifier.weight(1f).fillMaxHeight(),
+                            )
+                        }
                     }
+                    AppTab.BUG_FINDER -> BugFinderScreen(
+                        state = state,
+                        onRescan = viewModel::runBugScan,
+                        onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
+                        onCopySelectedAppTxt = { viewModel.copyGeneratedPayload(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
+                        onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
+                        onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
+                        onShareBugsTxt = {
+                            val spec = if (state.selectedUpid != null) {
+                                ExportFormatSpec.SELECTED_APP_BUGS_TXT
+                            } else {
+                                ExportFormatSpec.ALL_APPS_BUGS_TXT
+                            }
+                            viewModel.shareExport(uiContext, spec, "bugs")
+                        },
+                        onSeverityFilter = viewModel::setSeverityFilter,
+                        onCategoryFilter = viewModel::setCategoryFilter,
+                        onJumpToBug = { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) },
+                        onCopyBug = viewModel::copyBugFinding,
+                        onAiDeepFix = { b ->
+                            viewModel.startAiAnalysis(
+                                mode = "full_audit",
+                                sliceId = b.sliceId,
+                                customQuestion = "Deep-fix bug: [${b.severity}] ${b.title}. Root cause: ${b.rootCause}",
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    AppTab.SQL_PIVOT -> SqlPivotScreen(
+                        state = state,
+                        onSqlChanged = viewModel::setSqlText,
+                        onRunSql = { viewModel.runSql() },
+                        onRunPreset = viewModel::runSqlPreset,
+                        onNlToSql = { q -> viewModel.startAiAnalysis(mode = "natural_language_to_sql", customQuestion = q) },
+                        onPivotGroupChange = viewModel::setPivotGroupBy,
+                        onPivotSortChange = viewModel::setPivotSortBy,
+                        onRunPivot = viewModel::runPivot,
+                        onCopyCsv = { ds -> viewModel.copyGeneratedPayload(ExportFormatSpec.CSV, ds) },
+                        onExport = triggerSave,
+                        modifier = Modifier.weight(1f),
+                    )
+                    AppTab.FLAMEGRAPH -> FlamegraphInfoScreen(
+                        state = state,
+                        onSelectSource = viewModel::setFlameSource,
+                        onPivotQueryChange = viewModel::setFlamePivotQuery,
+                        onApplyPivot = viewModel::refreshFlamegraph,
+                        onSurfaceReady = viewModel::resubmitCurrentViewport,
+                        modifier = Modifier.weight(1f),
+                    )
+                    AppTab.AI_ASSISTANT -> AiAssistantScreen(
+                        state = state,
+                        onSelectProvider = viewModel::selectAiProvider,
+                        onUpdateConfig = viewModel::updateProviderConfig,
+                        onDiscoverModels = viewModel::discoverModels,
+                        onModelSearchChange = viewModel::setModelSearchFilter,
+                        onSelectBudget = viewModel::setTokenBudget,
+                        onQuestionChange = viewModel::setAiQuestion,
+                        onRunFullAudit = { viewModel.startAiAnalysis(mode = "full_audit") },
+                        onRunSecondOpinion = { viewModel.startAiAnalysis(mode = "second_opinion", useSecondOpinion = true) },
+                        onCancel = viewModel::cancelAiAnalysis,
+                        onCopyResponse = { viewModel.copyRawText("AI fix", state.aiResponseText) },
+                        onExportReport = { spec -> triggerSave(spec, "bugs") },
+                        onRequestLocalNetworkPermission = {
+                            localNetLauncher.launch(LocalNetworkPermissionHelper.PERMISSION_ACCESS_LOCAL_NETWORK)
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
 

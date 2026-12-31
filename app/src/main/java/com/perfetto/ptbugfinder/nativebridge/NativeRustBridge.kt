@@ -92,4 +92,8 @@ object NativeRustBridge {
 
     @JvmStatic
     external fun nativeExportToFd(handle: Long, optionsJson: String, outFd: Int): String
+
+    @Keep
+    @JvmStatic
+    external fun nativeExportToPath(handle: Long, optionsJson: String, destPath: String): String
 }

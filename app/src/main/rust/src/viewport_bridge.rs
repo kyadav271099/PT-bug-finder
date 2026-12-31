@@ -23,7 +23,7 @@ const MAX_TIMELINE_SLICES: usize = 6_000;
 const MAX_TIMELINE_SCHEDS: usize = 4_000;
 const MAX_TIMELINE_STATES: usize = 1_500;
 const MAX_TIMELINE_COUNTERS: usize = 1_500;
-const MAX_TIMELINE_JANKS: usize = 600;
+const MAX_TIMELINE_JANKS: usize = 1_000;
 const MAX_TIMELINE_FLOWS: usize = 400;
 const MAX_FLAME_RECTS: usize = 1_400;
 const DEFAULT_TRACK_HEIGHT_PX: f32 = 42.0;
@@ -698,7 +698,7 @@ fn push_jank_row(
         dur_ns: r.get(1)?,
         pid: r.get(2)?,
         jank_mask: mask,
-        color_rgba: if (mask & 8) != 0 {
+        color_rgba: if (mask & (64 | 32 | 16)) != 0 {
             0xFFEF4444
         } else {
             0xFFF59E0B
@@ -1110,13 +1110,13 @@ pub fn export_viewport_culled(
             }
         }
 
-        // FrameTimeline jank markers (strictly isolated to `target_upid` when selected).
+        // FrameTimeline jank markers (always included regardless of scrollY; strictly isolated to `target_upid` when selected).
         if let Some(target_upid) = target_upid_opt {
             let mut stmt = conn.prepare(
                 "SELECT ts, dur, pid, jank_type
                  FROM frame_timeline
                  WHERE is_expected = 0
-                   AND (jank_type != 0 OR on_time_finish = 0 OR dur > 16666667)
+                   AND (is_jank = 1 OR jank_type > 1 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
                    AND upid = ?3
                    AND (ts + dur) >= ?1 AND ts <= ?2
                  LIMIT ?4",
@@ -1136,7 +1136,7 @@ pub fn export_viewport_culled(
                 "SELECT ts, dur, pid, jank_type
                  FROM frame_timeline
                  WHERE is_expected = 0
-                   AND (jank_type != 0 OR on_time_finish = 0 OR dur > 16666667)
+                   AND (is_jank = 1 OR jank_type > 1 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
                    AND (ts + dur) >= ?1 AND ts <= ?2
                  LIMIT ?3",
             )?;

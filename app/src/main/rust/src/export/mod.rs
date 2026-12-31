@@ -7,12 +7,17 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::os::unix::io::FromRawFd;
 
+use std::path::Path;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::db::query_max_slice_dur;
 use crate::models::{AnalysisReport, EngineError, EngineResult, PivotRequest, TraceSummary};
 use crate::query::{compute_pivot, run_sql};
+
+pub const CLIPBOARD_MAX_BYTES: usize = 380_000;
+pub const CLIPBOARD_TRUNCATION_FOOTER: &str =
+    "\n[Truncated for Android clipboard limit — use Save (.txt) for full unlimited report]";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,38 +36,120 @@ pub enum ExportFormat {
     SelectedAppBugsTxt,
 }
 
+impl ExportFormat {
+    pub fn wire_name(&self) -> &'static str {
+        match self {
+            ExportFormat::AiPrompt => "ai_prompt",
+            ExportFormat::MarkdownReport => "markdown_report",
+            ExportFormat::HtmlReport => "html_report",
+            ExportFormat::JsonBundle => "json_bundle",
+            ExportFormat::Csv => "csv",
+            ExportFormat::TrimmedContextPack => "trimmed_context_pack",
+            ExportFormat::AllAppsBugsTxt => "all_apps_bugs_txt",
+            ExportFormat::SelectedAppBugsTxt => "selected_app_bugs_txt",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportOptions {
     pub format: ExportFormat,
     #[serde(default)]
     pub dataset: String, // "bugs" | "sql" | "pivot" | "jank_frames" | "logcat"
-    #[serde(default)]
+    #[serde(default, alias = "sqlQuery", alias = "sql_query")]
     pub sql: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "pivot_config")]
     pub pivot_config: Option<PivotRequest>,
-    #[serde(default)]
+    #[serde(default, alias = "ai_diagnosis", alias = "aiText", alias = "ai_text")]
     pub ai_diagnosis: Option<String>,
-    #[serde(default, alias = "targetUpid")]
+    #[serde(default, alias = "selected_slice_id")]
+    pub selected_slice_id: Option<i64>,
+    #[serde(default, alias = "target_upid")]
     pub target_upid: Option<i64>,
-    #[serde(default, alias = "includeSystem")]
+    #[serde(default, alias = "include_system")]
     pub include_system: bool,
-    #[serde(default, alias = "traceName")]
+    #[serde(default, alias = "trace_name")]
     pub trace_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "focus_ts_start_ns")]
     pub focus_ts_start_ns: Option<i64>,
-    #[serde(default)]
+    #[serde(default, alias = "focus_ts_end_ns")]
     pub focus_ts_end_ns: Option<i64>,
-    #[serde(default)]
+    #[serde(default, alias = "as_markdown")]
     pub as_markdown: bool,
+    #[serde(default, alias = "for_clipboard")]
+    pub for_clipboard: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportResult {
     pub ok: bool,
-    pub format: String,
     pub bytes_written: u64,
+    pub finding_count: usize,
+    pub format: String,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// Safely caps a UTF-8 string to `max_bytes` on a clean newline boundary for Android Binder IPC.
+pub fn truncate_for_clipboard(payload: String, max_bytes: usize) -> String {
+    if payload.len() <= max_bytes {
+        return payload;
+    }
+    let content_budget = max_bytes.saturating_sub(CLIPBOARD_TRUNCATION_FOOTER.len());
+    let mut cut = content_budget.min(payload.len());
+    while cut > 0 && !payload.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if let Some(nl) = payload[..cut].rfind('\n') {
+        if nl > 0 {
+            cut = nl;
+        }
+    }
+    let mut out = String::with_capacity(cut + CLIPBOARD_TRUNCATION_FOOTER.len());
+    out.push_str(&payload[..cut]);
+    out.push_str(CLIPBOARD_TRUNCATION_FOOTER);
+    out
+}
+
+fn count_scoped_findings(report: &AnalysisReport, opts: &ExportOptions) -> usize {
+    match opts.format {
+        ExportFormat::SelectedAppBugsTxt => match opts.target_upid.or(report.target_upid).filter(|&u| u > 0) {
+            Some(target) => report.findings.iter().filter(|f| f.upid == Some(target)).count(),
+            None => report.findings.len(),
+        },
+        _ => report.findings.len(),
+    }
+}
+
+fn render_untruncated_payload(
+    conn: &Connection,
+    summary: Option<&TraceSummary>,
+    report: &AnalysisReport,
+    opts: &ExportOptions,
+) -> EngineResult<String> {
+    let mut payload = match opts.format {
+        ExportFormat::AiPrompt => render_ai_prompt(summary, report, opts),
+        ExportFormat::MarkdownReport => render_markdown_report(summary, report, opts),
+        ExportFormat::HtmlReport => render_html_report(summary, report, opts),
+        ExportFormat::JsonBundle => render_json_bundle(summary, report, opts)?,
+        ExportFormat::Csv => render_csv(conn, report, opts)?,
+        ExportFormat::TrimmedContextPack => render_trimmed_context_pack(conn, summary, report, opts)?,
+        ExportFormat::AllAppsBugsTxt => render_all_apps_bugs_txt(conn, summary, report, opts),
+        ExportFormat::SelectedAppBugsTxt => {
+            render_selected_app_bugs_txt(conn, summary, report, opts)
+        }
+    };
+    if payload.trim().is_empty() {
+        let trace_name = opts.trace_name.as_deref().unwrap_or("trace.perfetto-trace");
+        payload = format!(
+            "PT BUG FINDER — DIAGNOSTIC EXPORT\nTrace: {trace_name}\nFormat: {}\nFindings: {}\n",
+            opts.format.wire_name(),
+            count_scoped_findings(report, opts),
+        );
+    }
+    Ok(payload)
 }
 
 /// Generates a clipboard-ready payload string directly in memory.
@@ -72,21 +159,72 @@ pub fn generate_copy_payload(
     report: &AnalysisReport,
     opts: &ExportOptions,
 ) -> EngineResult<String> {
-    match opts.format {
-        ExportFormat::AiPrompt => Ok(render_ai_prompt(summary, report, opts)),
-        ExportFormat::MarkdownReport => Ok(render_markdown_report(summary, report, opts)),
-        ExportFormat::HtmlReport => Ok(render_html_report(summary, report, opts)),
-        ExportFormat::JsonBundle => render_json_bundle(summary, report, opts),
-        ExportFormat::Csv => render_csv(conn, report, opts),
-        ExportFormat::TrimmedContextPack => render_trimmed_context_pack(conn, summary, report, opts),
-        ExportFormat::AllAppsBugsTxt => Ok(render_all_apps_bugs_txt(conn, summary, report, opts)),
-        ExportFormat::SelectedAppBugsTxt => {
-            Ok(render_selected_app_bugs_txt(conn, summary, report, opts))
-        }
+    let payload = render_untruncated_payload(conn, summary, report, opts)?;
+    if opts.for_clipboard {
+        Ok(truncate_for_clipboard(payload, CLIPBOARD_MAX_BYTES))
+    } else {
+        Ok(payload)
     }
 }
 
-/// Streams formatted export output directly to a detached Android SAF file descriptor (`out_fd`).
+fn write_and_sync_file(
+    file: File,
+    payload: &str,
+    opts: &ExportOptions,
+    finding_count: usize,
+    dest_label: &str,
+) -> EngineResult<ExportResult> {
+    let bytes = payload.as_bytes();
+    if bytes.is_empty() {
+        return Err(EngineError::Internal("Export generated 0 bytes".into()));
+    }
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    writer.write_all(bytes)?;
+    writer.flush()?;
+    let inner = writer
+        .into_inner()
+        .map_err(|e| EngineError::Io(e.into_error()))?;
+    inner.sync_all()?;
+
+    let format_name = opts.format.wire_name();
+    let target_upid = opts.target_upid.unwrap_or(0);
+    let bytes_written = bytes.len() as u64;
+    log::info!(
+        "Exported format={format_name} target_upid={target_upid} bytes={bytes_written} findings={finding_count} -> {dest_label}"
+    );
+    Ok(ExportResult {
+        ok: true,
+        bytes_written,
+        finding_count,
+        format: format_name.to_string(),
+        error: None,
+    })
+}
+
+/// Writes a full, untruncated export report directly to a file path with flush + fsync.
+pub fn export_to_path(
+    conn: &Connection,
+    summary: Option<&TraceSummary>,
+    report: &AnalysisReport,
+    opts: &ExportOptions,
+    dest_path: &str,
+) -> EngineResult<ExportResult> {
+    let trimmed = dest_path.trim();
+    if trimmed.is_empty() {
+        return Err(EngineError::Internal("Destination export path is empty".into()));
+    }
+    if let Some(parent) = Path::new(trimmed).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let payload = render_untruncated_payload(conn, summary, report, opts)?;
+    let finding_count = count_scoped_findings(report, opts);
+    let file = File::create(trimmed)?;
+    write_and_sync_file(file, &payload, opts, finding_count, trimmed)
+}
+
+/// Streams full, untruncated formatted export output directly to a detached Android SAF file descriptor (`out_fd`).
 pub fn export_to_fd(
     conn: &Connection,
     summary: Option<&TraceSummary>,
@@ -97,20 +235,11 @@ pub fn export_to_fd(
     if out_fd < 0 {
         return Err(EngineError::InvalidFd(out_fd));
     }
-    let payload = generate_copy_payload(conn, summary, report, opts)?;
+    let payload = render_untruncated_payload(conn, summary, report, opts)?;
+    let finding_count = count_scoped_findings(report, opts);
     // SAFETY: Caller detached `out_fd` ownership from Android ParcelFileDescriptor.
     let file = unsafe { File::from_raw_fd(out_fd) };
-    let mut writer = BufWriter::with_capacity(64 * 1024, file);
-    let bytes = payload.as_bytes();
-    writer.write_all(bytes)?;
-    writer.flush()?;
-
-    Ok(ExportResult {
-        ok: true,
-        format: format!("{:?}", opts.format),
-        bytes_written: bytes.len() as u64,
-        error: None,
-    })
+    write_and_sync_file(file, &payload, opts, finding_count, &format!("fd:{out_fd}"))
 }
 
 fn render_ai_prompt(
@@ -416,7 +545,9 @@ fn render_csv(
             out.push_str("ts_ns,dur_ms,pid,layer_name,jank_label,present_type\n");
             let mut stmt = conn.prepare(
                 "SELECT ts, dur, pid, layer_name, jank_label, present_type
-                 FROM frame_timeline WHERE is_expected = 0 AND jank_type != 0
+                 FROM frame_timeline
+                 WHERE is_expected = 0
+                   AND (is_jank = 1 OR jank_type > 1 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
                  ORDER BY dur DESC LIMIT 2000",
             )?;
             let mut rows = stmt.query([])?;
@@ -716,7 +847,7 @@ fn write_app_executive_profile(
     let (total_frames, janky_frames, worst_frame_ns): (i64, i64, i64) = conn
         .query_row(
             "SELECT COUNT(*),
-                    SUM(CASE WHEN jank_type != 0 OR on_time_finish = 0 OR dur > 16666667 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN is_jank = 1 OR jank_type > 1 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667 THEN 1 ELSE 0 END),
                     COALESCE(MAX(dur), 0)
              FROM frame_timeline
              WHERE upid = ?1 AND upid > 0 AND is_expected = 0",
@@ -1303,7 +1434,7 @@ fn write_deep_finding(
         if let Ok(mut stmt) = conn.prepare(
             "SELECT ts, dur, jank_label FROM frame_timeline
              WHERE upid = ?1 AND upid > 0 AND is_expected = 0
-               AND (jank_type != 0 OR on_time_finish = 0 OR dur > 16666667)
+               AND (is_jank = 1 OR jank_type > 1 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
                AND ts >= ?2 AND ts <= ?3
              ORDER BY dur DESC LIMIT 4",
         ) {

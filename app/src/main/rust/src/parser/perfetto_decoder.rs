@@ -1962,6 +1962,7 @@ impl PerfettoDecoder {
                     let is_display = field.number == 1 || field.number == 2;
                     let mut fr = field.reader();
                     let mut cookie = 0i64;
+                    let mut token = 0i64;
                     let mut pid = 0i32;
                     let mut layer = String::new();
                     let mut display_token = 0i64;
@@ -1971,28 +1972,44 @@ impl PerfettoDecoder {
                     let mut gpu_comp = false;
                     let mut jank_type = 0i32;
                     while let Some(ff) = fr.next_field()? {
-                        match ff.number {
-                            1 => cookie = ff.as_i64(),
-                            2 => pid = ff.as_i32(),
-                            3 => layer = ff.as_str().to_string(),
-                            4 => {
-                                if is_display {
-                                    display_token = ff.as_i64();
-                                } else {
-                                    surface_token = ff.as_i64();
+                        if is_display {
+                            // ExpectedDisplayFrameStart (1): cookie=1, token=2, pid=3
+                            // ActualDisplayFrameStart (2):   cookie=1, token=2, pid=3,
+                            //   present_type=4, on_time_finish=5, gpu_composition=6, jank_type=7
+                            match ff.number {
+                                1 => cookie = ff.as_i64(),
+                                2 => {
+                                    token = ff.as_i64();
+                                    display_token = token;
                                 }
+                                3 => pid = ff.as_i32(),
+                                4 if !is_expected => present_type = ff.as_i32(),
+                                5 if !is_expected => on_time_finish = ff.as_bool(),
+                                6 if !is_expected => gpu_comp = ff.as_bool(),
+                                7 if !is_expected => jank_type = ff.as_i32(),
+                                _ => {}
                             }
-                            5 => {
-                                if is_display {
-                                    present_type = ff.as_i32();
-                                } else {
-                                    display_token = ff.as_i64();
+                        } else {
+                            // ExpectedSurfaceFrameStart (3): cookie=1, token=2,
+                            //   display_frame_token=3, pid=4, layer_name=5
+                            // ActualSurfaceFrameStart (4):   cookie=1, token=2,
+                            //   display_frame_token=3, pid=4, layer_name=5,
+                            //   present_type=6, on_time_finish=7, gpu_composition=8, jank_type=9
+                            match ff.number {
+                                1 => cookie = ff.as_i64(),
+                                2 => {
+                                    token = ff.as_i64();
+                                    surface_token = token;
                                 }
+                                3 => display_token = ff.as_i64(),
+                                4 => pid = ff.as_i32(),
+                                5 => layer = ff.as_str().to_string(),
+                                6 if !is_expected => present_type = ff.as_i32(),
+                                7 if !is_expected => on_time_finish = ff.as_bool(),
+                                8 if !is_expected => gpu_comp = ff.as_bool(),
+                                9 if !is_expected => jank_type = ff.as_i32(),
+                                _ => {}
                             }
-                            6 => on_time_finish = ff.as_bool(),
-                            7 => gpu_comp = ff.as_bool(),
-                            8 => jank_type = ff.as_i32(),
-                            _ => {}
                         }
                     }
                     self.pending_frames.insert(
@@ -2032,6 +2049,27 @@ impl PerfettoDecoder {
                             None
                         };
                         let dur = (ts_ns - ev.ts).max(0);
+                        let is_jank = !ev.is_expected
+                            && (ev.jank_type > 1
+                                || ev.present_type == "LATE"
+                                || ev.present_type == "DROPPED"
+                                || !ev.on_time_finish
+                                || dur > 16_666_667);
+                        let jank_label = if ev.jank_type > 1 {
+                            jank_type_label(ev.jank_type)
+                        } else if is_jank {
+                            if ev.present_type == "DROPPED" {
+                                String::from("DroppedFrame")
+                            } else if ev.present_type == "LATE" {
+                                String::from("LatePresent")
+                            } else if !ev.on_time_finish {
+                                String::from("MissedFinish")
+                            } else {
+                                String::from("SlowFrame")
+                            }
+                        } else {
+                            jank_type_label(ev.jank_type)
+                        };
                         sink.push_frame(FrameTimelineRecord {
                             ts: ev.ts,
                             dur,
@@ -2044,7 +2082,7 @@ impl PerfettoDecoder {
                             is_display_frame: ev.is_display_frame,
                             present_type: ev.present_type,
                             jank_type: ev.jank_type,
-                            jank_label: jank_type_label(ev.jank_type),
+                            jank_label,
                             on_time_finish: ev.on_time_finish,
                             gpu_composition: ev.gpu_composition,
                         })?;
@@ -2837,34 +2875,38 @@ fn present_type_label(code: i32) -> &'static str {
 
 fn jank_type_label(mask: i32) -> String {
     if mask == 0 {
+        return String::from("Unspecified");
+    }
+    if mask == 1 {
         return String::from("None");
     }
+    let bits = mask & !1;
     let mut flags = Vec::new();
-    if (mask & 1) != 0 {
-        flags.push("DisplayHAL");
+    if (bits & 2) != 0 {
+        flags.push("SfScheduling");
     }
-    if (mask & 2) != 0 {
-        flags.push("SfCpuDeadlineMissed");
-    }
-    if (mask & 4) != 0 {
-        flags.push("SfGpuDeadlineMissed");
-    }
-    if (mask & 8) != 0 {
-        flags.push("AppDeadlineMissed");
-    }
-    if (mask & 16) != 0 {
+    if (bits & 4) != 0 {
         flags.push("PredictionError");
     }
-    if (mask & 32) != 0 {
-        flags.push("SurfaceFlingerScheduling");
+    if (bits & 8) != 0 {
+        flags.push("DisplayHAL");
     }
-    if (mask & 64) != 0 {
+    if (bits & 16) != 0 {
+        flags.push("SfCpuDeadlineMissed");
+    }
+    if (bits & 32) != 0 {
+        flags.push("SfGpuDeadlineMissed");
+    }
+    if (bits & 64) != 0 {
+        flags.push("AppDeadlineMissed");
+    }
+    if (bits & 128) != 0 {
         flags.push("BufferStuffing");
     }
-    if (mask & 128) != 0 {
+    if (bits & 256) != 0 {
         flags.push("UnknownJank");
     }
-    if (mask & 256) != 0 {
+    if (bits & 512) != 0 {
         flags.push("SfStuffing");
     }
     if flags.is_empty() {

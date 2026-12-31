@@ -173,11 +173,59 @@ fun TimelineScreen(
             }
         }
 
-        if (!hasTrace && !state.isLoadingTrace) {
-            EmptyTraceHero(onOpenTrace = onOpenTrace, rustAvailable = state.rustAvailable)
-        } else {
-            Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (state.trackSidebarVisible && isExpanded) {
+        // Root Box permanently mounts VulkanTimelineSurfaceView so toggling EmptyTraceHero,
+        // TrackSidebarPane, Details Drawer, Search, or Export overlays NEVER recreates the SurfaceView.
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            VulkanTimelineSurfaceView(
+                modifier = Modifier.fillMaxSize(),
+                inputLocked = inputLocked || (!hasTrace && !state.isLoadingTrace),
+                onSurfaceReady = onSurfaceReady,
+                onTapHitTest = onHitTest,
+                onViewportChanged = onViewportChanged,
+                onViewportSizeChanged = onViewportSizeChanged,
+            )
+
+            if (!hasTrace && !state.isLoadingTrace) {
+                Surface(
+                    color = MaterialTheme.colorScheme.background,
+                    tonalElevation = 0.dp,
+                    shadowElevation = 0.dp,
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    EmptyTraceHero(onOpenTrace = onOpenTrace, rustAvailable = state.rustAvailable)
+                }
+            } else {
+                val sidebarOpen = state.trackSidebarVisible && isExpanded
+                // Floating Compact Timeline Action Strip pinned at TopCenter inside the Box.
+                TimelineFloatingActionStrip(
+                    hasTrace = hasTrace,
+                    trackGutterVisible = state.trackGutterVisible,
+                    showSidebarToggle = isExpanded,
+                    sidebarVisible = state.trackSidebarVisible,
+                    jankOnly = state.jankOnlyFilter,
+                    pinMain = state.pinMainThreads,
+                    clockLabel = state.timeDisplayMode.label,
+                    bugCount = bugCount,
+                    currentBugIndex = state.currentBugIndex,
+                    viewportHudTextFlow = viewportHudTextFlow,
+                    onToggleSidebar = onToggleSidebar,
+                    onZoomOut = onZoomOut,
+                    onZoomIn = onZoomIn,
+                    onResetZoom = onResetZoom,
+                    onToggleGutter = onToggleGutter,
+                    onPrevBug = onPrevBug,
+                    onNextBug = onNextBug,
+                    onToggleJankOnly = onToggleJankOnly,
+                    onTogglePinMain = onTogglePinMain,
+                    onCycleClock = onCycleClock,
+                    onJumpWorstJank = onJumpWorstJank,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(start = if (sidebarOpen) 248.dp else 0.dp),
+                )
+
+                if (sidebarOpen) {
                     TrackSidebarPane(
                         processes = state.processes,
                         selectedUpid = state.selectedUpid,
@@ -186,70 +234,30 @@ fun TimelineScreen(
                         onOpenAppPicker = onOpenAppPicker,
                         onToggleAppsOnly = onToggleAppsOnly,
                         modifier = Modifier
+                            .align(Alignment.CenterStart)
                             .width(248.dp)
                             .fillMaxHeight(),
                     )
                 }
 
-                // Fixed-size Box guarantees VulkanTimelineSurfaceView stays 100% constant height
-                // whenever the Info Drawer, Search Results, App Picker, or Export overlays open/close.
-                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                    VulkanTimelineSurfaceView(
-                        modifier = Modifier.fillMaxSize(),
-                        inputLocked = inputLocked,
-                        onSurfaceReady = onSurfaceReady,
-                        onTapHitTest = onHitTest,
-                        onViewportChanged = onViewportChanged,
-                        onViewportSizeChanged = onViewportSizeChanged,
-                    )
-
-                    // Floating Compact Timeline Action Strip pinned at TopCenter inside the Box.
-                    TimelineFloatingActionStrip(
-                        hasTrace = hasTrace,
-                        trackGutterVisible = state.trackGutterVisible,
-                        showSidebarToggle = isExpanded,
-                        sidebarVisible = state.trackSidebarVisible,
-                        jankOnly = state.jankOnlyFilter,
-                        pinMain = state.pinMainThreads,
-                        clockLabel = state.timeDisplayMode.label,
-                        bugCount = bugCount,
-                        currentBugIndex = state.currentBugIndex,
-                        viewportHudTextFlow = viewportHudTextFlow,
-                        onToggleSidebar = onToggleSidebar,
-                        onZoomOut = onZoomOut,
-                        onZoomIn = onZoomIn,
-                        onResetZoom = onResetZoom,
-                        onToggleGutter = onToggleGutter,
-                        onPrevBug = onPrevBug,
-                        onNextBug = onNextBug,
-                        onToggleJankOnly = onToggleJankOnly,
-                        onTogglePinMain = onTogglePinMain,
-                        onCycleClock = onCycleClock,
-                        onJumpWorstJank = onJumpWorstJank,
+                // Floating Info / Details Drawer overlay at BottomCenter (ZERO SurfaceView resize!).
+                if (state.detailsDrawerVisible) {
+                    FloatingSliceDetailsDrawer(
+                        slice = state.selectedSlice,
+                        areaSummary = state.areaSummaryText,
+                        onAskAi = onAskAiSlice,
+                        onCopy = onCopySlice,
+                        onDismiss = onDismissDetails,
                         modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .fillMaxWidth(),
+                            .align(if (isExpanded) Alignment.BottomEnd else Alignment.BottomCenter)
+                            .then(
+                                if (isExpanded) {
+                                    Modifier.widthIn(max = 420.dp).padding(end = 12.dp, bottom = 12.dp)
+                                } else {
+                                    Modifier.fillMaxWidth()
+                                }
+                            ),
                     )
-
-                    // Floating Info / Details Drawer overlay at BottomCenter (ZERO SurfaceView resize!).
-                    if (state.detailsDrawerVisible) {
-                        FloatingSliceDetailsDrawer(
-                            slice = state.selectedSlice,
-                            areaSummary = state.areaSummaryText,
-                            onAskAi = onAskAiSlice,
-                            onCopy = onCopySlice,
-                            onDismiss = onDismissDetails,
-                            modifier = Modifier
-                                .align(if (isExpanded) Alignment.BottomEnd else Alignment.BottomCenter)
-                                .then(
-                                    if (isExpanded) {
-                                        Modifier.widthIn(max = 420.dp).padding(end = 12.dp, bottom = 12.dp)
-                                    } else {
-                                        Modifier.fillMaxWidth()
-                                    }
-                                ),
-                        )
-                    }
                 }
             }
         }
