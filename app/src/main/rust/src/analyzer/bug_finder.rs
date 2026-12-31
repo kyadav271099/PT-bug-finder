@@ -425,7 +425,11 @@ fn detect_anrs_and_main_thread_stalls(
          AND LOWER(t.name) NOT LIKE 'watchdog/%' \
          AND LOWER(t.name) NOT LIKE 'kswapd%' \
          AND LOWER(t.name) NOT LIKE 'sugov:%' \
-         AND LOWER(t.name) NOT LIKE 'irq/%'";
+         AND LOWER(t.name) NOT LIKE 'irq/%' \
+         AND LOWER(t.name) NOT LIKE 'fas_looper%' \
+         AND LOWER(t.name) NOT LIKE 'sensors.%' \
+         AND LOWER(t.name) NOT LIKE 'sensors@%' \
+         AND LOWER(t.name) NOT LIKE 'sensors_%'";
     let sql = format!(
         "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, t.name, t.tid, t.utid, p.name, t.upid, COALESCE(p.package_name, ''), t.is_main_thread
          FROM thread_state ts
@@ -465,6 +469,9 @@ fn detect_anrs_and_main_thread_stalls(
         let state: String = r.get(2)?;
         let io_wait: i32 = r.get(3)?;
         let tname: String = r.get(4)?;
+        if crate::parser::perfetto_decoder::is_foreign_daemon_thread(&tname) {
+            continue;
+        }
         let tid: i32 = r.get(5)?;
         let raw_pname: String = r.get::<_, Option<String>>(7)?.unwrap_or_default();
         let upid: Option<i64> = r.get::<_, Option<i64>>(8)?.filter(|&u| u > 0);
@@ -776,11 +783,18 @@ fn detect_jank_compose_and_gpu(
            AND s.dur <= {max_dur}
            AND (
                (
-                   (s.name LIKE '%DrawFrame%' OR COALESCE(t.name, '') LIKE '%RenderThread%')
+                   (
+                       s.name LIKE '%DrawFrame%'
+                       OR s.name LIKE '%Recompose%'
+                       OR s.name LIKE '%Compose:%'
+                       OR COALESCE(t.name, '') LIKE '%RenderThread%'
+                   )
                    AND s.dur >= 12000000
                )
                OR (
                    s.name NOT LIKE '%DrawFrame%'
+                   AND s.name NOT LIKE '%Recompose%'
+                   AND s.name NOT LIKE '%Compose:%'
                    AND COALESCE(t.name, '') NOT LIKE '%RenderThread%'
                    AND s.dur >= 4000000
                )
@@ -804,11 +818,11 @@ fn detect_jank_compose_and_gpu(
         let ms = dur as f64 / 1_000_000.0;
         let is_drawframe = name.contains("DrawFrame");
         let is_render_thread = tname.contains("RenderThread");
-        if (is_drawframe || is_render_thread) && ms < 12.0 {
+        let is_compose = name.contains("Recompose") || name.contains("Compose:");
+        if (is_drawframe || is_render_thread || is_compose) && ms < 12.0 {
             continue;
         }
         let is_angle = name.contains("ANGLE") || name.contains("rx::");
-        let is_compose = name.contains("Recompose") || name.contains("Compose:");
         let sev = if ms >= 100.0 {
             Severity::Critical
         } else if ms >= 33.3 {
@@ -1437,7 +1451,11 @@ fn detect_cpu_thermal_and_overhead(
          AND LOWER(t.name) NOT LIKE 'watchdog/%' \
          AND LOWER(t.name) NOT LIKE 'kswapd%' \
          AND LOWER(t.name) NOT LIKE 'sugov:%' \
-         AND LOWER(t.name) NOT LIKE 'irq/%'"
+         AND LOWER(t.name) NOT LIKE 'irq/%' \
+         AND LOWER(t.name) NOT LIKE 'fas_looper%' \
+         AND LOWER(t.name) NOT LIKE 'sensors.%' \
+         AND LOWER(t.name) NOT LIKE 'sensors@%' \
+         AND LOWER(t.name) NOT LIKE 'sensors_%'"
     } else {
         ""
     };
@@ -1456,6 +1474,11 @@ fn detect_cpu_thermal_and_overhead(
         let ts: i64 = r.get(0)?;
         let dur: i64 = r.get(1)?;
         let tname: String = r.get(2)?;
+        if scope.upid.is_some()
+            && crate::parser::perfetto_decoder::is_foreign_daemon_thread(&tname)
+        {
+            continue;
+        }
         let tid: i32 = r.get(3)?;
         let upid: Option<i64> = r.get::<_, Option<i64>>(4)?.filter(|&u| u > 0);
         let package_name: String = r.get(5)?;

@@ -95,10 +95,12 @@ fun BugFinderScreen(
         mutableStateMapOf<String, Boolean>()
     }
 
-    val scoreColor = when {
-        report.healthScore >= 85 -> PtSemanticColors.Healthy
-        report.healthScore >= 60 -> PtSemanticColors.Medium
-        else -> PtSemanticColors.Critical
+    val scoreColor = remember(report.healthScore) {
+        when {
+            report.healthScore >= 85 -> PtSemanticColors.Healthy
+            report.healthScore >= 60 -> PtSemanticColors.Medium
+            else -> PtSemanticColors.Critical
+        }
     }
 
     LazyColumn(
@@ -360,13 +362,19 @@ fun BugFinderScreen(
                 contentType = { "bug_card" },
             ) { bug ->
                 val isExpanded = expandedIds[bug.id] == true
+                val onToggle = remember(bug.id, expandedIds) {
+                    { expandedIds[bug.id] = expandedIds[bug.id] != true }
+                }
+                val onJump = remember(bug, onJumpToBug) { { onJumpToBug(bug) } }
+                val onCopy = remember(bug, onCopyBug) { { onCopyBug(bug) } }
+                val onAiFix = remember(bug, onAiDeepFix) { { onAiDeepFix(bug) } }
                 BugFindingCard(
                     bug = bug,
                     expanded = isExpanded,
-                    onToggleExpand = { expandedIds[bug.id] = !isExpanded },
-                    onJump = { onJumpToBug(bug) },
-                    onCopy = { onCopyBug(bug) },
-                    onAiFix = { onAiDeepFix(bug) },
+                    onToggleExpand = onToggle,
+                    onJump = onJump,
+                    onCopy = onCopy,
+                    onAiFix = onAiFix,
                 )
             }
         }
@@ -448,11 +456,19 @@ private fun BugFindingCard(
     onCopy: () -> Unit,
     onAiFix: () -> Unit,
 ) {
-    val badgeColor: Color = when (bug.severity) {
-        "Critical" -> PtSemanticColors.Critical
-        "High" -> PtSemanticColors.High
-        "Medium" -> PtSemanticColors.Medium
-        else -> PtSemanticColors.Low
+    val badgeColor: Color = remember(bug.severity) {
+        when (bug.severity) {
+            "Critical" -> PtSemanticColors.Critical
+            "High" -> PtSemanticColors.High
+            "Medium" -> PtSemanticColors.Medium
+            else -> PtSemanticColors.Low
+        }
+    }
+    val badgeLabel = remember(bug.severity, bug.category) {
+        "${bug.severity.uppercase(Locale.US)} · ${bug.category}"
+    }
+    val headerTiming = remember(bug.tsNs, bug.durNs) {
+        String.format(Locale.US, "%.2f ms @ %.1f ms", bug.durNs / 1_000_000.0, bug.tsNs / 1_000_000.0)
     }
 
     Card(
@@ -480,7 +496,7 @@ private fun BugFindingCard(
                     shadowElevation = 0.dp,
                 ) {
                     Text(
-                        text = "${bug.severity.uppercase(Locale.US)} · ${bug.category}",
+                        text = badgeLabel,
                         color = badgeColor,
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -491,7 +507,7 @@ private fun BugFindingCard(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
-                        text = String.format(Locale.US, "%.2f ms @ %.1f ms", bug.durNs / 1_000_000.0, bug.tsNs / 1_000_000.0),
+                        text = headerTiming,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -529,9 +545,12 @@ private fun BugFindingCard(
                         monospace = true,
                     )
                 }
+                val expandedContext = remember(bug.threadName, bug.tid, bug.tsNs, bug.durNs) {
+                    "${bug.threadName} (tid=${bug.tid}) · start=${String.format(Locale.US, "%.3f", bug.tsNs / 1_000_000.0)} ms · dur=${String.format(Locale.US, "%.3f", bug.durNs / 1_000_000.0)} ms"
+                }
                 DetailSectionLine(
                     label = "Thread State / Context",
-                    value = "${bug.threadName} (tid=${bug.tid}) · start=${String.format(Locale.US, "%.3f", bug.tsNs / 1_000_000.0)} ms · dur=${String.format(Locale.US, "%.3f", bug.durNs / 1_000_000.0)} ms",
+                    value = expandedContext,
                     monospace = true,
                 )
                 DetailSectionLine(

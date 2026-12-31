@@ -40,6 +40,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -78,8 +80,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
@@ -159,6 +163,16 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onDestroy() {
+        if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeSetRenderPaused(true)
+            if (isFinishing) {
+                NativeRendererBridge.nativeDestroy()
+            }
+        }
+        super.onDestroy()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -197,19 +211,32 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
     val snackbarHost = remember { SnackbarHostState() }
     val uiContext = LocalContext.current
     val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     // Zero-overhead sw>=600dp check avoids WindowExtensionsImpl / UiContextUtils warnings on Android 17.
     val isExpanded = LocalConfiguration.current.screenWidthDp >= 600
     val hasTrace = state.summary != null
     val isCanvasTab = state.activeTab == AppTab.TIMELINE || state.activeTab == AppTab.FLAMEGRAPH
 
-    DisposableEffect(viewModel) {
-        onDispose {
+    val clearFocusAndHideKeyboard: () -> Unit = remember(focusManager, keyboardController, viewModel) {
+        {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
             viewModel.setSearchFocused(false)
         }
     }
 
-    // Keep the single permanent Vulkan SurfaceView's mode and vsync pause flag strictly synced to activeTab.
+    DisposableEffect(viewModel, focusManager, keyboardController) {
+        onDispose {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+            viewModel.setSearchFocused(false)
+        }
+    }
+
+    // Keep the single permanent Vulkan SurfaceView's mode and vsync pause flag strictly synced to activeTab,
+    // and dismiss any lingering TextField cursor/selection Pop-Up Window on tab switch.
     LaunchedEffect(state.activeTab) {
+        clearFocusAndHideKeyboard()
         if (NativeRendererBridge.isLoaded) {
             when (state.activeTab) {
                 AppTab.TIMELINE -> {
@@ -228,9 +255,8 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
     }
 
     BackHandler(enabled = state.isSearchFocused || state.searchQuery.isNotEmpty()) {
-        focusManager.clearFocus(force = true)
+        clearFocusAndHideKeyboard()
         viewModel.searchTrace("")
-        viewModel.setSearchFocused(false)
     }
 
     val openDocLauncher = rememberLauncherForActivityResult(
@@ -318,23 +344,50 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
         }
     }
 
-    val dismissSearch: () -> Unit = remember(focusManager, viewModel) {
+    val dismissSearch: () -> Unit = remember(clearFocusAndHideKeyboard, viewModel) {
         {
-            focusManager.clearFocus(force = true)
+            clearFocusAndHideKeyboard()
             viewModel.searchTrace("")
-            viewModel.setSearchFocused(false)
         }
     }
 
-    val selectSearchHit: (SearchHitUi) -> Unit = remember(focusManager, viewModel) {
+    val selectSearchHit: (SearchHitUi) -> Unit = remember(clearFocusAndHideKeyboard, viewModel) {
         { hit ->
-            focusManager.clearFocus(force = true)
+            clearFocusAndHideKeyboard()
             viewModel.searchTrace("")
-            viewModel.setSearchFocused(false)
             if (hit.kind == "slice") {
                 viewModel.jumpToTimeline(hit.tsNs, (hit.durMs * 1_000_000.0).toLong(), hit.id)
             } else {
                 viewModel.jumpToTimeline(hit.tsNs, 5_000_000L, null)
+            }
+        }
+    }
+
+    val openAppPicker: () -> Unit = remember(clearFocusAndHideKeyboard, viewModel) {
+        {
+            clearFocusAndHideKeyboard()
+            viewModel.setShowProcessPickerSheet(true)
+        }
+    }
+
+    val openCommands: () -> Unit = remember(clearFocusAndHideKeyboard, viewModel) {
+        {
+            clearFocusAndHideKeyboard()
+            viewModel.setShowCommandPalette(true)
+        }
+    }
+
+    val openExport: () -> Unit = remember(clearFocusAndHideKeyboard, viewModel) {
+        {
+            clearFocusAndHideKeyboard()
+            viewModel.setShowCopyExportSheet(true)
+        }
+    }
+
+    val onCanvasActionDown: () -> Unit = remember(clearFocusAndHideKeyboard, viewModel) {
+        {
+            if (viewModel.state.value.isSearchFocused) {
+                clearFocusAndHideKeyboard()
             }
         }
     }
@@ -368,22 +421,11 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                     onOpenTrace = openTracePicker,
                     onSearchChange = viewModel::searchTrace,
                     onSearchFocusChanged = viewModel::setSearchFocused,
+                    onSearchDone = clearFocusAndHideKeyboard,
                     onClearSearch = dismissSearch,
-                    onOpenAppPicker = {
-                        focusManager.clearFocus(force = true)
-                        viewModel.setSearchFocused(false)
-                        viewModel.setShowProcessPickerSheet(true)
-                    },
-                    onOpenCommands = {
-                        focusManager.clearFocus(force = true)
-                        viewModel.setSearchFocused(false)
-                        viewModel.setShowCommandPalette(true)
-                    },
-                    onOpenExport = {
-                        focusManager.clearFocus(force = true)
-                        viewModel.setSearchFocused(false)
-                        viewModel.setShowCopyExportSheet(true)
-                    },
+                    onOpenAppPicker = openAppPicker,
+                    onOpenCommands = openCommands,
+                    onOpenExport = openExport,
                 )
             },
             bottomBar = {
@@ -410,7 +452,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                                     NavigationBarItem(
                                         selected = state.activeTab == tab,
                                         onClick = {
-                                            focusManager.clearFocus(force = true)
+                                            clearFocusAndHideKeyboard()
                                             viewModel.selectTab(tab)
                                         },
                                         icon = { TabIcon(tab) },
@@ -443,7 +485,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                                 NavigationRailItem(
                                     selected = state.activeTab == tab,
                                     onClick = {
-                                        focusManager.clearFocus(force = true)
+                                        clearFocusAndHideKeyboard()
                                         viewModel.selectTab(tab)
                                     },
                                     icon = { TabIcon(tab) },
@@ -480,11 +522,65 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                         VulkanTimelineSurfaceView(
                             modifier = Modifier.fillMaxSize(),
                             inputLocked = surfaceInputLocked,
+                            onCanvasActionDown = onCanvasActionDown,
                             onSurfaceReady = viewModel::resubmitCurrentViewport,
                             onTapHitTest = onCanvasTapHitTest,
                             onViewportChanged = viewModel::onViewportGestureMoved,
                             onViewportSizeChanged = viewModel::updateViewportSizePx,
                         )
+
+                        val onAskAiSlice: (com.perfetto.ptbugfinder.ui.SliceDetailUi) -> Unit = remember(viewModel) {
+                            { s ->
+                                viewModel.startAiAnalysis(
+                                    mode = "explain_slice",
+                                    sliceId = s.id,
+                                    customQuestion = "Explain slice ${s.name} (${s.durMs} ms) and give concrete fixes.",
+                                )
+                            }
+                        }
+                        val onCopySelectedAppTxt: () -> Unit = remember(viewModel, uiContext, state.selectedUpid) {
+                            {
+                                viewModel.copyReport(
+                                    context = uiContext,
+                                    format = ExportFormatSpec.SELECTED_APP_BUGS_TXT.wireName,
+                                    targetUpid = state.selectedUpid,
+                                )
+                            }
+                        }
+                        val onExportSelectedAppTxt: () -> Unit = remember(triggerSave) {
+                            { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") }
+                        }
+                        val onExportAllAppsTxt: () -> Unit = remember(triggerSave) {
+                            { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") }
+                        }
+                        val onShareBugsTxt: () -> Unit = remember(viewModel, uiContext, state.selectedUpid) {
+                            {
+                                val spec = if (state.selectedUpid != null) {
+                                    ExportFormatSpec.SELECTED_APP_BUGS_TXT
+                                } else {
+                                    ExportFormatSpec.ALL_APPS_BUGS_TXT
+                                }
+                                viewModel.shareExport(uiContext, spec, "bugs")
+                            }
+                        }
+                        val onJumpToBug: (com.perfetto.ptbugfinder.ui.BugFindingUi) -> Unit = remember(viewModel) {
+                            { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) }
+                        }
+                        val onAiDeepFix: (com.perfetto.ptbugfinder.ui.BugFindingUi) -> Unit = remember(viewModel) {
+                            { b ->
+                                viewModel.startAiAnalysis(
+                                    mode = "full_audit",
+                                    sliceId = b.sliceId,
+                                    customQuestion = "Deep-fix bug: [${b.severity}] ${b.title}. Root cause: ${b.rootCause}",
+                                )
+                            }
+                        }
+                        val onApplyFlamePivot: () -> Unit = remember(clearFocusAndHideKeyboard, viewModel) {
+                            {
+                                clearFocusAndHideKeyboard()
+                                viewModel.refreshFlamegraph()
+                            }
+                        }
 
                         when (state.activeTab) {
                             AppTab.TIMELINE -> TimelineScreen(
@@ -506,15 +602,9 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                                 onJumpWorstJank = viewModel::jumpToWorstJank,
                                 onDismissDetails = viewModel::dismissDetailsDrawer,
                                 onSelectProcess = viewModel::selectTargetProcess,
-                                onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
+                                onOpenAppPicker = openAppPicker,
                                 onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
-                                onAskAiSlice = { s ->
-                                    viewModel.startAiAnalysis(
-                                        mode = "explain_slice",
-                                        sliceId = s.id,
-                                        customQuestion = "Explain slice ${s.name} (${s.durMs} ms) and give concrete fixes.",
-                                    )
-                                },
+                                onAskAiSlice = onAskAiSlice,
                                 onCopySlice = viewModel::copySliceContext,
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -523,7 +613,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                                 state = state,
                                 onSelectSource = viewModel::setFlameSource,
                                 onPivotQueryChange = viewModel::setFlamePivotQuery,
-                                onApplyPivot = viewModel::refreshFlamegraph,
+                                onApplyPivot = onApplyFlamePivot,
                                 onFilterFocusChanged = viewModel::setSearchFocused,
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -535,41 +625,22 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                                     .clickable(
                                         interactionSource = opaqueCoverInteraction,
                                         indication = null,
-                                        onClick = {},
+                                        onClick = onCanvasActionDown,
                                     ),
                             ) {
                                 BugFinderScreen(
                                     state = state,
                                     onRescan = viewModel::runBugScan,
-                                    onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
-                                    onCopySelectedAppTxt = {
-                                        viewModel.copyReport(
-                                            context = uiContext,
-                                            format = ExportFormatSpec.SELECTED_APP_BUGS_TXT.wireName,
-                                            targetUpid = state.selectedUpid,
-                                        )
-                                    },
-                                    onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
-                                    onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
-                                    onShareBugsTxt = {
-                                        val spec = if (state.selectedUpid != null) {
-                                            ExportFormatSpec.SELECTED_APP_BUGS_TXT
-                                        } else {
-                                            ExportFormatSpec.ALL_APPS_BUGS_TXT
-                                        }
-                                        viewModel.shareExport(uiContext, spec, "bugs")
-                                    },
+                                    onOpenAppPicker = openAppPicker,
+                                    onCopySelectedAppTxt = onCopySelectedAppTxt,
+                                    onExportSelectedAppTxt = onExportSelectedAppTxt,
+                                    onExportAllAppsTxt = onExportAllAppsTxt,
+                                    onShareBugsTxt = onShareBugsTxt,
                                     onSeverityFilter = viewModel::setSeverityFilter,
                                     onCategoryFilter = viewModel::setCategoryFilter,
-                                    onJumpToBug = { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) },
+                                    onJumpToBug = onJumpToBug,
                                     onCopyBug = viewModel::copyBugFinding,
-                                    onAiDeepFix = { b ->
-                                        viewModel.startAiAnalysis(
-                                            mode = "full_audit",
-                                            sliceId = b.sliceId,
-                                            customQuestion = "Deep-fix bug: [${b.severity}] ${b.title}. Root cause: ${b.rootCause}",
-                                        )
-                                    },
+                                    onAiDeepFix = onAiDeepFix,
                                     modifier = Modifier.fillMaxSize(),
                                 )
                             }
@@ -581,15 +652,21 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                                     .clickable(
                                         interactionSource = opaqueCoverInteraction,
                                         indication = null,
-                                        onClick = {},
+                                        onClick = onCanvasActionDown,
                                     ),
                             ) {
                                 SqlPivotScreen(
                                     state = state,
                                     onSqlChanged = viewModel::setSqlText,
-                                    onRunSql = { viewModel.runSql() },
+                                    onRunSql = {
+                                        clearFocusAndHideKeyboard()
+                                        viewModel.runSql()
+                                    },
                                     onRunPreset = viewModel::runSqlPreset,
-                                    onNlToSql = { q -> viewModel.startAiAnalysis(mode = "natural_language_to_sql", customQuestion = q) },
+                                    onNlToSql = { q ->
+                                        clearFocusAndHideKeyboard()
+                                        viewModel.startAiAnalysis(mode = "natural_language_to_sql", customQuestion = q)
+                                    },
                                     onPivotGroupChange = viewModel::setPivotGroupBy,
                                     onPivotSortChange = viewModel::setPivotSortBy,
                                     onRunPivot = viewModel::runPivot,
@@ -606,7 +683,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                                     .clickable(
                                         interactionSource = opaqueCoverInteraction,
                                         indication = null,
-                                        onClick = {},
+                                        onClick = onCanvasActionDown,
                                     ),
                             ) {
                                 AiAssistantScreen(
@@ -617,8 +694,14 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                                     onModelSearchChange = viewModel::setModelSearchFilter,
                                     onSelectBudget = viewModel::setTokenBudget,
                                     onQuestionChange = viewModel::setAiQuestion,
-                                    onRunFullAudit = { viewModel.startAiAnalysis(mode = "full_audit") },
-                                    onRunSecondOpinion = { viewModel.startAiAnalysis(mode = "second_opinion", useSecondOpinion = true) },
+                                    onRunFullAudit = {
+                                        clearFocusAndHideKeyboard()
+                                        viewModel.startAiAnalysis(mode = "full_audit")
+                                    },
+                                    onRunSecondOpinion = {
+                                        clearFocusAndHideKeyboard()
+                                        viewModel.startAiAnalysis(mode = "second_opinion", useSecondOpinion = true)
+                                    },
                                     onCancel = viewModel::cancelAiAnalysis,
                                     onCopyResponse = { viewModel.copyRawText("AI fix", state.aiResponseText) },
                                     onExportReport = { spec -> triggerSave(spec, "bugs") },
@@ -633,38 +716,50 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
 
                     if (showDetailPane) {
                         VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        BugFinderScreen(
-                            state = state,
-                            onRescan = viewModel::runBugScan,
-                            onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
-                            onCopySelectedAppTxt = {
+                        val onCopySelectedDetail: () -> Unit = remember(viewModel, uiContext, state.selectedUpid) {
+                            {
                                 viewModel.copyReport(
                                     context = uiContext,
                                     format = ExportFormatSpec.SELECTED_APP_BUGS_TXT.wireName,
                                     targetUpid = state.selectedUpid,
                                 )
-                            },
-                            onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
-                            onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
-                            onShareBugsTxt = {
+                            }
+                        }
+                        val onShareDetail: () -> Unit = remember(viewModel, uiContext, state.selectedUpid) {
+                            {
                                 val spec = if (state.selectedUpid != null) {
                                     ExportFormatSpec.SELECTED_APP_BUGS_TXT
                                 } else {
                                     ExportFormatSpec.ALL_APPS_BUGS_TXT
                                 }
                                 viewModel.shareExport(uiContext, spec, "bugs")
-                            },
-                            onSeverityFilter = viewModel::setSeverityFilter,
-                            onCategoryFilter = viewModel::setCategoryFilter,
-                            onJumpToBug = { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) },
-                            onCopyBug = viewModel::copyBugFinding,
-                            onAiDeepFix = { b ->
+                            }
+                        }
+                        val onJumpDetail: (com.perfetto.ptbugfinder.ui.BugFindingUi) -> Unit = remember(viewModel) {
+                            { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) }
+                        }
+                        val onAiDetail: (com.perfetto.ptbugfinder.ui.BugFindingUi) -> Unit = remember(viewModel) {
+                            { b ->
                                 viewModel.startAiAnalysis(
                                     mode = "full_audit",
                                     sliceId = b.sliceId,
                                     customQuestion = "Deep-fix bug: [${b.severity}] ${b.title}. Root cause: ${b.rootCause}",
                                 )
-                            },
+                            }
+                        }
+                        BugFinderScreen(
+                            state = state,
+                            onRescan = viewModel::runBugScan,
+                            onOpenAppPicker = openAppPicker,
+                            onCopySelectedAppTxt = onCopySelectedDetail,
+                            onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
+                            onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
+                            onShareBugsTxt = onShareDetail,
+                            onSeverityFilter = viewModel::setSeverityFilter,
+                            onCategoryFilter = viewModel::setCategoryFilter,
+                            onJumpToBug = onJumpDetail,
+                            onCopyBug = viewModel::copyBugFinding,
+                            onAiDeepFix = onAiDetail,
                             modifier = Modifier.weight(1f).fillMaxHeight(),
                         )
                     }
@@ -744,6 +839,7 @@ private fun WorkspaceOmnibox(
     onOpenTrace: () -> Unit,
     onSearchChange: (String) -> Unit,
     onSearchFocusChanged: (Boolean) -> Unit,
+    onSearchDone: () -> Unit,
     onClearSearch: () -> Unit,
     onOpenAppPicker: () -> Unit,
     onOpenCommands: () -> Unit,
@@ -819,6 +915,8 @@ private fun WorkspaceOmnibox(
                                 value = state.searchQuery,
                                 onValueChange = onSearchChange,
                                 singleLine = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(onSearch = { onSearchDone() }),
                                 textStyle = MaterialTheme.typography.bodyMedium.copy(
                                     color = MaterialTheme.colorScheme.onSurface,
                                 ),
@@ -939,14 +1037,23 @@ private fun CommandPaletteDialog(
     onOpenSql: () -> Unit,
     onCopyAiPrompt: () -> Unit,
 ) {
-    val actions = listOf(
-        "Jump to Worst Jank" to onJumpWorstJank,
-        "Run Bug Scan" to onRunBugScan,
-        "Toggle Trace / Boot / Wall Time" to onCycleClock,
-        "Pin Main Threads" to onPinMainThreads,
-        "Open SQL Console" to onOpenSql,
-        "Copy AI Fix Prompt" to onCopyAiPrompt,
-    )
+    val actions = remember(
+        onJumpWorstJank,
+        onRunBugScan,
+        onCycleClock,
+        onPinMainThreads,
+        onOpenSql,
+        onCopyAiPrompt,
+    ) {
+        listOf(
+            "Jump to Worst Jank" to onJumpWorstJank,
+            "Run Bug Scan" to onRunBugScan,
+            "Toggle Trace / Boot / Wall Time" to onCycleClock,
+            "Pin Main Threads" to onPinMainThreads,
+            "Open SQL Console" to onOpenSql,
+            "Copy AI Fix Prompt" to onCopyAiPrompt,
+        )
+    }
     val scrimClick = remember { MutableInteractionSource() }
     val consumeClick = remember { MutableInteractionSource() }
     BackHandler(onBack = onDismiss)

@@ -226,11 +226,14 @@ fn get_or_build_track_order(
         let is_primary_ui = kind == 0 && (is_main != 0 || lower.contains("renderthread"));
         let (group, subrank, neg_cnt) = if kind == 1 {
             (7u8, counter_sort_rank(&name), 0i64)
-        } else if is_primary_ui {
+        } else if is_primary_ui && cnt > 0 {
             let main_first = if is_main != 0 { 0u8 } else { 1u8 };
             (3u8, main_first, -cnt)
         } else if cnt > 0 {
             (4u8, 0u8, -cnt)
+        } else if is_primary_ui {
+            let main_first = if is_main != 0 { 0u8 } else { 1u8 };
+            (5u8, main_first, 0i64)
         } else {
             (6u8, 0u8, 0i64)
         };

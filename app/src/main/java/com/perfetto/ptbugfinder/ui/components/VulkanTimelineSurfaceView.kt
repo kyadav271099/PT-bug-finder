@@ -7,6 +7,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -15,8 +16,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.viewinterop.AndroidView
 import com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 private const val VIEWPORT_REFRESH_THROTTLE_MS = 32L
+private const val FLING_POLL_INTERVAL_MS = 48L
+private const val FLING_POLL_MAX_TICKS = 31 // ~1.5 s max momentum polling off the main thread.
+private const val FLING_STABLE_TICKS_TO_STOP = 3
 
 /**
  * Single permanent pure-Vulkan `SurfaceView` wrapper bound strictly to `NativeRendererBridge`.
@@ -25,9 +38,10 @@ private const val VIEWPORT_REFRESH_THROTTLE_MS = 32L
  * `setZOrderMediaOverlay(false)`) so opaque Compose tab containers cleanly cover it without
  * destroying the underlying `Surface` or rebuilding the swapchain.
  *
- * Gesture deltas (`onScroll`, `onScale`, `onDoubleTap`, `onFling`) forward straight to C++20
- * physics with zero per-event allocations and throttle conflated viewport refresh signals to
- * at most once every 32 ms while emitting ZERO Compose `StateFlow` updates during gestures.
+ * Gesture deltas (`onScroll`, `onScale`, `onDoubleTap`, `onFling`) forward straight to lock-free
+ * C++20 atomics with zero per-event allocations and throttle viewport refresh signals to at most
+ * once every 32 ms. Inertial fling polling runs exclusively on a lightweight `Dispatchers.Default`
+ * coroutine (zero main-thread `postDelayed` loops) and cancels cleanly on touch, lock, or detach.
  */
 @SuppressLint("ClickableViewAccessibility")
 @Composable
@@ -35,12 +49,14 @@ fun VulkanTimelineSurfaceView(
     modifier: Modifier = Modifier,
     rendererKey: Long = 1L,
     inputLocked: Boolean = false,
+    onCanvasActionDown: () -> Unit = {},
     onSurfaceReady: () -> Unit = {},
     onTapHitTest: (xPx: Float, yPx: Float) -> Unit = { _, _ -> },
     onViewportChanged: () -> Unit = {},
     onViewportSizeChanged: (widthPx: Float, heightPx: Float) -> Unit = { _, _ -> },
 ) {
     val currentInputLocked by rememberUpdatedState(inputLocked)
+    val currentOnCanvasActionDown by rememberUpdatedState(onCanvasActionDown)
     val currentOnSurfaceReady by rememberUpdatedState(onSurfaceReady)
     val currentOnTapHitTest by rememberUpdatedState(onTapHitTest)
     val currentOnViewportChanged by rememberUpdatedState(onViewportChanged)
@@ -57,12 +73,6 @@ fun VulkanTimelineSurfaceView(
                     setZOrderOnTop(false)
 
                     val holderState = SurfaceViewState()
-                    val pollBounds = holderState.pollBounds
-                    var flingTicksRemaining = 0
-                    var stableTicks = 0
-                    var lastStartNs = Long.MIN_VALUE
-                    var lastEndNs = Long.MIN_VALUE
-                    var lastScrollBits = Long.MIN_VALUE
                     var lastReportedW = -1
                     var lastReportedH = -1
                     var lastReportedDensity = -1f
@@ -70,58 +80,62 @@ fun VulkanTimelineSurfaceView(
 
                     fun signalViewportRefreshIfDue(alreadyConfirmed: Boolean = false) {
                         val now = SystemClock.uptimeMillis()
-                        if (now - holderState.lastRefreshSignalMs < VIEWPORT_REFRESH_THROTTLE_MS) {
+                        val prev = holderState.lastRefreshSignalMs.get()
+                        if (now - prev < VIEWPORT_REFRESH_THROTTLE_MS) {
                             return
                         }
                         if (alreadyConfirmed || NativeRendererBridge.nativeNeedsViewportRefresh()) {
-                            holderState.lastRefreshSignalMs = now
-                            currentOnViewportChanged()
-                        }
-                    }
-
-                    val flingPollRunnable = object : Runnable {
-                        override fun run() {
-                            if (!isAttachedToWindow || !NativeRendererBridge.isLoaded || currentInputLocked) {
-                                flingTicksRemaining = 0
-                                return
-                            }
-                            NativeRendererBridge.nativeGetViewportWindow(pollBounds)
-                            val startNs = pollBounds[0]
-                            val endNs = pollBounds[1]
-                            val scrollBits = pollBounds[2]
-                            if (pollBounds[5] != 0L) {
-                                signalViewportRefreshIfDue(alreadyConfirmed = true)
-                            }
-                            if (startNs == lastStartNs && endNs == lastEndNs && scrollBits == lastScrollBits) {
-                                stableTicks++
-                            } else {
-                                stableTicks = 0
-                                lastStartNs = startNs
-                                lastEndNs = endNs
-                                lastScrollBits = scrollBits
-                            }
-                            flingTicksRemaining--
-                            if (flingTicksRemaining > 0 && stableTicks < 3) {
-                                postDelayed(this, 50L)
-                            } else {
-                                flingTicksRemaining = 0
+                            if (holderState.lastRefreshSignalMs.compareAndSet(prev, now)) {
+                                currentOnViewportChanged()
                             }
                         }
                     }
 
                     fun cancelFlingPoll() {
-                        flingTicksRemaining = 0
-                        stableTicks = 0
-                        removeCallbacks(flingPollRunnable)
+                        holderState.cancelFlingPoll()
                     }
 
                     fun startFlingPoll() {
-                        cancelFlingPoll()
-                        lastStartNs = Long.MIN_VALUE
-                        lastEndNs = Long.MIN_VALUE
-                        lastScrollBits = Long.MIN_VALUE
-                        flingTicksRemaining = 40 // Up to 2s at 50ms cadence while momentum coasts.
-                        postDelayed(flingPollRunnable, 50L)
+                        holderState.cancelFlingPoll()
+                        val bounds = LongArray(6)
+                        holderState.flingJob = holderState.flingScope.launch {
+                            var stableTicks = 0
+                            var lastStartNs = Long.MIN_VALUE
+                            var lastEndNs = Long.MIN_VALUE
+                            var lastScrollBits = Long.MIN_VALUE
+                            repeat(FLING_POLL_MAX_TICKS) {
+                                delay(FLING_POLL_INTERVAL_MS)
+                                if (!isActive || !isAttachedToWindow || !NativeRendererBridge.isLoaded || currentInputLocked) {
+                                    return@launch
+                                }
+                                NativeRendererBridge.nativeGetViewportWindow(bounds)
+                                val startNs = bounds[0]
+                                val endNs = bounds[1]
+                                val scrollBits = bounds[2]
+                                if (bounds[5] != 0L) {
+                                    signalViewportRefreshIfDue(alreadyConfirmed = true)
+                                }
+                                if (startNs == lastStartNs && endNs == lastEndNs && scrollBits == lastScrollBits) {
+                                    stableTicks++
+                                    if (stableTicks >= FLING_STABLE_TICKS_TO_STOP) {
+                                        return@launch
+                                    }
+                                } else {
+                                    stableTicks = 0
+                                    lastStartNs = startNs
+                                    lastEndNs = endNs
+                                    lastScrollBits = scrollBits
+                                }
+                            }
+                        }
+                    }
+
+                    val attachListener = object : View.OnAttachStateChangeListener {
+                        override fun onViewAttachedToWindow(v: View) = Unit
+
+                        override fun onViewDetachedFromWindow(v: View) {
+                            cancelFlingPoll()
+                        }
                     }
 
                     val callback = object : SurfaceHolder.Callback {
@@ -168,7 +182,7 @@ fun VulkanTimelineSurfaceView(
                             lastReportedW = -1
                             lastReportedH = -1
                             lastReportedDensity = -1f
-                            holderState.lastRefreshSignalMs = 0L
+                            holderState.lastRefreshSignalMs.set(0L)
                             if (NativeRendererBridge.isLoaded) {
                                 NativeRendererBridge.nativeSurfaceDestroyed()
                             }
@@ -176,9 +190,10 @@ fun VulkanTimelineSurfaceView(
                     }
 
                     holderState.callback = callback
-                    holderState.flingRunnable = flingPollRunnable
+                    holderState.attachListener = attachListener
                     holderState.lastInputLocked = currentInputLocked
                     tag = holderState
+                    addOnAttachStateChangeListener(attachListener)
                     holder.addCallback(callback)
 
                     // Attach immediately if a valid surface already exists when the factory executes.
@@ -281,6 +296,10 @@ fun VulkanTimelineSurfaceView(
 
                     setOnTouchListener { v, event ->
                         val action = event.actionMasked
+                        if (action == MotionEvent.ACTION_DOWN) {
+                            // Dismiss lingering search/filter focus & cursor popup even when input is locked.
+                            currentOnCanvasActionDown()
+                        }
                         if (currentInputLocked) {
                             cancelFlingPoll()
                             v.parent?.requestDisallowInterceptTouchEvent(false)
@@ -320,7 +339,7 @@ fun VulkanTimelineSurfaceView(
                                 }
                             } else if (NativeRendererBridge.isLoaded && NativeRendererBridge.nativeNeedsViewportRefresh()) {
                                 // Flush any trailing refresh that fell inside the 32 ms drag throttle window.
-                                holderState.lastRefreshSignalMs = SystemClock.uptimeMillis()
+                                holderState.lastRefreshSignalMs.set(SystemClock.uptimeMillis())
                                 currentOnViewportChanged()
                             }
                         }
@@ -334,7 +353,7 @@ fun VulkanTimelineSurfaceView(
                 if (stateTag == null || stateTag.lastInputLocked != locked) {
                     stateTag?.lastInputLocked = locked
                     if (locked) {
-                        stateTag?.flingRunnable?.let { view.removeCallbacks(it) }
+                        stateTag?.cancelFlingPoll()
                     }
                     if (NativeRendererBridge.isLoaded) {
                         NativeRendererBridge.nativeSetInputLocked(locked)
@@ -344,14 +363,16 @@ fun VulkanTimelineSurfaceView(
             },
             onRelease = { view ->
                 val stateTag = view.tag as? SurfaceViewState
-                stateTag?.flingRunnable?.let { view.removeCallbacks(it) }
+                stateTag?.cancelFlingPoll()
+                stateTag?.flingScope?.cancel()
+                stateTag?.attachListener?.let { view.removeOnAttachStateChangeListener(it) }
                 stateTag?.callback?.let { view.holder.removeCallback(it) }
                 view.tag = null
                 view.parent?.requestDisallowInterceptTouchEvent(false)
                 view.setOnTouchListener(null)
                 if (NativeRendererBridge.isLoaded) {
                     NativeRendererBridge.nativeSetInputLocked(false)
-                    NativeRendererBridge.nativeSurfaceDestroyed()
+                    NativeRendererBridge.nativeDetachSurface()
                 }
             },
         )
@@ -359,9 +380,15 @@ fun VulkanTimelineSurfaceView(
 }
 
 private class SurfaceViewState {
-    val pollBounds = LongArray(6)
-    var lastRefreshSignalMs: Long = 0L
+    val flingScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val lastRefreshSignalMs: AtomicLong = AtomicLong(0L)
+    var flingJob: Job? = null
     var callback: SurfaceHolder.Callback? = null
-    var flingRunnable: Runnable? = null
+    var attachListener: View.OnAttachStateChangeListener? = null
     var lastInputLocked: Boolean = false
+
+    fun cancelFlingPoll() {
+        flingJob?.cancel()
+        flingJob = null
+    }
 }

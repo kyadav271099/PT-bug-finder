@@ -11,7 +11,7 @@ use rusqlite::{params, Connection};
 use crate::models::{
     clean_proto_str, decode_jank_type_label, extract_package_from_cmdline,
     extract_package_from_layer, is_android_package_name, is_effective_frame_jank,
-    is_kernel_thread_name, is_non_animating_only, is_real_jank_type,
+    is_non_animating_only, is_real_jank_type,
     purge_allocator_pages, AndroidLogRecord, ArgRecord, BinderTxnRecord, CallstackSampleRecord,
     CounterRecord, EngineResult, FlowRecord, FrameTimelineRecord, HeapGraphObjectRecord,
     HeapGraphReferenceRecord, PackageRecord, ProcessOverviewItem, ProcessRecord,
@@ -45,15 +45,20 @@ impl TraceDatabase {
 
         let conn = Connection::open(&db_path)?;
         let sql_page = budget.page_size.clamp(512, 65536);
-        // Fast bulk-ingest mode with strictly bounded 16 MiB page cache for Android 17 safety.
-        // Switched back to WAL + NORMAL once covering B-Tree indexes are built in `finalize_with_meta`.
+        // Point SQLite's disk temp sorter into app cacheDir so Android 17 sandbox permissions
+        // never force temp_store = FILE back into anonymous Scudo heap.
+        let escaped_tmp = cache_dir.to_string_lossy().replace('\'', "''");
+        let _ = conn.execute_batch(&format!("PRAGMA temp_store_directory = '{escaped_tmp}';"));
+        // Fast bulk-ingest mode with strictly bounded page cache for Android 17 safety.
+        // Writer is closed and reopened READ_ONLY (journal_mode=DELETE) once indexes finish.
         let pragmas = format!(
             "PRAGMA page_size = {sql_page};
              PRAGMA journal_mode = OFF;
              PRAGMA synchronous = OFF;
              PRAGMA locking_mode = EXCLUSIVE;
              PRAGMA temp_store = FILE;
-             PRAGMA cache_size = -8192;
+             PRAGMA cache_size = -4096;
+             PRAGMA mmap_size = 0;
              PRAGMA foreign_keys = OFF;
              PRAGMA busy_timeout = 5000;"
         );
@@ -83,9 +88,7 @@ impl TraceDatabase {
 
     /// Deeper cache release suitable for `TRIM_MEMORY_BACKGROUND` and higher (`level >= 40`).
     pub fn trim_background_caches(&self) {
-        let _ = self
-            .conn
-            .execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);");
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
         purge_allocator_pages();
     }
 
@@ -173,11 +176,12 @@ pub fn open_readonly_at(
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let pragmas = format!(
-        "PRAGMA cache_size = -8192;
+        "PRAGMA query_only = ON;
+         PRAGMA cache_size = -2048;
          PRAGMA mmap_size = {};
          PRAGMA temp_store = FILE;
          PRAGMA busy_timeout = 5000;",
-        budget.sqlite_mmap_bytes / 2
+        budget.sqlite_mmap_bytes / 4
     );
     conn.execute_batch(&pragmas)?;
     register_custom_functions(&conn, start_ts_ns, end_ts_ns)?;
@@ -390,19 +394,30 @@ fn init_schema(conn: &Connection) -> EngineResult<()> {
 }
 
 fn create_secondary_indexes(conn: &Connection) -> EngineResult<()> {
-    // Lean covering B-Tree index set for viewport, bug scanner, call-chain parent lookup,
-    // and sub-200ms export queries without triggering Scudo size-class-64 spikes.
+    // Force SQLite's index sorter to spill to disk inside cacheDir with a tiny 2 MiB cache
+    // so building indexes on multi-million-row traces stays well under 140 MB anon RSS.
     conn.execute_batch(
-        "
-        CREATE INDEX IF NOT EXISTS idx_slice_track_ts ON slice(track_id, ts, dur);
-        CREATE INDEX IF NOT EXISTS idx_slice_parent ON slice(parent_id);
-        CREATE INDEX IF NOT EXISTS idx_sched_cpu_ts ON sched(cpu, ts, dur);
-        CREATE INDEX IF NOT EXISTS idx_state_utid_ts ON thread_state(utid, ts);
-        CREATE INDEX IF NOT EXISTS idx_counter_track_ts ON counter(track_id, ts);
-        CREATE INDEX IF NOT EXISTS idx_frame_upid_ts ON frame_timeline(upid, ts);
-        CREATE INDEX IF NOT EXISTS idx_args_set_id ON args(arg_set_id, key);
-        ",
+        "PRAGMA temp_store = FILE;
+         PRAGMA cache_size = -2048;
+         PRAGMA mmap_size = 0;",
     )?;
+
+    // Build essential indexes ONE BY ONE, deliberately omitting `idx_slice_parent`
+    // (children use `idx_slice_track_ts` and parent hops use O(1) ROWID lookup).
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_slice_track_ts ON slice(track_id, ts, dur);")?;
+    let _ = conn.execute_batch("PRAGMA shrink_memory;");
+    purge_allocator_pages();
+
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_sched_cpu_ts ON sched(cpu, ts, dur);")?;
+    let _ = conn.execute_batch("PRAGMA shrink_memory;");
+    purge_allocator_pages();
+
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_state_utid_ts ON thread_state(utid, ts);")?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_counter_track_ts ON counter(track_id, ts);")?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_frame_upid_ts ON frame_timeline(upid, ts);")?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_args_set_id ON args(arg_set_id, key);")?;
+    let _ = conn.execute_batch("PRAGMA shrink_memory;");
+    purge_allocator_pages();
     Ok(())
 }
 
@@ -1221,19 +1236,21 @@ impl<'a> IngestSink<'a> {
                 .unwrap_or(0);
             return (upid, utid);
         }
-        // Only link to a real process when `pid == tid` and it is not a kernel/kthreadd process.
-        let upid = self
-            .pid_to_upid
-            .get(&tid)
-            .copied()
-            .filter(|&u| {
-                u > 0
-                    && self
-                        .proc_ref(u)
-                        .map(|p| p.pid == tid && p.pid != 2 && p.ppid != 2)
-                        .unwrap_or(false)
-            })
-            .unwrap_or(0);
+        let upid = if crate::parser::perfetto_decoder::is_foreign_daemon_thread(name) {
+            0
+        } else {
+            self.pid_to_upid
+                .get(&tid)
+                .copied()
+                .filter(|&u| {
+                    u > 0
+                        && self
+                            .proc_ref(u)
+                            .map(|p| p.pid == tid && p.pid != 2 && p.ppid != 2)
+                            .unwrap_or(false)
+                })
+                .unwrap_or(0)
+        };
         let utid = self.ensure_thread(tid, upid, name);
         (upid, utid)
     }
@@ -1245,7 +1262,7 @@ impl<'a> IngestSink<'a> {
                 .proc_ref(upid)
                 .map(|p| p.pid == 2 || p.ppid == 2)
                 .unwrap_or(false);
-        let safe_upid = if is_kernel_thread_name(clean) || is_kernel_proc {
+        let safe_upid = if crate::parser::perfetto_decoder::is_foreign_daemon_thread(clean) || is_kernel_proc {
             0
         } else {
             upid.max(0)
@@ -1258,7 +1275,7 @@ impl<'a> IngestSink<'a> {
                 let (needs_relink, existing_is_kthread) = self
                     .threads
                     .get((utid - 1) as usize)
-                    .map(|t| (t.upid == 0, is_kernel_thread_name(&t.name)))
+                    .map(|t| (t.upid == 0, crate::parser::perfetto_decoder::is_foreign_daemon_thread(&t.name)))
                     .unwrap_or((false, false));
                 if needs_relink && !existing_is_kthread {
                     let proc_pid = self.proc_ref(safe_upid).map(|p| p.pid).unwrap_or(-1);
@@ -1984,10 +2001,11 @@ impl<'a> IngestSink<'a> {
             .filter(|p| p.upid > 0 && p.pid > 0)
             .map(|p| (p.upid, p.pid))
             .collect();
-        // Detach any kernel threads (e.g. rcuop/*, kworker/*) from user Android app processes.
+        // Detach any kernel threads or foreign vendor daemons (e.g. rcuop/*, kworker/*, fas_looper, sensors.*)
+        // from user Android app processes.
         let mut kernel_utids: AHashSet<i64> = AHashSet::new();
         for (idx, t) in self.threads.iter_mut().enumerate() {
-            if is_kernel_thread_name(&t.name) {
+            if crate::parser::perfetto_decoder::is_foreign_daemon_thread(&t.name) {
                 t.upid = 0;
                 t.is_main_thread = false;
                 kernel_utids.insert(t.utid);
@@ -2221,10 +2239,11 @@ impl<'a> IngestSink<'a> {
         self.samples.shrink_to_fit();
         self.sched_slice_ts_samples.clear();
         self.sched_slice_ts_samples.shrink_to_fit();
+        self.db.conn.flush_prepared_statement_cache();
         let _ = self.db.conn.execute_batch("PRAGMA shrink_memory;");
         purge_allocator_pages();
 
-        // Build lean covering B-Tree indexes ONCE at end of ingest (zero R-Tree overhead!).
+        // Build lean covering B-Tree indexes one by one with disk temp store (zero R-Tree/parent index!).
         create_secondary_indexes(&self.db.conn)?;
 
         // Back-patch early-flushed slices on relinked thread tracks using `idx_slice_track_ts`.
@@ -2319,26 +2338,47 @@ impl<'a> IngestSink<'a> {
             self.db.end_ts_ns = end_ts;
         }
 
-        // Restore concurrent WAL read mode and release EXCLUSIVE lock for read-only workers.
-        // Avoid slow full-table ANALYZE over millions of rows; use lightweight optimize + shrink_memory.
-        // Shrink post-ingest SQLite page cache to 2 MiB and reclaim allocator pages for low steady-state RSS.
-        let post_ingest_cache_kb: i64 = -(2 * 1024);
-        let post_pragmas = format!(
+        // Release EXCLUSIVE lock cleanly, close the ingest writer Connection completely,
+        // and reopen the session DB strictly READ_ONLY so unlimited concurrent readers
+        // (viewport, async_bug_scan, export, sql) run with ZERO SQLITE_BUSY errors.
+        let _ = self.db.conn.execute_batch(
             "PRAGMA locking_mode = NORMAL;
-             PRAGMA journal_mode = WAL;
+             PRAGMA journal_mode = DELETE;
              PRAGMA synchronous = NORMAL;
-             PRAGMA cache_size = {post_ingest_cache_kb};
-             PRAGMA optimize;
-             PRAGMA shrink_memory;"
+             PRAGMA cache_size = -2048;
+             PRAGMA shrink_memory;",
         );
-        self.db.conn.execute_batch(&post_pragmas)?;
-        purge_allocator_pages();
         let _ = self
             .db
             .conn
-            .query_row("SELECT COUNT(*) FROM trace_bounds", [], |r| r.get::<_, i64>(0));
+            .query_row("SELECT 1 FROM trace_bounds LIMIT 1", [], |r| r.get::<_, i64>(0));
+        self.db.conn.flush_prepared_statement_cache();
 
-        register_custom_functions(&self.db.conn, self.db.start_ts_ns, self.db.end_ts_ns)?;
+        let db_path = self.db.db_path.clone();
+        let ro_start = self.db.start_ts_ns;
+        let ro_end = self.db.end_ts_ns;
+        if let Ok(placeholder) = Connection::open_in_memory() {
+            let writer_conn = std::mem::replace(&mut self.db.conn, placeholder);
+            drop(writer_conn);
+            purge_allocator_pages();
+            let ro_conn = Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            ro_conn.execute_batch(
+                "PRAGMA query_only = ON;
+                 PRAGMA cache_size = -2048;
+                 PRAGMA temp_store = FILE;
+                 PRAGMA mmap_size = 0;
+                 PRAGMA busy_timeout = 5000;",
+            )?;
+            register_custom_functions(&ro_conn, ro_start, ro_end)?;
+            self.db.conn = ro_conn;
+        } else {
+            register_custom_functions(&self.db.conn, ro_start, ro_end)?;
+        }
+        purge_allocator_pages();
 
         let count = |table: &str| -> i64 {
             self.db

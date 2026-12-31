@@ -436,6 +436,7 @@ fn ingest_file(
     progress
         .stage
         .store(ParseProgress::STAGE_INDEX, Ordering::Release);
+    crate::models::purge_allocator_pages();
     let summary = sink.finalize_with_meta(
         format,
         &format_label,

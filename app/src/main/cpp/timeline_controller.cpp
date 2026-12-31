@@ -309,6 +309,9 @@ void TimelineController::set_input_locked(bool locked) noexcept {
         pending_zoom_log_fp_.store(0, std::memory_order_relaxed);
         pending_has_zoom_.store(false, std::memory_order_release);
         pending_has_fling_.store(false, std::memory_order_release);
+        pending_area_has_start_.store(false, std::memory_order_release);
+        pending_area_has_move_.store(false, std::memory_order_release);
+        pending_area_finish_.store(false, std::memory_order_release);
         pending_cancel_input_.store(true, std::memory_order_release);
         needs_refresh_cached_.store(false, std::memory_order_release);
         input_dirty_.store(true, std::memory_order_release);
@@ -566,6 +569,8 @@ void TimelineController::clamp_view_locked() noexcept {
 void TimelineController::publish_window_snapshot_locked() noexcept {
     const std::uint64_t seq = window_seq_.load(std::memory_order_relaxed);
     window_seq_.store(seq + 1u, std::memory_order_release);
+    // Guarantee ARM64 readers observe the odd seqlock sequence before any payload write.
+    std::atomic_thread_fence(std::memory_order_release);
     std::uint32_t scroll_bits = 0u;
     std::memcpy(&scroll_bits, &scroll_y_, sizeof(scroll_bits));
     const bool need_ref = !input_locked_.load(std::memory_order_acquire) && needs_viewport_refresh_locked();
@@ -769,8 +774,8 @@ bool TimelineController::enqueue_scroll(float dx_px, float dy_px) noexcept {
     pending_scroll_dx_fp_.fetch_add(to_fixed_i64(static_cast<double>(dx_px), kPxFixedScale), std::memory_order_relaxed);
     pending_scroll_dy_fp_.fetch_add(to_fixed_i64(static_cast<double>(dy_px), kPxFixedScale), std::memory_order_relaxed);
     pending_has_fling_.store(false, std::memory_order_relaxed);
-    input_dirty_.store(true, std::memory_order_release);
-    return true;
+    // Wake the render thread only on the clean -> dirty edge to avoid redundant syscalls.
+    return !input_dirty_.exchange(true, std::memory_order_acq_rel);
 }
 
 bool TimelineController::enqueue_pan(float dx_px, float dy_px) noexcept {
@@ -789,8 +794,7 @@ bool TimelineController::enqueue_pinch_zoom(float focal_x_px, float scale_factor
     pending_zoom_focus_x_fp_.store(to_fixed_i64(static_cast<double>(focal_x_px), kPxFixedScale), std::memory_order_relaxed);
     pending_has_zoom_.store(true, std::memory_order_release);
     pending_has_fling_.store(false, std::memory_order_relaxed);
-    input_dirty_.store(true, std::memory_order_release);
-    return true;
+    return !input_dirty_.exchange(true, std::memory_order_acq_rel);
 }
 
 bool TimelineController::enqueue_fling(float velocity_x_px_s, float velocity_y_px_s) noexcept {
@@ -804,8 +808,35 @@ bool TimelineController::enqueue_fling(float velocity_x_px_s, float velocity_y_p
     pending_fling_vx_fp_.store(to_fixed_i64(vx, kPxFixedScale), std::memory_order_relaxed);
     pending_fling_vy_fp_.store(to_fixed_i64(vy, kPxFixedScale), std::memory_order_relaxed);
     pending_has_fling_.store(true, std::memory_order_release);
-    input_dirty_.store(true, std::memory_order_release);
-    return true;
+    return !input_dirty_.exchange(true, std::memory_order_acq_rel);
+}
+
+bool TimelineController::enqueue_area_select(int phase, float x_px, float y_px) noexcept {
+    if (phase == 0) {
+        if (input_locked_.load(std::memory_order_acquire) || !std::isfinite(x_px) || !std::isfinite(y_px)) {
+            return false;
+        }
+        pending_area_start_x_fp_.store(to_fixed_i64(static_cast<double>(x_px), kPxFixedScale), std::memory_order_relaxed);
+        pending_area_start_y_fp_.store(to_fixed_i64(static_cast<double>(y_px), kPxFixedScale), std::memory_order_relaxed);
+        pending_area_has_move_.store(false, std::memory_order_relaxed);
+        pending_area_finish_.store(false, std::memory_order_relaxed);
+        pending_area_has_start_.store(true, std::memory_order_release);
+    } else if (phase == 1) {
+        if (input_locked_.load(std::memory_order_acquire) || !std::isfinite(x_px) || !std::isfinite(y_px)) {
+            return false;
+        }
+        pending_area_move_x_fp_.store(to_fixed_i64(static_cast<double>(x_px), kPxFixedScale), std::memory_order_relaxed);
+        pending_area_move_y_fp_.store(to_fixed_i64(static_cast<double>(y_px), kPxFixedScale), std::memory_order_relaxed);
+        pending_area_has_move_.store(true, std::memory_order_release);
+    } else if (phase == 2) {
+        pending_area_finish_.store(true, std::memory_order_release);
+    } else {
+        pending_area_has_start_.store(false, std::memory_order_relaxed);
+        pending_area_has_move_.store(false, std::memory_order_relaxed);
+        pending_area_finish_.store(false, std::memory_order_relaxed);
+        pending_area_clear_.store(true, std::memory_order_release);
+    }
+    return !input_dirty_.exchange(true, std::memory_order_acq_rel);
 }
 
 bool TimelineController::has_pending_input() const noexcept {
@@ -825,10 +856,24 @@ bool TimelineController::drain_pending_inputs() noexcept {
     const bool has_fling = pending_has_fling_.exchange(false, std::memory_order_acq_rel);
     const std::int64_t fling_vx_fp = has_fling ? pending_fling_vx_fp_.load(std::memory_order_relaxed) : 0;
     const std::int64_t fling_vy_fp = has_fling ? pending_fling_vy_fp_.load(std::memory_order_relaxed) : 0;
+    const bool area_clear = pending_area_clear_.exchange(false, std::memory_order_acq_rel);
+    const bool area_start = pending_area_has_start_.exchange(false, std::memory_order_acq_rel);
+    const std::int64_t area_sx_fp = area_start ? pending_area_start_x_fp_.load(std::memory_order_relaxed) : 0;
+    const std::int64_t area_sy_fp = area_start ? pending_area_start_y_fp_.load(std::memory_order_relaxed) : 0;
+    const bool area_move = pending_area_has_move_.exchange(false, std::memory_order_acq_rel);
+    const std::int64_t area_mx_fp = area_move ? pending_area_move_x_fp_.load(std::memory_order_relaxed) : 0;
+    const std::int64_t area_my_fp = area_move ? pending_area_move_y_fp_.load(std::memory_order_relaxed) : 0;
+    const bool area_finish = pending_area_finish_.exchange(false, std::memory_order_acq_rel);
     const bool locked = input_locked_.load(std::memory_order_acquire);
 
     std::lock_guard<std::mutex> lock(mutex_);
     bool mutated = false;
+
+    if (area_clear) {
+        area_active_ = false;
+        area_dragging_ = false;
+        mutated = true;
+    }
 
     if (cancel_req || locked) {
         flinging_ = false;
@@ -837,7 +882,7 @@ bool TimelineController::drain_pending_inputs() noexcept {
         area_dragging_ = false;
         publish_window_snapshot_locked();
         if (locked) {
-            return false;
+            return mutated;
         }
     }
 
@@ -905,6 +950,36 @@ bool TimelineController::drain_pending_inputs() noexcept {
         }
         flinging_ = (std::fabs(vel_x_px_s_) > 40.0f || std::fabs(vel_y_px_s_) > 40.0f);
         if (flinging_) mutated = true;
+    }
+
+    if (area_start && !flame_mode) {
+        const float sx = std::clamp(
+            static_cast<float>(static_cast<double>(area_sx_fp) / kPxFixedScale),
+            header_w_, viewport_w_
+        );
+        const float sy = static_cast<float>(static_cast<double>(area_sy_fp) / kPxFixedScale);
+        area_active_ = true;
+        area_dragging_ = true;
+        area_x0_ = sx;
+        area_x1_ = sx;
+        area_y0_ = sy;
+        area_y1_ = sy;
+        mutated = true;
+    }
+    if (area_move && area_dragging_ && !flame_mode) {
+        area_x1_ = std::clamp(
+            static_cast<float>(static_cast<double>(area_mx_fp) / kPxFixedScale),
+            header_w_, viewport_w_
+        );
+        area_y1_ = static_cast<float>(static_cast<double>(area_my_fp) / kPxFixedScale);
+        mutated = true;
+    }
+    if (area_finish) {
+        area_dragging_ = false;
+        if (std::fabs(area_x1_ - area_x0_) < 6.0f) {
+            area_active_ = false;
+        }
+        mutated = true;
     }
 
     if (mutated) {

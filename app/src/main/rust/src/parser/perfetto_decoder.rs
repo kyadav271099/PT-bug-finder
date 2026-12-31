@@ -24,12 +24,32 @@ use crate::parser::proto_wire::{
 };
 
 const MAX_COMPRESSED_DEPTH: u8 = 4;
-const MAX_PENDING_SLICE_EVENTS: usize = 250_000;
-const MAX_PENDING_ASYNC_EVENTS: usize = 125_000;
-const MAX_PENDING_SCHED_EVENTS: usize = 250_000;
-const STAGING_SHRINK_CAP: usize = 32_768;
+const MAX_PENDING_SLICE_EVENTS: usize = 100_000;
+const MAX_PENDING_ASYNC_EVENTS: usize = 100_000;
+const MAX_PENDING_SCHED_EVENTS: usize = 100_000;
+const STAGING_SHRINK_CAP: usize = 16_384;
 const REORDER_OVERLAP_NS: i64 = 5_000_000_000;
 const MAX_INTERMEDIATE_SPAN_NS: i64 = 86_400_000_000_000;
+
+/// Returns true for Linux kernel threads or system/vendor daemons (e.g. `fas_looper`,
+/// `sensors.*`, `rcu*`, `kworker/*`) that must never be attributed to user Android apps.
+#[inline]
+pub fn is_foreign_daemon_thread(name: &str) -> bool {
+    if is_kernel_thread_name(name) {
+        return true;
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "fas_looper"
+        || lower.starts_with("fas_looper")
+        || lower == "sensors"
+        || lower.starts_with("sensors.")
+        || lower.starts_with("sensors@")
+        || lower.starts_with("sensors_")
+}
 
 const SLICE_KIND_END: u8 = 0;
 const SLICE_KIND_BEGIN: u8 = 1;
@@ -682,14 +702,15 @@ impl PerfettoDecoder {
                         }
                     }
                     if tid > 0 {
-                        let is_kthread = tgid == 2 || is_kernel_thread_name(&name);
-                        let utid = if is_kthread {
+                        let is_foreign = tgid == 2 || is_foreign_daemon_thread(&name);
+                        let utid = if is_foreign {
                             sink.ensure_thread(tid, 0, &name)
                         } else if tgid > 0 {
                             let upid = sink.ensure_process_comm(tgid, "");
                             sink.ensure_thread(tid, upid, &name)
                         } else {
-                            sink.ensure_thread_unmapped(tid, &name).1
+                            // Never attach a thread to an app upid without explicit tgid == process.pid.
+                            sink.ensure_thread(tid, 0, &name)
                         };
                         if !name.is_empty() {
                             sink.update_thread_name_prio(utid, &name, THREAD_NAME_PRIO_PROC_TREE);
@@ -909,11 +930,17 @@ impl PerfettoDecoder {
             }
             _ => None,
         };
+        let mut is_foreign_track = false;
         let utid = match (thread_tid, upid) {
             (Some(tid), Some(u)) if tid > 0 => {
-                let is_kthread =
-                    proc_pid.or(thread_pid) == Some(2) || is_kernel_thread_name(&thread_name);
-                let target_upid = if is_kthread { 0 } else { u };
+                let pid_mismatch =
+                    matches!((proc_pid, thread_pid), (Some(pp), Some(tp)) if pp != tp);
+                let is_foreign = proc_pid.or(thread_pid) == Some(2)
+                    || pid_mismatch
+                    || is_foreign_daemon_thread(&thread_name)
+                    || is_foreign_daemon_thread(&name);
+                is_foreign_track = is_foreign;
+                let target_upid = if is_foreign { 0 } else { u };
                 let t = sink.ensure_thread(tid, target_upid, &thread_name);
                 if !thread_name.is_empty() {
                     sink.update_thread_name_prio(t, &thread_name, THREAD_NAME_PRIO_TRACK_DESC);
@@ -923,16 +950,17 @@ impl PerfettoDecoder {
             _ => None,
         };
 
+        let track_upid = if is_foreign_track { Some(0) } else { upid };
         let track_id = if is_counter {
-            sink.ensure_counter_track(&name, upid, utid, &unit)
-        } else if let (Some(u_t), Some(u_p)) = (utid, upid) {
+            sink.ensure_counter_track(&name, track_upid, utid, &unit)
+        } else if let (Some(u_t), Some(u_p)) = (utid, track_upid) {
             sink.ensure_thread_track(u_t, u_p, if name.is_empty() { &thread_name } else { &name })
         } else {
-            sink.ensure_async_track(&name, upid)
+            sink.ensure_async_track(&name, track_upid)
         };
 
         self.track_uuid_to_id.insert(uuid, track_id);
-        self.track_uuid_owner.insert(uuid, (upid, utid));
+        self.track_uuid_owner.insert(uuid, (track_upid, utid));
         Ok(())
     }
 

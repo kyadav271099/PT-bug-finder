@@ -411,7 +411,7 @@ fn spawn_load_job(display_name: String, source: LoadSource) -> Result<i64, Strin
                                     scan_handle
                                         .bug_scan_state
                                         .store(BUG_SCAN_ERROR, Ordering::Release);
-                                    log::warn!(
+                                    log::error!(
                                         "Async bug scan[{handle_id}] '{}' failed (ms={elapsed_ms}): {e}",
                                         scan_name
                                     );
@@ -422,7 +422,7 @@ fn spawn_load_job(display_name: String, source: LoadSource) -> Result<i64, Strin
                         handle
                             .bug_scan_state
                             .store(BUG_SCAN_ERROR, Ordering::Release);
-                        log::warn!("Failed to spawn async bug scanner[{handle_id}]: {e}");
+                        log::error!("Failed to spawn async bug scanner[{handle_id}]: {e}");
                     }
                 }
                 Err(e) => {

@@ -26,8 +26,10 @@
 #include <jni.h>
 #include <memory>
 #include <mutex>
+#include <pthread.h>
 #include <string>
 #include <sys/eventfd.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
@@ -104,8 +106,9 @@ public:
             stop_requested_.store(false, std::memory_order_release);
             thread_running_.store(true, std::memory_order_release);
             render_thread_ = std::thread([this]() {
-                ptbf::vk::VkRenderer::name_current_render_thread();
-                thread_main();
+                ::prctl(PR_SET_NAME, "ptbf-vk-render", 0, 0, 0);
+                (void)::pthread_setname_np(::pthread_self(), "ptbf-vk-render");
+                renderThreadMain();
             });
         }
         wake_locked();
@@ -241,9 +244,7 @@ public:
     void set_render_paused(bool paused) noexcept {
         render_paused_.store(paused, std::memory_order_release);
         if (paused) {
-            vsync_pending_.store(false, std::memory_order_release);
-            vsync_fired_.store(false, std::memory_order_release);
-            vsync_post_time_ns_.store(0, std::memory_order_release);
+            reset_vsync_pacing();
             std::lock_guard<std::mutex> lock(state_mu_);
             wake_locked();
         } else {
@@ -256,6 +257,7 @@ public:
 
     void wake_fast() noexcept {
         if (wake_fd_ >= 0) {
+            // Linux eventfd requires an 8-byte uint64_t counter increment; EFD_NONBLOCK prevents blocking main.
             const std::uint64_t one = 1u;
             (void)::write(wake_fd_, &one, sizeof(one));
         }
@@ -388,7 +390,16 @@ private:
         if (looper != nullptr) {
             ALooper_wake(looper);
         }
-        wake_cv_.notify_one();
+    }
+
+    void reset_vsync_pacing() noexcept {
+        vsync_pending_.store(false, std::memory_order_release);
+        vsync_fired_.store(false, std::memory_order_release);
+        vsync_post_time_ns_.store(0, std::memory_order_release);
+        last_vsync_frame_time_ns_.store(0, std::memory_order_release);
+        last_presented_vsync_ns_.store(0, std::memory_order_release);
+        last_present_start_ns_ = 0;
+        last_present_done_ns_ = 0;
     }
 
     void schedule_vsync_if_needed() noexcept {
@@ -414,7 +425,6 @@ private:
     }
 
     static void vsync_callback(std::int64_t frame_time_ns, std::int64_t deadline_ns, void* user_data) {
-        (void)frame_time_ns;
         (void)deadline_ns;
         auto* self = static_cast<RendererEngine*>(user_data);
         if (self != nullptr) {
@@ -422,6 +432,15 @@ private:
             self->vsync_post_time_ns_.store(0, std::memory_order_release);
             if (!self->render_paused_.load(std::memory_order_acquire) &&
                 self->surface_attached_.load(std::memory_order_acquire)) {
+                if (frame_time_ns > 0) {
+                    const std::int64_t prev_presented =
+                        self->last_presented_vsync_ns_.load(std::memory_order_acquire);
+                    if (prev_presented > 0 && frame_time_ns <= prev_presented) {
+                        // Never fire twice for the same vsync period.
+                        return;
+                    }
+                    self->last_vsync_frame_time_ns_.store(frame_time_ns, std::memory_order_release);
+                }
                 self->vsync_fired_.store(true, std::memory_order_release);
             }
         }
@@ -456,8 +475,11 @@ private:
         }
 
         if (op == SurfaceOp::Attach && new_win != nullptr) {
-            if (!vk_ctx_.is_device_ready()) {
+            const bool just_init_device = !vk_ctx_.is_device_ready();
+            if (just_init_device) {
                 vk_ctx_.init_device(cache_dir);
+                // Re-apply immediately after Vulkan driver init (Adreno may alter thread comm).
+                ptbf::vk::VkRenderer::name_current_render_thread();
             }
             if (active_window_ != nullptr) {
                 ANativeWindow_release(active_window_);
@@ -465,6 +487,7 @@ private:
             }
             active_window_ = new_win;
             if (vk_ctx_.is_device_ready() && vk_ctx_.attach_surface(active_window_)) {
+                ptbf::vk::VkRenderer::name_current_render_thread();
                 std::shared_ptr<ptbf::vk::VkRenderer> local_renderer;
                 {
                     std::lock_guard<std::mutex> lock(renderer_ptr_mu_);
@@ -473,10 +496,14 @@ private:
                 if (local_renderer == nullptr) {
                     local_renderer = std::make_shared<ptbf::vk::VkRenderer>(vk_ctx_, atlas_);
                     local_renderer->init();
+                    ptbf::vk::VkRenderer::verify_and_log_render_thread_name("init");
                     std::lock_guard<std::mutex> lock(renderer_ptr_mu_);
                     renderer_ = local_renderer;
                 } else if (local_renderer->needs_pipeline_rebuild(vk_ctx_.swapchain_format())) {
                     local_renderer->rebuild_pipelines();
+                    ptbf::vk::VkRenderer::name_current_render_thread();
+                } else if (just_init_device) {
+                    ptbf::vk::VkRenderer::verify_and_log_render_thread_name("init");
                 }
                 float lw = static_cast<float>(w), lh = static_cast<float>(h);
                 vk_ctx_.get_logical_extent(lw, lh);
@@ -486,9 +513,7 @@ private:
                 consecutive_acquire_timeouts_ = 0u;
                 consecutive_suboptimal_recreates_ = 0u;
                 surface_attached_.store(true, std::memory_order_release);
-                vsync_pending_.store(false, std::memory_order_release);
-                vsync_fired_.store(false, std::memory_order_release);
-                vsync_post_time_ns_.store(0, std::memory_order_release);
+                reset_vsync_pacing();
                 adpf_.reset_frame_rate_cache();
                 schedule_vsync_if_needed();
             } else {
@@ -521,9 +546,7 @@ private:
             }
         } else if (op == SurfaceOp::Detach) {
             surface_attached_.store(false, std::memory_order_release);
-            vsync_pending_.store(false, std::memory_order_release);
-            vsync_fired_.store(false, std::memory_order_release);
-            vsync_post_time_ns_.store(0, std::memory_order_release);
+            reset_vsync_pacing();
             last_frame_ns_ = 0;
             consecutive_acquire_timeouts_ = 0u;
             consecutive_suboptimal_recreates_ = 0u;
@@ -626,8 +649,10 @@ private:
         return render_status;
     }
 
-    void thread_main() {
-        ptbf::vk::VkRenderer::name_current_render_thread();
+    void renderThreadMain() {
+        ::prctl(PR_SET_NAME, "ptbf-vk-render", 0, 0, 0);
+        (void)::pthread_setname_np(::pthread_self(), "ptbf-vk-render");
+        // Strictly never attach this Vulkan render thread to JavaVM (zero JNI calls here).
         ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
         if (looper != nullptr && wake_fd_ >= 0) {
             ALooper_addFd(looper, wake_fd_, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, &RendererEngine::on_wake_fd, this);
@@ -679,11 +704,41 @@ private:
                         }
                     }
 
-                    // Strict 1-frame-per-vsync gate: drain batched wait-free touch inputs ONCE per vsync.
+                    // Strict 1-frame-per-vsync gate: drain batched wait-free touch inputs ONCE per vsync
+                    // and never submit a second frame inside the same vsync period (prevents BufferStuffing).
                     if (vsync_fired_.exchange(false, std::memory_order_acq_rel)) {
+                        const std::int64_t frame_now_ns = now_monotonic_ns();
+                        const std::int64_t vsync_ts_ns =
+                            last_vsync_frame_time_ns_.load(std::memory_order_acquire);
+                        const std::int64_t prev_vsync_ns =
+                            last_presented_vsync_ns_.load(std::memory_order_relaxed);
+                        const float target_hz = adpf_.current_target_hz();
+                        const std::int64_t min_vsync_gap_ns =
+                            (target_hz >= 50.0f && target_hz < 90.0f) ? 13'000'000LL : 6'500'000LL;
+                        const bool same_vsync_ts =
+                            (vsync_ts_ns > 0 && prev_vsync_ns > 0 && vsync_ts_ns <= prev_vsync_ns);
+                        const bool too_soon_start =
+                            (last_present_start_ns_ > 0 &&
+                             (frame_now_ns - last_present_start_ns_) < min_vsync_gap_ns);
+                        const bool too_soon_done =
+                            (last_present_done_ns_ > 0 &&
+                             (frame_now_ns - last_present_done_ns_) < 3'000'000LL);
+                        if (same_vsync_ts || too_soon_start || too_soon_done) {
+                            schedule_vsync_if_needed();
+                            ALooper_pollOnce(8, nullptr, nullptr, nullptr);
+                            continue;
+                        }
+
+                        last_present_start_ns_ = frame_now_ns;
                         (void)controller_.drain_pending_inputs();
                         (void)controller_.consume_dirty();
-                        const auto status = render_one_frame(now_monotonic_ns());
+                        const auto status = render_one_frame(frame_now_ns);
+                        if (status == ptbf::vk::FrameRenderStatus::Presented) {
+                            last_present_done_ns_ = now_monotonic_ns();
+                            if (vsync_ts_ns > 0) {
+                                last_presented_vsync_ns_.store(vsync_ts_ns, std::memory_order_release);
+                            }
+                        }
                         if (status == ptbf::vk::FrameRenderStatus::TimedOut) {
                             if (!render_paused_.load(std::memory_order_acquire) &&
                                 surface_attached_.load(std::memory_order_acquire) &&
@@ -724,9 +779,7 @@ private:
                 if (controller_.has_pending_input()) {
                     (void)controller_.drain_pending_inputs();
                 }
-                vsync_pending_.store(false, std::memory_order_release);
-                vsync_fired_.store(false, std::memory_order_release);
-                vsync_post_time_ns_.store(0, std::memory_order_release);
+                reset_vsync_pacing();
                 last_frame_ns_ = 0;
                 if (paused && active_window_ != nullptr) {
                     adpf_.apply_frame_rate_hint(active_window_, 0.0f, false);
@@ -777,7 +830,6 @@ private:
     bool fallback_last_logged_flame_mode_ = false;
 
     std::mutex state_mu_;
-    std::condition_variable wake_cv_;
     std::condition_variable ack_cv_;
     std::atomic<ALooper*> render_looper_{ nullptr };
     std::atomic<bool> thread_running_{ false };
@@ -787,6 +839,10 @@ private:
     std::atomic<bool> vsync_pending_{ false };
     std::atomic<bool> vsync_fired_{ false };
     std::atomic<std::int64_t> vsync_post_time_ns_{ 0 };
+    std::atomic<std::int64_t> last_vsync_frame_time_ns_{ 0 };
+    std::atomic<std::int64_t> last_presented_vsync_ns_{ 0 };
+    std::int64_t last_present_start_ns_ = 0;
+    std::int64_t last_present_done_ns_ = 0;
     std::atomic<std::int32_t> pending_mode_switch_{ -1 };
     int wake_fd_ = -1;
     std::thread render_thread_;
@@ -1061,14 +1117,14 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeAreaSelect
     JNIEnv* /*env*/, jobject /*thiz*/, jint phase, jfloat x_px, jfloat y_px
 ) {
     try {
-        auto& eng = get_engine();
-        switch (phase) {
-            case 0: eng.controller().start_area_select(x_px, y_px); break;
-            case 1: eng.controller().update_area_select(x_px, y_px); break;
-            case 2: eng.controller().finish_area_select(); break;
-            default: eng.controller().clear_area_select(); break;
+        RendererEngine* eng = g_engine_raw.load(std::memory_order_acquire);
+        if (eng == nullptr) return;
+        if (eng->controller().enqueue_area_select(
+                static_cast<int>(phase),
+                static_cast<float>(x_px),
+                static_cast<float>(y_px))) {
+            eng->wake_fast();
         }
-        eng.request_render();
     } catch (...) {
     }
 }

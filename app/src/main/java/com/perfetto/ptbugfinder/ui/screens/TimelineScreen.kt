@@ -25,6 +25,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -50,6 +52,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,10 +60,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -748,8 +754,36 @@ fun AndroidAppPickerSheet(
     onSelectProcess: (Long?) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val consumeClick = remember { MutableInteractionSource() }
     val scrimClick = remember { MutableInteractionSource() }
+    val hideKeyboardAndClearFocus: () -> Unit = remember(focusManager, keyboardController) {
+        {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+        }
+    }
+    val dismissAndHide: () -> Unit = remember(hideKeyboardAndClearFocus, onDismiss) {
+        {
+            hideKeyboardAndClearFocus()
+            onDismiss()
+        }
+    }
+    val selectAndHide: (Long?) -> Unit = remember(hideKeyboardAndClearFocus, onSelectProcess) {
+        { upid ->
+            hideKeyboardAndClearFocus()
+            onSelectProcess(upid)
+        }
+    }
+
+    DisposableEffect(focusManager, keyboardController) {
+        onDispose {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+        }
+    }
+
     val androidAppCount = remember(processes) { processes.count { it.isAndroidApp } }
     val filtered = remember(processes, query, appsOnly) {
         val needle = query.trim().lowercase(Locale.US)
@@ -764,7 +798,7 @@ fun AndroidAppPickerSheet(
         }
     }
 
-    BackHandler(onBack = onDismiss)
+    BackHandler(onBack = dismissAndHide)
 
     Box(
         modifier = Modifier
@@ -773,7 +807,7 @@ fun AndroidAppPickerSheet(
             .clickable(
                 interactionSource = scrimClick,
                 indication = null,
-                onClick = onDismiss,
+                onClick = dismissAndHide,
             )
             .testTag("android_app_picker_sheet"),
         contentAlignment = Alignment.BottomCenter,
@@ -791,7 +825,7 @@ fun AndroidAppPickerSheet(
                 .clickable(
                     interactionSource = consumeClick,
                     indication = null,
-                    onClick = {},
+                    onClick = hideKeyboardAndClearFocus,
                 ),
         ) {
             Column(
@@ -809,7 +843,7 @@ fun AndroidAppPickerSheet(
                 ) {
                     Text("Select Target Android App", style = MaterialTheme.typography.titleLarge)
                     IconButton(
-                        onClick = onDismiss,
+                        onClick = dismissAndHide,
                         modifier = Modifier.testTag("close_app_picker_button"),
                     ) {
                         Icon(
@@ -825,6 +859,8 @@ fun AndroidAppPickerSheet(
                     placeholder = { Text("Search package, process, PID, UID…", maxLines = 1) },
                     leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { hideKeyboardAndClearFocus() }),
                     shape = FlatCardShape,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -871,7 +907,7 @@ fun AndroidAppPickerSheet(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 52.dp)
-                                .clickable { onSelectProcess(null) }
+                                .clickable { selectAndHide(null) }
                                 .testTag("picker_all_processes_row"),
                         ) {
                             Row(
@@ -946,7 +982,7 @@ fun AndroidAppPickerSheet(
                             ProcessPickerRow(
                                 proc = proc,
                                 isSelected = selectedUpid == proc.upid,
-                                onClick = { onSelectProcess(proc.upid) },
+                                onClick = { selectAndHide(proc.upid) },
                             )
                         }
                     }

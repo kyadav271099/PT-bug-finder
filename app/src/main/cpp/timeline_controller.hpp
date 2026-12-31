@@ -132,6 +132,7 @@ public:
     bool enqueue_pan(float dx_px, float dy_px) noexcept;
     bool enqueue_pinch_zoom(float focal_x_px, float scale_factor) noexcept;
     bool enqueue_fling(float velocity_x_px_s, float velocity_y_px_s) noexcept;
+    bool enqueue_area_select(int phase, float x_px, float y_px) noexcept;
     /// Called strictly on the render thread once per vsync tick to apply batched touch deltas.
     bool drain_pending_inputs() noexcept;
     [[nodiscard]] bool has_pending_input() const noexcept;
@@ -330,6 +331,14 @@ private:
     std::atomic<std::int64_t> pending_fling_vy_fp_{ 0 };
     std::atomic<bool> pending_has_zoom_{ false };
     std::atomic<bool> pending_has_fling_{ false };
+    std::atomic<std::int64_t> pending_area_start_x_fp_{ 0 };
+    std::atomic<std::int64_t> pending_area_start_y_fp_{ 0 };
+    std::atomic<std::int64_t> pending_area_move_x_fp_{ 0 };
+    std::atomic<std::int64_t> pending_area_move_y_fp_{ 0 };
+    std::atomic<bool> pending_area_has_start_{ false };
+    std::atomic<bool> pending_area_has_move_{ false };
+    std::atomic<bool> pending_area_finish_{ false };
+    std::atomic<bool> pending_area_clear_{ false };
     std::atomic<bool> pending_cancel_input_{ false };
     std::atomic<bool> input_dirty_{ false };
 

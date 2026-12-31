@@ -84,6 +84,9 @@ public:
     /// Names the calling Vulkan render thread for clean Perfetto/systrace profiling.
     static void name_current_render_thread() noexcept;
 
+    /// Verifies `PR_GET_NAME`, re-applies `ptbf-vk-render` if altered by driver init, and logs once.
+    static void verify_and_log_render_thread_name(const char* phase) noexcept;
+
     /// Seamless TIMELINE <-> FLAMEGRAPH switch keeping swapchain, pipelines, SSBOs, and font atlas intact.
     void on_render_mode_switched(std::int32_t mode) noexcept;
 
@@ -161,6 +164,7 @@ private:
     std::array<FrameResources, kMaxFramesInFlight> frames_{};
     std::uint32_t frame_index_ = 0;
     bool initialized_ = false;
+    bool render_thread_name_verified_ = false;
 
     mutable std::mutex upload_mutex_;
     std::array<std::vector<std::uint8_t>, 2> staging_buffers_{};

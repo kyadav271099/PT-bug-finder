@@ -12,6 +12,8 @@
 #include <cstring>
 #include <pthread.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 namespace ptbf::vk {
 
@@ -67,6 +69,9 @@ bool VkRenderer::init() {
         return false;
     }
     initialized_ = true;
+    render_thread_name_verified_ = false;
+    // Re-apply in case the GPU driver altered thread comm during vkCreateGraphicsPipelines.
+    name_current_render_thread();
     __android_log_print(
         ANDROID_LOG_INFO, kTag,
         "Vulkan renderer initialized (2-buffered SSBOs, <=3 draw calls/frame, 16ms timeouts)"
@@ -77,6 +82,24 @@ bool VkRenderer::init() {
 void VkRenderer::name_current_render_thread() noexcept {
     (void)::prctl(PR_SET_NAME, "ptbf-vk-render", 0, 0, 0);
     (void)::pthread_setname_np(::pthread_self(), "ptbf-vk-render");
+}
+
+void VkRenderer::verify_and_log_render_thread_name(const char* phase) noexcept {
+    char name_buf[32]{};
+    (void)::prctl(PR_GET_NAME, name_buf, 0, 0, 0);
+    if (std::strcmp(name_buf, "ptbf-vk-render") != 0) {
+        name_current_render_thread();
+        std::memset(name_buf, 0, sizeof(name_buf));
+        (void)::prctl(PR_GET_NAME, name_buf, 0, 0, 0);
+    }
+    const int tid = static_cast<int>(::syscall(SYS_gettid));
+    __android_log_print(
+        ANDROID_LOG_INFO, kTag,
+        "Render thread name='%s' tid=%d (%s)",
+        name_buf,
+        tid,
+        phase != nullptr ? phase : "init"
+    );
 }
 
 void VkRenderer::on_render_mode_switched(std::int32_t mode) noexcept {
@@ -986,6 +1009,10 @@ FrameRenderStatus VkRenderer::render_frame_ex(
     pi.swapchainCount = 1;
     pi.pSwapchains = &sc_handle;
     pi.pImageIndices = &image_index;
+    if (!render_thread_name_verified_) {
+        render_thread_name_verified_ = true;
+        verify_and_log_render_thread_name("vkQueuePresentKHR");
+    }
     const VkResult pr = vk.vkQueuePresentKHR(ctx_.graphics_queue(), &pi);
     if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
         ctx_.mark_swapchain_suboptimal(true);
@@ -1142,6 +1169,7 @@ void VkRenderer::shutdown() noexcept {
     if (atlas_memory_ != VK_NULL_HANDLE) { vk.vkFreeMemory(dev, atlas_memory_, nullptr); atlas_memory_ = VK_NULL_HANDLE; }
     if (cmd_pool_ != VK_NULL_HANDLE) { vk.vkDestroyCommandPool(dev, cmd_pool_, nullptr); cmd_pool_ = VK_NULL_HANDLE; }
     initialized_ = false;
+    render_thread_name_verified_ = false;
 }
 
 } // namespace ptbf::vk
