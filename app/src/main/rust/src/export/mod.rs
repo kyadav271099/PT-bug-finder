@@ -17,7 +17,7 @@ use crate::models::{AnalysisReport, EngineError, EngineResult, PivotRequest, Tra
 use crate::query::{compute_pivot, run_sql};
 
 pub const CLIPBOARD_MAX_BYTES: usize = 350_000;
-const ENRICHMENT_BUDGET_MS: u64 = 250;
+const ENRICHMENT_BUDGET_MS: u64 = 300;
 const MAX_ENRICHED_FINDINGS: usize = 25;
 const THREAD_STATE_LOOKBACK_NS: i64 = 2_000_000_000;
 pub const CLIPBOARD_TRUNCATION_FOOTER: &str =
@@ -593,7 +593,8 @@ fn render_csv(
                 "SELECT ts, dur, pid, layer_name, jank_label, present_type
                  FROM frame_timeline
                  WHERE is_expected = 0
-                   AND (is_jank = 1 OR jank_type > 1 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
+                   AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)
+                   AND (is_jank = 1 OR (jank_type & ~2049) != 0 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
                  ORDER BY dur DESC LIMIT 2000",
             )?;
             let mut rows = stmt.query([])?;
@@ -868,7 +869,7 @@ fn query_app_thread_track_ids(conn: &Connection, upid: i64) -> Vec<i64> {
         return ids;
     }
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT id FROM track WHERE upid = ?1 AND track_type = 'thread' LIMIT 64",
+        "SELECT id FROM track WHERE upid = ?1 AND track_type IN ('thread', 'async') LIMIT 256",
     ) {
         if let Ok(mut rows) = stmt.query(params![upid]) {
             while let Ok(Some(r)) = rows.next() {
@@ -1030,10 +1031,11 @@ fn write_app_executive_profile(
     let (total_frames, janky_frames, worst_frame_ns): (i64, i64, i64) = conn
         .query_row(
             "SELECT COUNT(*),
-                    SUM(CASE WHEN is_jank = 1 OR jank_type > 1 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN is_jank = 1 OR (jank_type & ~2049) != 0 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667 THEN 1 ELSE 0 END),
                     COALESCE(MAX(dur), 0)
              FROM frame_timeline
-             WHERE upid = ?1 AND is_expected = 0",
+             WHERE upid = ?1 AND is_expected = 0
+               AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)",
             params![upid],
             |r| {
                 Ok((
@@ -1052,7 +1054,9 @@ fn write_app_executive_profile(
     let mut top_janks: Vec<String> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT jank_label, COUNT(*) AS c FROM frame_timeline
-         WHERE upid = ?1 AND is_expected = 0 AND jank_label != '' AND jank_label != 'None'
+         WHERE upid = ?1 AND is_expected = 0
+           AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)
+           AND jank_label != '' AND jank_label != 'None' AND jank_label != 'NonAnimating'
          GROUP BY jank_label ORDER BY c DESC LIMIT 3",
     ) {
         if let Ok(mut rows) = stmt.query(params![upid]) {
@@ -1183,19 +1187,33 @@ fn write_app_executive_profile(
         sync_binder_max_ns as f64 / 1_000_000.0
     ));
 
-    // TOP 10 SLOWEST / MOST EXPENSIVE SLICES FOR THIS APP (indexed by track_id when available).
+    // TOP 10 SLOWEST / MOST EXPENSIVE SLICES FOR THIS APP (always emitted, never gated by remaining deadline).
     let mut hotspots: Vec<(String, i64, i64, f64, i64, String)> = Vec::new();
-    if Instant::now() < deadline {
-        let hotspot_sql = format!(
-            "SELECT s.name, COUNT(*) AS cnt, SUM(s.dur) AS tot, AVG(s.dur) AS avg_d, MAX(s.dur) AS max_d,
-                    COALESCE(MAX(NULLIF(t.name, '')), 'unknown')
-             FROM slice s
-             LEFT JOIN thread t ON t.utid = s.utid
-             WHERE {track_clause} AND COALESCE(s.is_incomplete, 0) = 0 AND s.dur > 0
-             GROUP BY s.name
-             ORDER BY tot DESC
-             LIMIT 10"
-        );
+    {
+        let hotspot_sql = if !app_track_ids.is_empty() {
+            format!(
+                "SELECT s.name, COUNT(*) AS cnt, SUM(s.dur) AS tot, AVG(s.dur) AS avg_d, MAX(s.dur) AS max_d,
+                        COALESCE(MAX(CASE WHEN t.is_main_thread = 1 THEN 'main' ELSE NULLIF(t.name, '') END), 'unknown')
+                 FROM slice s
+                 LEFT JOIN thread t ON t.utid = s.utid
+                 WHERE {track_clause} AND COALESCE(s.is_incomplete, 0) = 0 AND s.dur > 0
+                 GROUP BY s.name
+                 ORDER BY tot DESC
+                 LIMIT 10"
+            )
+        } else {
+            String::from(
+                "SELECT s.name, COUNT(*) AS cnt, SUM(s.dur) AS tot, AVG(s.dur) AS avg_d, MAX(s.dur) AS max_d,
+                        COALESCE(MAX(CASE WHEN t.is_main_thread = 1 THEN 'main' ELSE NULLIF(t.name, '') END), 'unknown')
+                 FROM slice s
+                 JOIN track tr ON tr.id = s.track_id
+                 LEFT JOIN thread t ON t.utid = s.utid
+                 WHERE tr.upid = ?1 AND COALESCE(s.is_incomplete, 0) = 0 AND s.dur > 0
+                 GROUP BY s.name
+                 ORDER BY tot DESC
+                 LIMIT 10",
+            )
+        };
         if let Ok(mut stmt) = conn.prepare(&hotspot_sql) {
             if let Ok(mut rows) = stmt.query(params![upid]) {
                 while let Ok(Some(r)) = rows.next() {
@@ -1277,11 +1295,11 @@ fn resolve_real_thread_info_cached(
 ) -> (String, bool) {
     if tid > 0 {
         if let Some((tname, is_main)) = thread_meta.get(&tid) {
-            if !tname.is_empty() && !tname.starts_with("tid_") {
-                return (tname.clone(), *is_main);
-            }
             if *is_main {
                 return (String::from("main"), true);
+            }
+            if !tname.is_empty() && !tname.starts_with("tid_") {
+                return (tname.clone(), false);
             }
             if !fallback_name.is_empty() && !fallback_name.starts_with("tid_") {
                 return (fallback_name.to_string(), false);
@@ -1409,7 +1427,7 @@ fn write_deep_finding(
         if let (Some(sid), Some(trid)) = (f.slice_id, slice_track_id) {
         let mut parents: Vec<String> = Vec::new();
         let mut cur_parent = slice_parent_id;
-        for _ in 0..6 {
+        for _ in 0..4 {
             let Some(pid_val) = cur_parent else { break };
             let pres = if scope_upid > 0 {
                 conn.query_row(
@@ -1589,7 +1607,7 @@ fn write_deep_finding(
             let mut arg_pairs: Vec<String> = Vec::new();
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT key, COALESCE(string_value, CAST(int_value AS TEXT), CAST(real_value AS TEXT), '')
-                 FROM args WHERE arg_set_id = ?1 LIMIT 12",
+                 FROM args WHERE arg_set_id = ?1 LIMIT 8",
             ) {
                 if let Ok(mut rows) = stmt.query(params![asid]) {
                     while let Ok(Some(r)) = rows.next() {
@@ -1615,7 +1633,8 @@ fn write_deep_finding(
         if let Ok(mut stmt) = conn.prepare(
             "SELECT ts, dur, jank_label FROM frame_timeline
              WHERE upid = ?1 AND upid > 0 AND is_expected = 0
-               AND (is_jank = 1 OR jank_type > 1 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
+               AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)
+               AND (is_jank = 1 OR (jank_type & ~2049) != 0 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
                AND ts >= ?2 AND ts <= ?3
              ORDER BY dur DESC LIMIT 4",
         ) {
@@ -1730,12 +1749,100 @@ fn write_deep_finding(
         }
     }
 
-    // Recurrence stats reused in O(1) from the executive-profile hotspot pass (ZERO extra full slice scans!).
-    if !slice_name.is_empty() {
-        if let Some(&(cnt, tot, avg_d, max_d)) = hotspot_map.get(&slice_name) {
-            if cnt > 1 {
+    // Recurrence stats: reuse hotspot_map when available, otherwise query exact app-scoped stats,
+    // and attach up to 3 worst timestamps (`+X.XXs`).
+    if !slice_name.is_empty() && within_budget && Instant::now() < deadline {
+        let track_scope = if !app_track_ids.is_empty() {
+            let joined = app_track_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            if scope_upid > 0 {
+                format!("s.track_id IN ({joined}) AND s.upid = ?1")
+            } else {
+                format!("s.track_id IN ({joined})")
+            }
+        } else if scope_upid > 0 {
+            String::from("s.upid = ?1")
+        } else {
+            String::from("1 = 1")
+        };
+
+        let stats_opt: Option<(i64, i64, f64, i64)> = hotspot_map.get(&slice_name).copied().or_else(|| {
+            if scope_upid > 0 {
+                let sql = format!(
+                    "SELECT COUNT(*), COALESCE(SUM(s.dur), 0), COALESCE(AVG(s.dur), 0), COALESCE(MAX(s.dur), 0)
+                     FROM slice s
+                     WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?2"
+                );
+                conn.query_row(&sql, params![scope_upid, slice_name], |r| {
+                    Ok((
+                        r.get::<_, i64>(0).unwrap_or(0),
+                        r.get::<_, i64>(1).unwrap_or(0),
+                        r.get::<_, f64>(2).unwrap_or(0.0),
+                        r.get::<_, i64>(3).unwrap_or(0),
+                    ))
+                })
+                .ok()
+            } else {
+                let sql = format!(
+                    "SELECT COUNT(*), COALESCE(SUM(s.dur), 0), COALESCE(AVG(s.dur), 0), COALESCE(MAX(s.dur), 0)
+                     FROM slice s
+                     WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?1"
+                );
+                conn.query_row(&sql, params![slice_name], |r| {
+                    Ok((
+                        r.get::<_, i64>(0).unwrap_or(0),
+                        r.get::<_, i64>(1).unwrap_or(0),
+                        r.get::<_, f64>(2).unwrap_or(0.0),
+                        r.get::<_, i64>(3).unwrap_or(0),
+                    ))
+                })
+                .ok()
+            }
+        });
+
+        if let Some((cnt, tot, avg_d, max_d)) = stats_opt {
+            if cnt > 0 {
+                let mut worst_hits: Vec<String> = Vec::new();
+                if Instant::now() < deadline {
+                    let worst_sql = if scope_upid > 0 {
+                        format!(
+                            "SELECT s.ts, s.dur FROM slice s
+                             WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?2 AND s.dur > 0
+                             ORDER BY s.dur DESC LIMIT 3"
+                        )
+                    } else {
+                        format!(
+                            "SELECT s.ts, s.dur FROM slice s
+                             WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?1 AND s.dur > 0
+                             ORDER BY s.dur DESC LIMIT 3"
+                        )
+                    };
+                    if let Ok(mut stmt) = conn.prepare(&worst_sql) {
+                        let qres = if scope_upid > 0 {
+                            stmt.query(params![scope_upid, slice_name])
+                        } else {
+                            stmt.query(params![slice_name])
+                        };
+                        if let Ok(mut rows) = qres {
+                            while let Ok(Some(r)) = rows.next() {
+                                if let (Ok(ts), Ok(d)) = (r.get::<_, i64>(0), r.get::<_, i64>(1)) {
+                                    let delta_s = ts.saturating_sub(base_ts).max(0) as f64 / 1_000_000_000.0;
+                                    worst_hits.push(format!("+{delta_s:.2}s ({:.1}ms)", d as f64 / 1_000_000.0));
+                                }
+                            }
+                        };
+                    }
+                }
+                let worst_suffix = if worst_hits.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | worst=[{}]", worst_hits.join(", "))
+                };
                 out.push_str(&format!(
-                    "   Recurrence: count={cnt} | total={:.2} ms | avg={:.2} ms | max={:.2} ms\n",
+                    "   Recurrence: count={cnt} | total={:.2} ms | avg={:.2} ms | max={:.2} ms{worst_suffix}\n",
                     tot as f64 / 1_000_000.0,
                     avg_d / 1_000_000.0,
                     max_d as f64 / 1_000_000.0,

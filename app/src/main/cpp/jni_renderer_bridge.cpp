@@ -39,6 +39,7 @@ constexpr const char* kRendTag = "PTBF_VKREND";
 constexpr std::uint32_t kHeaderFlagFlamegraphOnly = 1u;
 constexpr std::int64_t kResizeChurnIgnorePx = 2;
 constexpr std::uint32_t kMaxConsecutiveAcquireTimeouts = 3u;
+constexpr std::int64_t kVsyncWatchdogNs = 34'000'000LL;
 
 inline bool is_flamegraph_packet(const ptbf::proto::ViewportHeader& hdr) noexcept {
     return ((hdr.flags & kHeaderFlagFlamegraphOnly) != 0u) ||
@@ -79,8 +80,8 @@ jlong float_to_jlong_bits(float v) noexcept {
 
 /// Deterministic single-thread Vulkan engine hosting VkContext, VkRenderer, TimelineController,
 /// and AdpfArrManager. Uses event-driven AChoreographer + ALooper (0 FPS idle).
-/// Device, pipelines, descriptor sets, triple-buffered SSBOs, font atlas, and viewport data
-/// remain alive across surface detach/attach cycles (tab switches / SAF picker returns).
+/// Device, pipelines, descriptor sets, double-buffered SSBOs, font atlas, and viewport data
+/// remain alive across surface detach/attach and mode-switch cycles (tab switches / SAF picker returns).
 class RendererEngine {
 public:
     RendererEngine() : atlas_(ptbf::font::build_sdf_atlas()) {}
@@ -153,7 +154,9 @@ public:
     void detach_surface() {
         // Immediately stop vsync scheduling & swapchain acquires on hidden surfaces.
         surface_attached_.store(false, std::memory_order_release);
+        vsync_pending_.store(false, std::memory_order_release);
         vsync_fired_.store(false, std::memory_order_release);
+        vsync_post_time_ns_.store(0, std::memory_order_release);
         std::unique_lock<std::mutex> lock(state_mu_);
         if (pending_window_ != nullptr) {
             ANativeWindow_release(pending_window_);
@@ -171,7 +174,9 @@ public:
 
     void shutdown() {
         surface_attached_.store(false, std::memory_order_release);
+        vsync_pending_.store(false, std::memory_order_release);
         vsync_fired_.store(false, std::memory_order_release);
+        vsync_post_time_ns_.store(0, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(state_mu_);
             stop_requested_.store(true, std::memory_order_release);
@@ -205,6 +210,20 @@ public:
             request_render();
         }
         return ok;
+    }
+
+    void set_view_mode(std::int32_t mode) {
+        const bool changed = (controller_.view_mode() != mode);
+        controller_.set_view_mode(mode);
+        if (changed) {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            pending_mode_switch_.store(mode, std::memory_order_release);
+            consecutive_acquire_timeouts_ = 0u;
+            controller_.mark_dirty();
+            wake_locked();
+        } else {
+            request_render();
+        }
     }
 
     void request_render() {
@@ -320,12 +339,37 @@ private:
         wake_cv_.notify_one();
     }
 
+    void schedule_vsync_if_needed() noexcept {
+        if (!surface_attached_.load(std::memory_order_acquire) ||
+            !vk_ctx_.has_swapchain() ||
+            renderer_ == nullptr) {
+            return;
+        }
+        if (vsync_fired_.load(std::memory_order_acquire) ||
+            vsync_pending_.load(std::memory_order_acquire)) {
+            return;
+        }
+        vsync_pending_.store(true, std::memory_order_release);
+        vsync_post_time_ns_.store(now_monotonic_ns(), std::memory_order_release);
+        adpf_.request_vsync(&RendererEngine::vsync_callback, this);
+        if (!adpf_.is_vsync_pending()) {
+            // Choreographer unavailable fallback: allow one immediate frame instead of stalling.
+            vsync_pending_.store(false, std::memory_order_release);
+            vsync_post_time_ns_.store(0, std::memory_order_release);
+            vsync_fired_.store(true, std::memory_order_release);
+        }
+    }
+
     static void vsync_callback(std::int64_t frame_time_ns, std::int64_t deadline_ns, void* user_data) {
         (void)frame_time_ns;
         (void)deadline_ns;
         auto* self = static_cast<RendererEngine*>(user_data);
-        if (self != nullptr && self->surface_attached_.load(std::memory_order_acquire)) {
-            self->vsync_fired_.store(true, std::memory_order_release);
+        if (self != nullptr) {
+            self->vsync_pending_.store(false, std::memory_order_release);
+            self->vsync_post_time_ns_.store(0, std::memory_order_release);
+            if (self->surface_attached_.load(std::memory_order_acquire)) {
+                self->vsync_fired_.store(true, std::memory_order_release);
+            }
         }
     }
 
@@ -388,8 +432,11 @@ private:
                 consecutive_acquire_timeouts_ = 0u;
                 consecutive_suboptimal_recreates_ = 0u;
                 surface_attached_.store(true, std::memory_order_release);
+                vsync_pending_.store(false, std::memory_order_release);
+                vsync_fired_.store(false, std::memory_order_release);
+                vsync_post_time_ns_.store(0, std::memory_order_release);
                 adpf_.reset_frame_rate_cache();
-                adpf_.request_vsync(&RendererEngine::vsync_callback, this);
+                schedule_vsync_if_needed();
             } else {
                 surface_attached_.store(false, std::memory_order_release);
             }
@@ -414,13 +461,15 @@ private:
                     consecutive_acquire_timeouts_ = 0u;
                     consecutive_suboptimal_recreates_ = 0u;
                     if (surface_attached_.load(std::memory_order_acquire)) {
-                        adpf_.request_vsync(&RendererEngine::vsync_callback, this);
+                        schedule_vsync_if_needed();
                     }
                 }
             }
         } else if (op == SurfaceOp::Detach) {
             surface_attached_.store(false, std::memory_order_release);
+            vsync_pending_.store(false, std::memory_order_release);
             vsync_fired_.store(false, std::memory_order_release);
+            vsync_post_time_ns_.store(0, std::memory_order_release);
             last_frame_ns_ = 0;
             consecutive_acquire_timeouts_ = 0u;
             consecutive_suboptimal_recreates_ = 0u;
@@ -524,6 +573,7 @@ private:
     }
 
     void thread_main() {
+        ptbf::vk::VkRenderer::name_current_render_thread();
         ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
         render_looper_.store(looper, std::memory_order_release);
         start_ns_ = now_monotonic_ns();
@@ -535,34 +585,79 @@ private:
                 break;
             }
 
+            // Seamless Timeline <-> Flamegraph switch: clear only transient CPU draw lists,
+            // preserving swapchain, pipelines, SSBOs, and font atlas (zero stall).
+            const std::int32_t switched_mode = pending_mode_switch_.exchange(-1, std::memory_order_acq_rel);
+            if (switched_mode >= 0) {
+                geom_.rects.clear();
+                geom_.lines.clear();
+                geom_.glyphs.clear();
+                geom_.input_slice_count = 0u;
+                geom_.visible_slice_count = 0u;
+                geom_.coalesced_slice_count = 0u;
+                if (renderer_ != nullptr) {
+                    renderer_->on_render_mode_switched(switched_mode);
+                }
+                controller_.mark_dirty();
+            }
+
             const bool attached = surface_attached_.load(std::memory_order_acquire) &&
                                   vk_ctx_.has_swapchain() &&
                                   renderer_ != nullptr;
             if (attached) {
-                const bool need_draw = controller_.consume_dirty() || controller_.has_active_animation();
+                const bool need_draw = controller_.is_dirty() || controller_.has_active_animation();
                 if (need_draw) {
-                    const auto status = render_one_frame(now_monotonic_ns());
-                    if (status == ptbf::vk::FrameRenderStatus::TimedOut) {
-                        if (surface_attached_.load(std::memory_order_acquire) &&
-                            consecutive_acquire_timeouts_ < kMaxConsecutiveAcquireTimeouts) {
+                    // Anti-wedge guard only if a driver/display drops a Choreographer callback.
+                    if (vsync_pending_.load(std::memory_order_acquire) &&
+                        !vsync_fired_.load(std::memory_order_acquire)) {
+                        const std::int64_t posted_ns = vsync_post_time_ns_.load(std::memory_order_acquire);
+                        if (posted_ns > 0 && (now_monotonic_ns() - posted_ns) >= kVsyncWatchdogNs) {
+                            vsync_pending_.store(false, std::memory_order_release);
+                            vsync_post_time_ns_.store(0, std::memory_order_release);
+                            vsync_fired_.store(true, std::memory_order_release);
+                        }
+                    }
+
+                    // Strict 1-frame-per-vsync gate: never submit back-to-back mid-frame touches.
+                    if (vsync_fired_.exchange(false, std::memory_order_acq_rel)) {
+                        (void)controller_.consume_dirty();
+                        const auto status = render_one_frame(now_monotonic_ns());
+                        if (status == ptbf::vk::FrameRenderStatus::TimedOut) {
+                            if (surface_attached_.load(std::memory_order_acquire) &&
+                                consecutive_acquire_timeouts_ < kMaxConsecutiveAcquireTimeouts) {
+                                schedule_vsync_if_needed();
+                                ALooper_pollOnce(16, nullptr, nullptr, nullptr);
+                                continue;
+                            }
+                        } else if ((controller_.has_active_animation() || controller_.is_dirty()) &&
+                                   surface_attached_.load(std::memory_order_acquire)) {
+                            schedule_vsync_if_needed();
                             ALooper_pollOnce(16, nullptr, nullptr, nullptr);
                             continue;
+                        } else {
+                            // Animation settled and frame clean: cease vsync callbacks & drop ARR hint to 0 Hz.
+                            last_frame_ns_ = 0;
+                            if (active_window_ != nullptr) {
+                                adpf_.apply_frame_rate_hint(active_window_, 0.0f, false);
+                            }
                         }
-                    } else if (controller_.has_active_animation() &&
-                               surface_attached_.load(std::memory_order_acquire)) {
-                        vsync_fired_.store(false, std::memory_order_release);
-                        adpf_.request_vsync(&RendererEngine::vsync_callback, this);
+                    } else {
+                        schedule_vsync_if_needed();
                         ALooper_pollOnce(16, nullptr, nullptr, nullptr);
                         continue;
-                    } else {
-                        // Drop to idle 0 FPS ARR hint immediately once animation settles.
-                        last_frame_ns_ = 0;
-                        if (active_window_ != nullptr) {
-                            adpf_.apply_frame_rate_hint(active_window_, 0.0f, false);
-                        }
+                    }
+                } else {
+                    // Idle: discard any trailing vsync tick, stop requesting callbacks, and drop ARR to 0 Hz.
+                    vsync_fired_.store(false, std::memory_order_release);
+                    last_frame_ns_ = 0;
+                    if (active_window_ != nullptr) {
+                        adpf_.apply_frame_rate_hint(active_window_, 0.0f, false);
                     }
                 }
             } else {
+                vsync_pending_.store(false, std::memory_order_release);
+                vsync_fired_.store(false, std::memory_order_release);
+                vsync_post_time_ns_.store(0, std::memory_order_release);
                 last_frame_ns_ = 0;
             }
 
@@ -613,7 +708,10 @@ private:
     std::atomic<bool> thread_running_{ false };
     std::atomic<bool> stop_requested_{ false };
     std::atomic<bool> surface_attached_{ false };
+    std::atomic<bool> vsync_pending_{ false };
     std::atomic<bool> vsync_fired_{ false };
+    std::atomic<std::int64_t> vsync_post_time_ns_{ 0 };
+    std::atomic<std::int32_t> pending_mode_switch_{ -1 };
     std::thread render_thread_;
 
     std::string cache_dir_;
@@ -788,9 +886,7 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSetViewMod
     JNIEnv* /*env*/, jobject /*thiz*/, jint mode
 ) {
     try {
-        auto& eng = get_engine();
-        eng.controller().set_view_mode(static_cast<std::int32_t>(mode));
-        eng.request_render();
+        get_engine().set_view_mode(static_cast<std::int32_t>(mode));
     } catch (...) {
     }
 }

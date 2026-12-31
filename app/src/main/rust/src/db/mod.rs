@@ -9,14 +9,14 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection};
 
 use crate::models::{
-    clean_proto_str, extract_package_from_cmdline, extract_package_from_layer,
-    is_android_package_name, release_allocator_memory, AndroidLogRecord, ArgRecord,
-    BinderTxnRecord, CallstackSampleRecord, CounterRecord, EngineResult, FlowRecord,
-    FrameTimelineRecord, HeapGraphObjectRecord, HeapGraphReferenceRecord, PackageRecord,
-    ProcessOverviewItem, ProcessRecord, RuntimeMemoryBudget, SchedRecord, SliceRecord,
-    StringArena, ThreadRecord, ThreadStateRecord, TraceFormat, TraceSummary,
-    MAX_SLICE_LOOKBACK_CAP_NS, MIN_VALID_TRACE_TS_NS, THREAD_NAME_PRIO_MAIN_FALLBACK,
-    THREAD_NAME_PRIO_SCHED_SWITCH, THREAD_NAME_PRIO_TID_FALLBACK,
+    clean_proto_str, decode_jank_type_label, extract_package_from_cmdline,
+    extract_package_from_layer, is_android_package_name, is_non_animating_only, is_real_jank_type,
+    purge_allocator_pages, AndroidLogRecord, ArgRecord, BinderTxnRecord, CallstackSampleRecord,
+    CounterRecord, EngineResult, FlowRecord, FrameTimelineRecord, HeapGraphObjectRecord,
+    HeapGraphReferenceRecord, PackageRecord, ProcessOverviewItem, ProcessRecord,
+    RuntimeMemoryBudget, SchedRecord, SliceRecord, StringArena, ThreadRecord, ThreadStateRecord,
+    TraceFormat, TraceSummary, MAX_SLICE_LOOKBACK_CAP_NS, MIN_VALID_TRACE_TS_NS,
+    THREAD_NAME_PRIO_MAIN_FALLBACK, THREAD_NAME_PRIO_SCHED_SWITCH, THREAD_NAME_PRIO_TID_FALLBACK,
 };
 
 const BULK_TX_COMMIT_ROWS: usize = 50_000;
@@ -85,7 +85,7 @@ impl TraceDatabase {
         let _ = self
             .conn
             .execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);");
-        release_allocator_memory();
+        purge_allocator_pages();
     }
 
     pub fn begin_ingest(&mut self, budget: RuntimeMemoryBudget) -> EngineResult<IngestSink<'_>> {
@@ -146,6 +146,17 @@ impl TraceDatabase {
             rows_in_tx: 0,
             tx_open: true,
         })
+    }
+}
+
+/// Removes a SQLite database file along with any `-wal`, `-shm`, or `-journal` sidecars.
+pub fn remove_db_files(db_path: &Path) {
+    let _ = std::fs::remove_file(db_path);
+    let base = db_path.as_os_str();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut s = base.to_os_string();
+        s.push(suffix);
+        let _ = std::fs::remove_file(Path::new(&s));
     }
 }
 
@@ -1180,6 +1191,9 @@ impl<'a> IngestSink<'a> {
                     if let Some(t) = self.threads.get_mut((utid - 1) as usize) {
                         t.upid = upid;
                         t.is_main_thread = tid > 0 && tid == proc_pid;
+                        if t.is_main_thread {
+                            t.name = String::from("main");
+                        }
                     }
                     self.relinked_utid_upid.insert(utid, upid);
                     // Promote any unmapped thread tracks for this utid to its real process upid.
@@ -1208,14 +1222,18 @@ impl<'a> IngestSink<'a> {
             utid,
             tid,
             upid: upid.max(0),
-            name: if clean.is_empty() {
+            name: if is_main {
+                String::from("main")
+            } else if clean.is_empty() {
                 format!("tid_{tid}")
             } else {
                 clean.to_string()
             },
             is_main_thread: is_main,
         });
-        self.thread_name_prio.push(if clean.is_empty() {
+        self.thread_name_prio.push(if is_main {
+            THREAD_NAME_PRIO_MAIN_FALLBACK
+        } else if clean.is_empty() {
             THREAD_NAME_PRIO_TID_FALLBACK
         } else {
             THREAD_NAME_PRIO_SCHED_SWITCH
@@ -1225,6 +1243,7 @@ impl<'a> IngestSink<'a> {
 
     /// Updates a thread's name respecting explicit source priority:
     /// `TrackDescriptor (5) > ProcessTree (4) > sched_switch (3) > waking (2) > main (1) > tid_ (0)`.
+    /// Main threads (`tid == process.pid`) are always kept canonically named `"main"`.
     pub fn update_thread_name_prio(&mut self, utid: i64, name: &str, prio: u8) {
         let clean = clean_proto_str(name);
         if clean.is_empty() || utid <= 0 {
@@ -1234,6 +1253,15 @@ impl<'a> IngestSink<'a> {
         let Some(t) = self.threads.get_mut(idx) else {
             return;
         };
+        if t.is_main_thread {
+            t.name = String::from("main");
+            for tr in &mut self.tracks {
+                if tr.utid == Some(utid) && tr.track_type == "thread" {
+                    tr.name = String::from("main");
+                }
+            }
+            return;
+        }
         let cur_prio = self.thread_name_prio.get(idx).copied().unwrap_or(0);
         let cur_is_placeholder = t.name.is_empty() || t.name.starts_with("tid_");
         let new_is_placeholder = clean.starts_with("tid_");
@@ -1686,12 +1714,19 @@ impl<'a> IngestSink<'a> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
             for r in self.frames.drain(..) {
+                let non_animating_only = is_non_animating_only(r.jank_type);
                 let is_jank = !r.is_expected
-                    && (r.jank_type > 1
+                    && !non_animating_only
+                    && (is_real_jank_type(r.jank_type)
                         || r.present_type == "LATE"
                         || r.present_type == "DROPPED"
                         || !r.on_time_finish
                         || r.dur > 16_666_667);
+                let jank_label = if r.jank_type != 0 && r.jank_type != 1 {
+                    decode_jank_type_label(r.jank_type)
+                } else {
+                    r.jank_label
+                };
                 stmt.execute(params![
                     r.ts,
                     r.dur,
@@ -1704,7 +1739,7 @@ impl<'a> IngestSink<'a> {
                     if r.is_display_frame { 1 } else { 0 },
                     r.present_type,
                     r.jank_type,
-                    r.jank_label,
+                    jank_label,
                     if r.on_time_finish { 1 } else { 0 },
                     if r.gpu_composition { 1 } else { 0 },
                     if is_jank { 1 } else { 0 },
@@ -1861,34 +1896,52 @@ impl<'a> IngestSink<'a> {
                 resolved_apps += 1;
             }
         }
-        // Upgrade placeholder main-thread names (`tid_<pid>` / empty) to canonical `"main"`.
+        // Always display main threads (`tid == process.pid` / `is_main_thread == true`) as canonical `"main"`,
+        // never a truncated 15-byte kernel comm like `"tto.ptbugfinder"`.
         let mut renamed_threads: AHashMap<i64, String> = AHashMap::new();
+        let mut main_utids: AHashSet<i64> = AHashSet::new();
+        let proc_pids: AHashMap<i64, i32> = self
+            .processes
+            .iter()
+            .filter(|p| p.upid > 0 && p.pid > 0)
+            .map(|p| (p.upid, p.pid))
+            .collect();
         for (idx, t) in self.threads.iter_mut().enumerate() {
-            if t.is_main_thread && (t.name.is_empty() || t.name.starts_with("tid_")) {
+            if !t.is_main_thread && t.upid > 0 && t.tid > 0 {
+                if proc_pids.get(&t.upid) == Some(&t.tid) {
+                    t.is_main_thread = true;
+                }
+            }
+            if t.is_main_thread {
                 t.name = String::from("main");
                 if let Some(p) = self.thread_name_prio.get_mut(idx) {
                     if *p < THREAD_NAME_PRIO_MAIN_FALLBACK {
                         *p = THREAD_NAME_PRIO_MAIN_FALLBACK;
                     }
                 }
+                main_utids.insert(t.utid);
                 renamed_threads.insert(t.utid, t.name.clone());
             } else if !t.name.is_empty() && !t.name.starts_with("tid_") {
                 renamed_threads.insert(t.utid, t.name.clone());
             }
         }
         for tr in &mut self.tracks {
-            if tr.track_type == "thread"
-                && (tr.name.is_empty()
-                    || tr.name.starts_with("tid_")
-                    || tr.name.starts_with("Thread "))
-            {
+            if tr.track_type == "thread" {
                 if let Some(utid) = tr.utid {
-                    if let Some(real_name) = renamed_threads.get(&utid) {
-                        tr.name = real_name.clone();
+                    if main_utids.contains(&utid) {
+                        tr.name = String::from("main");
+                    } else if tr.name.is_empty()
+                        || tr.name.starts_with("tid_")
+                        || tr.name.starts_with("Thread ")
+                    {
+                        if let Some(real_name) = renamed_threads.get(&utid) {
+                            tr.name = real_name.clone();
+                        }
                     }
                 }
             }
         }
+        drop(main_utids);
         drop(renamed_threads);
         log::info!(
             "Resolved {} Android app packages across {} processes ({} packages_list entries, {} deduplicated tracks)",
@@ -2080,7 +2133,7 @@ impl<'a> IngestSink<'a> {
         self.sched_slice_ts_samples.clear();
         self.sched_slice_ts_samples.shrink_to_fit();
         let _ = self.db.conn.execute_batch("PRAGMA shrink_memory;");
-        release_allocator_memory();
+        purge_allocator_pages();
 
         // Build lean covering B-Tree indexes ONCE at end of ingest (zero R-Tree overhead!).
         create_secondary_indexes(&self.db.conn)?;
@@ -2187,7 +2240,7 @@ impl<'a> IngestSink<'a> {
              PRAGMA optimize;
              PRAGMA shrink_memory;",
         )?;
-        release_allocator_memory();
+        purge_allocator_pages();
         let _ = self
             .db
             .conn

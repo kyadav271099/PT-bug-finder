@@ -10,6 +10,7 @@
 #include <android/log.h>
 #include <algorithm>
 #include <cstring>
+#include <pthread.h>
 
 namespace ptbf::vk {
 
@@ -67,9 +68,21 @@ bool VkRenderer::init() {
     initialized_ = true;
     __android_log_print(
         ANDROID_LOG_INFO, kTag,
-        "Vulkan renderer initialized (3-buffered SSBOs, <=3 draw calls/frame, 33ms timeouts)"
+        "Vulkan renderer initialized (2-buffered SSBOs, <=3 draw calls/frame, 16ms timeouts)"
     );
     return true;
+}
+
+void VkRenderer::name_current_render_thread() noexcept {
+    (void)::pthread_setname_np(::pthread_self(), "ptbf-vk-render");
+}
+
+void VkRenderer::on_render_mode_switched(std::int32_t mode) noexcept {
+    __android_log_print(
+        ANDROID_LOG_INFO, kTag,
+        "Seamless render mode switch -> %s (0 swapchain/pipeline/SSBO teardown)",
+        mode == 1 ? "FLAMEGRAPH" : "TIMELINE"
+    );
 }
 
 bool VkRenderer::rebuild_pipelines() {
@@ -465,7 +478,10 @@ bool VkRenderer::create_frame_resources() {
         return false;
     }
 
-    VkDescriptorSetLayout layouts[kMaxFramesInFlight]{ desc_layout_, desc_layout_, desc_layout_ };
+    VkDescriptorSetLayout layouts[kMaxFramesInFlight]{};
+    for (std::uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
+        layouts[i] = desc_layout_;
+    }
     VkDescriptorSetAllocateInfo dsai{};
     dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dsai.descriptorPool = desc_pool_;
@@ -755,7 +771,7 @@ FrameRenderStatus VkRenderer::render_frame_ex(
     VkDevice dev = ctx_.device();
     auto& fr = frames_[frame_index_];
 
-    // Non-wedging 33 ms per-frame fence wait before touching command buffer or SSBOs.
+    // Non-blocking 16 ms per-frame fence wait before touching command buffer or SSBOs.
     if (fr.fence_submitted) {
         const VkResult wait_res = vk.vkWaitForFences(dev, 1, &fr.in_flight, VK_TRUE, kFenceTimeoutNs);
         if (wait_res == VK_TIMEOUT || wait_res == VK_NOT_READY) {
@@ -782,7 +798,7 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         fr.query_written = false;
     }
 
-    // Short 33 ms timeout prevents dequeueBuffer backpressure from wedging the render thread.
+    // Short 16 ms timeout prevents dequeueBuffer backpressure from wedging the render thread.
     std::uint32_t image_index = 0;
     const VkResult acq = vk.vkAcquireNextImageKHR(
         dev, ctx_.swapchain(), kAcquireTimeoutNs, fr.image_available, VK_NULL_HANDLE, &image_index

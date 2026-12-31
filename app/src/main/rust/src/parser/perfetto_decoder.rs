@@ -10,12 +10,12 @@ use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 
 use crate::db::IngestSink;
 use crate::models::{
-    clean_proto_str, AndroidLogRecord, ArgRecord, BinderTxnRecord, CallstackSampleRecord,
-    CounterRecord, EngineError, EngineResult, FlowRecord, FrameTimelineRecord,
-    HeapGraphObjectRecord, HeapGraphReferenceRecord, PackageRecord, ParseProgress, SchedRecord,
-    SliceRecord, ThreadStateKind, ThreadStateRecord, MIN_VALID_TRACE_TS_NS,
-    THREAD_NAME_PRIO_PROC_TREE, THREAD_NAME_PRIO_SCHED_SWITCH, THREAD_NAME_PRIO_TRACK_DESC,
-    THREAD_NAME_PRIO_WAKING,
+    clean_proto_str, decode_jank_type_label, is_non_animating_only, is_real_jank_type,
+    AndroidLogRecord, ArgRecord, BinderTxnRecord, CallstackSampleRecord, CounterRecord,
+    EngineError, EngineResult, FlowRecord, FrameTimelineRecord, HeapGraphObjectRecord,
+    HeapGraphReferenceRecord, PackageRecord, ParseProgress, SchedRecord, SliceRecord,
+    ThreadStateKind, ThreadStateRecord, MIN_VALID_TRACE_TS_NS, THREAD_NAME_PRIO_PROC_TREE,
+    THREAD_NAME_PRIO_SCHED_SWITCH, THREAD_NAME_PRIO_TRACK_DESC, THREAD_NAME_PRIO_WAKING,
 };
 use crate::parser::proto_wire::{
     decode_packed_i32s, decode_packed_i64s, decode_packed_u32s, decode_packed_varints, ProtoReader,
@@ -23,9 +23,10 @@ use crate::parser::proto_wire::{
 };
 
 const MAX_COMPRESSED_DEPTH: u8 = 4;
-const MAX_PENDING_SLICE_EVENTS: usize = 800_000;
-const MAX_PENDING_ASYNC_EVENTS: usize = 200_000;
-const MAX_PENDING_SCHED_EVENTS: usize = 800_000;
+const MAX_PENDING_SLICE_EVENTS: usize = 250_000;
+const MAX_PENDING_ASYNC_EVENTS: usize = 125_000;
+const MAX_PENDING_SCHED_EVENTS: usize = 250_000;
+const STAGING_SHRINK_CAP: usize = 32_768;
 const REORDER_OVERLAP_NS: i64 = 5_000_000_000;
 const MAX_INTERMEDIATE_SPAN_NS: i64 = 86_400_000_000_000;
 
@@ -1962,7 +1963,6 @@ impl PerfettoDecoder {
                     let is_display = field.number == 1 || field.number == 2;
                     let mut fr = field.reader();
                     let mut cookie = 0i64;
-                    let mut token = 0i64;
                     let mut pid = 0i32;
                     let mut layer = String::new();
                     let mut display_token = 0i64;
@@ -1978,10 +1978,7 @@ impl PerfettoDecoder {
                             //   present_type=4, on_time_finish=5, gpu_composition=6, jank_type=7
                             match ff.number {
                                 1 => cookie = ff.as_i64(),
-                                2 => {
-                                    token = ff.as_i64();
-                                    display_token = token;
-                                }
+                                2 => display_token = ff.as_i64(),
                                 3 => pid = ff.as_i32(),
                                 4 if !is_expected => present_type = ff.as_i32(),
                                 5 if !is_expected => on_time_finish = ff.as_bool(),
@@ -1997,10 +1994,7 @@ impl PerfettoDecoder {
                             //   present_type=6, on_time_finish=7, gpu_composition=8, jank_type=9
                             match ff.number {
                                 1 => cookie = ff.as_i64(),
-                                2 => {
-                                    token = ff.as_i64();
-                                    surface_token = token;
-                                }
+                                2 => surface_token = ff.as_i64(),
                                 3 => display_token = ff.as_i64(),
                                 4 => pid = ff.as_i32(),
                                 5 => layer = ff.as_str().to_string(),
@@ -2049,14 +2043,16 @@ impl PerfettoDecoder {
                             None
                         };
                         let dur = (ts_ns - ev.ts).max(0);
+                        let non_animating_only = is_non_animating_only(ev.jank_type);
                         let is_jank = !ev.is_expected
-                            && (ev.jank_type > 1
+                            && !non_animating_only
+                            && (is_real_jank_type(ev.jank_type)
                                 || ev.present_type == "LATE"
                                 || ev.present_type == "DROPPED"
                                 || !ev.on_time_finish
                                 || dur > 16_666_667);
-                        let jank_label = if ev.jank_type > 1 {
-                            jank_type_label(ev.jank_type)
+                        let jank_label = if ev.jank_type != 0 && ev.jank_type != 1 {
+                            decode_jank_type_label(ev.jank_type)
                         } else if is_jank {
                             if ev.present_type == "DROPPED" {
                                 String::from("DroppedFrame")
@@ -2068,7 +2064,7 @@ impl PerfettoDecoder {
                                 String::from("SlowFrame")
                             }
                         } else {
-                            jank_type_label(ev.jank_type)
+                            decode_jank_type_label(ev.jank_type)
                         };
                         sink.push_frame(FrameTimelineRecord {
                             ts: ev.ts,
@@ -2382,6 +2378,11 @@ impl PerfettoDecoder {
             if cutoff > MIN_VALID_TRACE_TS_NS {
                 self.replay_slice_events(Some(cutoff), MAX_INTERMEDIATE_SPAN_NS, sink)?;
             }
+            // If a dense burst kept all events within REORDER_OVERLAP_NS, drain immediately so RSS stays capped.
+            if self.pending_slice_events.len() >= MAX_PENDING_SLICE_EVENTS {
+                self.replay_slice_events(None, MAX_INTERMEDIATE_SPAN_NS, sink)?;
+            }
+            sink.flush_all()?;
         }
         Ok(())
     }
@@ -2400,6 +2401,10 @@ impl PerfettoDecoder {
             if cutoff > MIN_VALID_TRACE_TS_NS {
                 self.replay_async_events(Some(cutoff), MAX_INTERMEDIATE_SPAN_NS, sink)?;
             }
+            if self.pending_async_events.len() >= MAX_PENDING_ASYNC_EVENTS {
+                self.replay_async_events(None, MAX_INTERMEDIATE_SPAN_NS, sink)?;
+            }
+            sink.flush_all()?;
         }
         Ok(())
     }
@@ -2418,6 +2423,10 @@ impl PerfettoDecoder {
             if cutoff > MIN_VALID_TRACE_TS_NS {
                 self.replay_sched_events(Some(cutoff), MAX_INTERMEDIATE_SPAN_NS, sink)?;
             }
+            if self.pending_sched_events.len() >= MAX_PENDING_SCHED_EVENTS {
+                self.replay_sched_events(None, MAX_INTERMEDIATE_SPAN_NS, sink)?;
+            }
+            sink.flush_all()?;
         }
         Ok(())
     }
@@ -2531,6 +2540,10 @@ impl PerfettoDecoder {
                 }
             }
         }
+        events.clear();
+        events.shrink_to(STAGING_SHRINK_CAP);
+        drop(events);
+        deferred.shrink_to(STAGING_SHRINK_CAP);
         self.pending_slice_events = deferred;
         Ok(())
     }
@@ -2592,6 +2605,10 @@ impl PerfettoDecoder {
                 })?;
             }
         }
+        events.clear();
+        events.shrink_to(STAGING_SHRINK_CAP);
+        drop(events);
+        deferred.shrink_to(STAGING_SHRINK_CAP);
         self.pending_async_events = deferred;
         Ok(())
     }
@@ -2745,6 +2762,10 @@ impl PerfettoDecoder {
                 }
             }
         }
+        events.clear();
+        events.shrink_to(STAGING_SHRINK_CAP);
+        drop(events);
+        deferred.shrink_to(STAGING_SHRINK_CAP);
         self.pending_sched_events = deferred;
         Ok(())
     }
@@ -2870,49 +2891,6 @@ fn present_type_label(code: i32) -> &'static str {
         4 => "DROPPED",
         5 => "UNKNOWN",
         _ => "UNSPECIFIED",
-    }
-}
-
-fn jank_type_label(mask: i32) -> String {
-    if mask == 0 {
-        return String::from("Unspecified");
-    }
-    if mask == 1 {
-        return String::from("None");
-    }
-    let bits = mask & !1;
-    let mut flags = Vec::new();
-    if (bits & 2) != 0 {
-        flags.push("SfScheduling");
-    }
-    if (bits & 4) != 0 {
-        flags.push("PredictionError");
-    }
-    if (bits & 8) != 0 {
-        flags.push("DisplayHAL");
-    }
-    if (bits & 16) != 0 {
-        flags.push("SfCpuDeadlineMissed");
-    }
-    if (bits & 32) != 0 {
-        flags.push("SfGpuDeadlineMissed");
-    }
-    if (bits & 64) != 0 {
-        flags.push("AppDeadlineMissed");
-    }
-    if (bits & 128) != 0 {
-        flags.push("BufferStuffing");
-    }
-    if (bits & 256) != 0 {
-        flags.push("UnknownJank");
-    }
-    if (bits & 512) != 0 {
-        flags.push("SfStuffing");
-    }
-    if flags.is_empty() {
-        format!("Jank(0x{mask:x})")
-    } else {
-        flags.join("|")
     }
 }
 

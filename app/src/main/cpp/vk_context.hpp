@@ -12,7 +12,7 @@
 namespace ptbf::vk {
 
 /// Manages Vulkan Instance, Physical/Logical Device, Surface, Swapchain (honoring
-/// `currentTransform` preTransform, `VK_PRESENT_MODE_FIFO_KHR`, and `minImageCount >= 3`),
+/// `currentTransform` preTransform, `VK_PRESENT_MODE_FIFO_KHR`, and preferred 3 swapchain images),
 /// persistent VkPipelineCache, dynamic rendering vs VkRenderPass fallback,
 /// VK_EXT_host_image_copy / Vulkan 1.4 Host Image Copy, and GPU timestamp query pool.
 /// Device and pipeline cache stay warm across surface detach/re-attach cycles.

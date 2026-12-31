@@ -169,6 +169,7 @@ public:
     [[nodiscard]] std::uint32_t track_count() const noexcept;
     [[nodiscard]] std::uint32_t slice_count() const noexcept;
     [[nodiscard]] std::uint32_t flame_count() const noexcept;
+    [[nodiscard]] bool is_dirty() const noexcept;
     [[nodiscard]] bool consume_dirty() noexcept;
     void mark_dirty() noexcept;
 

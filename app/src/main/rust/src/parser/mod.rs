@@ -446,7 +446,7 @@ fn ingest_file(
         packets_lost,
     )?;
     crate::viewport_bridge::clear_track_order_cache();
-    crate::models::release_allocator_memory();
+    crate::models::purge_allocator_pages();
 
     let bytes_read = progress.bytes_read.load(Ordering::Relaxed);
     progress
@@ -977,7 +977,7 @@ fn try_stream_perfetto_mmap(
     };
     drop(decoder);
     sink.flush_all()?;
-    crate::models::release_allocator_memory();
+    crate::models::purge_allocator_pages();
     if resync_bytes > 0 || malformed_skipped > 0 {
         log::warn!(
             "mmap ingestion recovered from {malformed_skipped} malformed packets / {resync_bytes} resync bytes"
@@ -1052,7 +1052,11 @@ fn stream_perfetto_reader(
         }
     }
 
+    staging.clear();
+    staging.shrink_to(0);
     drop(staging);
+    carry.clear();
+    carry.shrink_to(0);
     drop(carry);
     decoder.finish(sink)?;
     let stats = StreamStats {
@@ -1063,7 +1067,7 @@ fn stream_perfetto_reader(
     };
     drop(decoder);
     sink.flush_all()?;
-    crate::models::release_allocator_memory();
+    crate::models::purge_allocator_pages();
     if resync_bytes > 0 || malformed_skipped > 0 {
         log::warn!(
             "stream ingestion recovered from {malformed_skipped} malformed packets / {resync_bytes} resync bytes"

@@ -535,7 +535,10 @@ bool TimelineController::on_scroll(float dx_px, float dy_px) noexcept {
     focusing_ = false;
     if (!is_flamegraph_active_locked()) {
         const float chart_w = std::max(1.0f, viewport_w_ - header_w_);
-        const std::int64_t span = std::max<std::int64_t>(kMinZoomSpanNs, view_end_ns_ - view_start_ns_);
+        const std::int64_t trace_span = has_timeline_bounds_
+            ? std::max<std::int64_t>(kMinZoomSpanNs, trace_end_ns_ - trace_start_ns_)
+            : std::max<std::int64_t>(kMinZoomSpanNs, view_end_ns_ - view_start_ns_);
+        const std::int64_t span = std::clamp(view_end_ns_ - view_start_ns_, kMinZoomSpanNs, trace_span);
         const auto dt_ns = static_cast<std::int64_t>((static_cast<double>(dx_px) / static_cast<double>(chart_w)) * static_cast<double>(span));
         const std::int64_t max_start = std::max(trace_start_ns_, trace_end_ns_ - span);
         view_start_ns_ = std::clamp(view_start_ns_ + dt_ns, trace_start_ns_, max_start);
@@ -705,7 +708,10 @@ bool TimelineController::step_physics(float dt_sec) noexcept {
         const std::int64_t prev_start = view_start_ns_;
         if (!is_flamegraph_active_locked()) {
             const float chart_w = std::max(1.0f, viewport_w_ - header_w_);
-            const std::int64_t span = std::max<std::int64_t>(kMinZoomSpanNs, view_end_ns_ - view_start_ns_);
+            const std::int64_t trace_span = has_timeline_bounds_
+                ? std::max<std::int64_t>(kMinZoomSpanNs, trace_end_ns_ - trace_start_ns_)
+                : std::max<std::int64_t>(kMinZoomSpanNs, view_end_ns_ - view_start_ns_);
+            const std::int64_t span = std::clamp(view_end_ns_ - view_start_ns_, kMinZoomSpanNs, trace_span);
             const auto dt_ns = static_cast<std::int64_t>((static_cast<double>(-vel_x_px_s_ * dt) / static_cast<double>(chart_w)) * static_cast<double>(span));
             const std::int64_t max_start = std::max(trace_start_ns_, trace_end_ns_ - span);
             view_start_ns_ = std::clamp(view_start_ns_ + dt_ns, trace_start_ns_, max_start);
@@ -790,8 +796,19 @@ void TimelineController::focus_range(std::int64_t ts_start_ns, std::int64_t ts_e
     focus_progress_ = 0.0f;
     focus_from_start_ = view_start_ns_;
     focus_from_end_ = view_end_ns_;
-    focus_to_start_ = std::max(trace_start_ns_, ts_start_ns);
-    focus_to_end_ = std::min(trace_end_ns_, std::max(focus_to_start_ + kMinZoomSpanNs, ts_end_ns));
+    const std::int64_t trace_span = std::max(kMinZoomSpanNs, trace_end_ns_ - trace_start_ns_);
+    const std::int64_t req_span = std::clamp(ts_end_ns - ts_start_ns, kMinZoomSpanNs, trace_span);
+    std::int64_t target_start = ts_start_ns;
+    std::int64_t target_end = target_start + req_span;
+    if (target_start < trace_start_ns_) {
+        target_start = trace_start_ns_;
+        target_end = std::min(trace_end_ns_, target_start + req_span);
+    } else if (target_end > trace_end_ns_) {
+        target_end = trace_end_ns_;
+        target_start = std::max(trace_start_ns_, target_end - req_span);
+    }
+    focus_to_start_ = target_start;
+    focus_to_end_ = std::max(target_start + kMinZoomSpanNs, target_end);
     focus_from_y_ = scroll_y_;
     focus_to_y_ = scroll_y_;
     if (track_id >= 0) {
@@ -1539,6 +1556,7 @@ std::int32_t TimelineController::view_mode() const noexcept { std::lock_guard<st
 std::uint32_t TimelineController::track_count() const noexcept { std::lock_guard<std::mutex> lock(mutex_); return view_.valid() ? view_.header.track_count : 0u; }
 std::uint32_t TimelineController::slice_count() const noexcept { std::lock_guard<std::mutex> lock(mutex_); return view_.valid() ? view_.header.slice_count : 0u; }
 std::uint32_t TimelineController::flame_count() const noexcept { std::lock_guard<std::mutex> lock(mutex_); return view_.valid() ? view_.header.flame_count : 0u; }
+bool TimelineController::is_dirty() const noexcept { std::lock_guard<std::mutex> lock(mutex_); return dirty_; }
 bool TimelineController::consume_dirty() noexcept { std::lock_guard<std::mutex> lock(mutex_); const bool d = dirty_; dirty_ = false; return d; }
 void TimelineController::mark_dirty() noexcept { std::lock_guard<std::mutex> lock(mutex_); dirty_ = true; }
 

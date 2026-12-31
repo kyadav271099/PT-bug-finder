@@ -68,6 +68,7 @@ public:
     [[nodiscard]] bool has_arr_simple() const noexcept { return fn_set_frame_rate_ != nullptr; }
     [[nodiscard]] bool has_work_duration() const noexcept { return fn_report_work_duration2_ != nullptr; }
     [[nodiscard]] bool has_thermal() const noexcept { return thermal_manager_ != nullptr; }
+    [[nodiscard]] bool is_vsync_pending() const noexcept { return vsync_pending_; }
 
     // Internal trampoline entry points used by static C callbacks.
     void dispatch_vsync(std::int64_t frame_time_ns, std::int64_t deadline_ns) noexcept;

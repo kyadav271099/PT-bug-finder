@@ -13,9 +13,9 @@
 
 namespace ptbf::vk {
 
-inline constexpr std::uint32_t kMaxFramesInFlight = 3u;
-inline constexpr std::uint64_t kAcquireTimeoutNs = 33'000'000ULL; // 33 ms non-wedging acquire timeout
-inline constexpr std::uint64_t kFenceTimeoutNs = 33'000'000ULL;   // 33 ms non-wedging fence timeout
+inline constexpr std::uint32_t kMaxFramesInFlight = 2u;
+inline constexpr std::uint64_t kAcquireTimeoutNs = 16'000'000ULL; // 16 ms non-blocking acquire timeout
+inline constexpr std::uint64_t kFenceTimeoutNs = 16'000'000ULL;   // 16 ms non-blocking fence timeout
 
 struct PushConstants {
     float viewport_w;
@@ -58,9 +58,9 @@ struct FrameResources {
 };
 
 /// Pure Vulkan instanced timeline & flamegraph renderer (<= 3 draw calls/frame).
-/// Pipelines, descriptor pools/sets, triple-buffered persistently mapped SSBOs, and the
-/// embedded SDF glyph atlas stay alive across surface detach/re-attach cycles and are
-/// destroyed strictly during `shutdown()` (app exit / `nativeDestroy`).
+/// Pipelines, descriptor pools/sets, double-buffered persistently mapped SSBOs, and the
+/// embedded SDF glyph atlas stay alive across surface detach/re-attach and mode-switch cycles
+/// and are destroyed strictly during `shutdown()` (app exit / `nativeDestroy`).
 class VkRenderer {
 public:
     VkRenderer(VkContext& ctx, const font::AtlasData& atlas);
@@ -81,9 +81,16 @@ public:
     [[nodiscard]] VkFormat pipeline_format() const noexcept { return pipeline_format_; }
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
 
-    /// Uploads geometry and submits one frame using strict 33 ms fence/acquire timeouts.
-    /// Callers MUST gate submissions behind `controller.consume_dirty() || has_active_animation()`
-    /// so idle surfaces submit zero back-to-back frames.
+    /// Names the calling Vulkan render thread for clean Perfetto/systrace profiling.
+    static void name_current_render_thread() noexcept;
+
+    /// Seamless TIMELINE <-> FLAMEGRAPH switch keeping swapchain, pipelines, SSBOs, and font atlas intact.
+    void on_render_mode_switched(std::int32_t mode) noexcept;
+
+    /// Uploads geometry and submits one frame using strict 16 ms fence/acquire timeouts.
+    /// Callers MUST gate submissions on AChoreographer vsync ticks and
+    /// `controller.is_dirty() || has_active_animation()` so at most one frame per vsync
+    /// is presented and idle surfaces submit zero frames.
     FrameRenderStatus render_frame_ex(
         const timeline::FrameGeometry& geom,
         float time_sec,

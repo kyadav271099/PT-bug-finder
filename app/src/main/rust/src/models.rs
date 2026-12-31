@@ -84,6 +84,96 @@ pub fn release_allocator_memory() {
     }
 }
 
+/// Convenience alias for `release_allocator_memory()` used when closing traces or flushing staging buffers.
+#[inline]
+pub fn purge_allocator_pages() {
+    release_allocator_memory();
+}
+
+/// Perfetto Android 14–17 `FrameTimelineEvent.JankType` bit flags.
+pub const JANK_TYPE_NONE: i32 = 0x0001;
+pub const JANK_TYPE_SF_SCHEDULING: i32 = 0x0002;
+pub const JANK_TYPE_PREDICTION_ERROR: i32 = 0x0004;
+pub const JANK_TYPE_DISPLAY_HAL: i32 = 0x0008;
+pub const JANK_TYPE_SF_CPU_DEADLINE_MISSED: i32 = 0x0010;
+pub const JANK_TYPE_SF_GPU_DEADLINE_MISSED: i32 = 0x0020;
+pub const JANK_TYPE_APP_DEADLINE_MISSED: i32 = 0x0040;
+pub const JANK_TYPE_BUFFER_STUFFING: i32 = 0x0080;
+pub const JANK_TYPE_UNKNOWN_JANK: i32 = 0x0100;
+pub const JANK_TYPE_SF_STUFFING: i32 = 0x0200;
+pub const JANK_TYPE_FRAME_DROPPED: i32 = 0x0400;
+pub const JANK_TYPE_NON_ANIMATING: i32 = 0x0800;
+pub const JANK_TYPE_APP_RESYNCED: i32 = 0x1000;
+/// Bitmask covering `None (0x0001)` and `NonAnimating (0x0800)`.
+pub const JANK_TYPE_NON_ANIMATING_OR_NONE_MASK: i32 = JANK_TYPE_NONE | JANK_TYPE_NON_ANIMATING;
+
+/// Returns true when `mask` contains `NonAnimating` (`0x0800`) and no real jank bits (`(mask & !0x0801) == 0`).
+#[inline]
+pub fn is_non_animating_only(mask: i32) -> bool {
+    mask == JANK_TYPE_NON_ANIMATING
+        || ((mask & JANK_TYPE_NON_ANIMATING) != 0
+            && (mask & !JANK_TYPE_NON_ANIMATING_OR_NONE_MASK) == 0)
+}
+
+/// Returns true when `mask` sets at least one real jank flag outside `None | NonAnimating` (`0x0801`).
+#[inline]
+pub fn is_real_jank_type(mask: i32) -> bool {
+    (mask & !JANK_TYPE_NON_ANIMATING_OR_NONE_MASK) != 0
+}
+
+/// Decodes a Perfetto Android 14–17 `JankType` bitmask into a canonical `|`-joined label string.
+pub fn decode_jank_type_label(mask: i32) -> String {
+    if mask == 0 {
+        return String::from("Unspecified");
+    }
+    if mask == JANK_TYPE_NONE {
+        return String::from("None");
+    }
+    let bits = mask & !JANK_TYPE_NONE;
+    let mut flags = Vec::with_capacity(4);
+    if (bits & JANK_TYPE_SF_SCHEDULING) != 0 {
+        flags.push("SfScheduling");
+    }
+    if (bits & JANK_TYPE_PREDICTION_ERROR) != 0 {
+        flags.push("PredictionError");
+    }
+    if (bits & JANK_TYPE_DISPLAY_HAL) != 0 {
+        flags.push("DisplayHal");
+    }
+    if (bits & JANK_TYPE_SF_CPU_DEADLINE_MISSED) != 0 {
+        flags.push("SfCpuDeadlineMissed");
+    }
+    if (bits & JANK_TYPE_SF_GPU_DEADLINE_MISSED) != 0 {
+        flags.push("SfGpuDeadlineMissed");
+    }
+    if (bits & JANK_TYPE_APP_DEADLINE_MISSED) != 0 {
+        flags.push("AppDeadlineMissed");
+    }
+    if (bits & JANK_TYPE_BUFFER_STUFFING) != 0 {
+        flags.push("BufferStuffing");
+    }
+    if (bits & JANK_TYPE_UNKNOWN_JANK) != 0 {
+        flags.push("UnknownJank");
+    }
+    if (bits & JANK_TYPE_SF_STUFFING) != 0 {
+        flags.push("SfStuffing");
+    }
+    if (bits & JANK_TYPE_APP_RESYNCED) != 0 {
+        flags.push("AppResynced");
+    }
+    if (bits & JANK_TYPE_FRAME_DROPPED) != 0 {
+        flags.push("FrameDropped");
+    }
+    if (bits & JANK_TYPE_NON_ANIMATING) != 0 {
+        flags.push("NonAnimating");
+    }
+    if flags.is_empty() {
+        format!("Jank(0x{mask:x})")
+    } else {
+        flags.join("|")
+    }
+}
+
 /// Initializes a single bounded global Rayon thread pool using POSIX `sysconf(_SC_NPROCESSORS_ONLN)`
 /// (clamped to `[2, 4]`) so Android 17 never hits `/sys/fs/cgroup` SELinux denials via `available_parallelism()`.
 pub fn init_rayon_pool() {

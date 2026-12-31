@@ -495,15 +495,10 @@ bool VkContext::create_swapchain_internal(
         return false;
     }
 
-    // Triple-buffering (capped at min(4, maxImageCount)) prevents SurfaceFlinger dequeueBuffer stalls.
-    std::uint32_t img_count = std::max(3u, caps.minImageCount);
+    // Prefer 3 swapchain images (never over-allocating 4+ when 3 suffices) to avoid SurfaceFlinger BufferStuffing.
+    std::uint32_t img_count = std::max(caps.minImageCount, 3u);
     if (caps.maxImageCount > 0u) {
-        const std::uint32_t max_allowed = std::min(4u, caps.maxImageCount);
-        if (max_allowed >= caps.minImageCount) {
-            img_count = std::clamp(img_count, caps.minImageCount, max_allowed);
-        } else {
-            img_count = caps.maxImageCount;
-        }
+        img_count = std::min(caps.maxImageCount, img_count);
     }
 
     VkCompositeAlphaFlagBitsKHR comp_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;

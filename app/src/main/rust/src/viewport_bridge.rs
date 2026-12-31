@@ -138,17 +138,25 @@ fn get_or_build_track_order(
         };
     }
 
-    // Group 2: FrameTimeline jank track (strictly target_upid when selected).
+    // Group 2: FrameTimeline jank track (strictly target_upid when selected, excluding NonAnimating-only rows).
     let frame_count: i64 = match target_upid {
         Some(u) => conn
             .query_row(
-                "SELECT COUNT(*) FROM frame_timeline WHERE upid = ?1",
+                "SELECT COUNT(*) FROM frame_timeline
+                 WHERE upid = ?1 AND is_expected = 0
+                   AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)",
                 params![u],
                 |r| r.get(0),
             )
             .unwrap_or(0),
         None => conn
-            .query_row("SELECT COUNT(*) FROM frame_timeline", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM frame_timeline
+                 WHERE is_expected = 0
+                   AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)",
+                [],
+                |r| r.get(0),
+            )
             .unwrap_or(0),
     };
     if frame_count > 0 {
@@ -512,46 +520,6 @@ pub fn hash_slice_color(name: &str) -> u32 {
     palette[(h as usize) % palette.len()]
 }
 
-fn push_track_row(
-    r: &rusqlite::Row<'_>,
-    pool: &mut StrPool,
-    track_idx_map: &mut AHashMap<i64, u32>,
-    visible_track_ids: &mut Vec<i64>,
-    visible_utids_set: &mut AHashSet<i32>,
-    tracks: &mut Vec<BinaryTrack>,
-    world_index: u32,
-    track_height_px: f32,
-) -> rusqlite::Result<()> {
-    let tid: i64 = r.get(0)?;
-    let name: String = r.get(1)?;
-    let ttype: String = r.get(2)?;
-    let upid: i32 = r.get(3)?;
-    let utid: i32 = r.get(4)?;
-    let (no, nl) = pool.intern(&name);
-    let kind = match ttype.as_str() {
-        "counter" => 1,
-        "async" => 2,
-        _ => 0,
-    };
-    track_idx_map.insert(tid, tracks.len() as u32);
-    visible_track_ids.push(tid);
-    if utid > 0 {
-        visible_utids_set.insert(utid);
-    }
-    tracks.push(BinaryTrack {
-        track_id: tid,
-        name_offset: no,
-        name_len: nl,
-        kind,
-        flags: 0,
-        upid,
-        utid,
-        world_index,
-        y_offset: world_index as f32 * track_height_px,
-    });
-    Ok(())
-}
-
 fn push_slice_row(
     r: &rusqlite::Row<'_>,
     pool: &mut StrPool,
@@ -786,28 +754,32 @@ pub fn export_viewport_culled(
     let (raw_start, raw_end) = resolve_viewport_window(conn, ts_start_ns, ts_end_ns);
     let (trace_lo, trace_hi) = query_trace_bounds_fast(conn);
 
-    // 2.5x horizontal overscan (0.75x span padding on each side), clamped inside valid trace bounds.
-    let span = raw_end.saturating_sub(raw_start).max(1);
-    let pad = span.saturating_mul(3) / 4;
-    let mut win_start = raw_start.saturating_sub(pad);
-    let mut win_end = raw_end.saturating_add(pad);
-    if trace_hi > trace_lo {
+    // Shift/clamp horizontal pan window cleanly inside valid trace bounds so panning past either end
+    // never drifts into empty `slices=0` gaps, then apply 2.5x horizontal overscan (0.75x each side).
+    let (win_start, win_end) = if trace_hi > trace_lo {
         let floor = if trace_lo > MIN_VALID_TRACE_TS_NS {
             trace_lo
         } else {
             trace_lo.max(0)
         };
-        if win_start < floor {
-            win_start = floor;
-        }
-        if win_end > trace_hi {
-            win_end = trace_hi;
-        }
-        if win_end <= win_start {
-            win_start = raw_start.max(floor);
-            win_end = raw_end.min(trace_hi).max(win_start.saturating_add(1));
-        }
-    }
+        let trace_span = trace_hi.saturating_sub(floor).max(1);
+        let req_span = raw_end.saturating_sub(raw_start).max(1).min(trace_span);
+        let max_start = trace_hi.saturating_sub(req_span);
+        let clamped_start = raw_start.clamp(floor, max_start);
+        let clamped_end = clamped_start
+            .saturating_add(req_span)
+            .min(trace_hi)
+            .max(clamped_start.saturating_add(1));
+        let pad = req_span.saturating_mul(3) / 4;
+        (
+            clamped_start.saturating_sub(pad).max(floor),
+            clamped_end.saturating_add(pad).min(trace_hi),
+        )
+    } else {
+        let span = raw_end.saturating_sub(raw_start).max(1);
+        let pad = span.saturating_mul(3) / 4;
+        (raw_start.saturating_sub(pad), raw_end.saturating_add(pad))
+    };
 
     let mut pool = StrPool::new();
     let mut tracks: Vec<BinaryTrack> = Vec::new();
@@ -1116,7 +1088,8 @@ pub fn export_viewport_culled(
                 "SELECT ts, dur, pid, jank_type
                  FROM frame_timeline
                  WHERE is_expected = 0
-                   AND (is_jank = 1 OR jank_type > 1 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
+                   AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)
+                   AND (is_jank = 1 OR (jank_type & ~2049) != 0 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
                    AND upid = ?3
                    AND (ts + dur) >= ?1 AND ts <= ?2
                  LIMIT ?4",
@@ -1136,7 +1109,8 @@ pub fn export_viewport_culled(
                 "SELECT ts, dur, pid, jank_type
                  FROM frame_timeline
                  WHERE is_expected = 0
-                   AND (is_jank = 1 OR jank_type > 1 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
+                   AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)
+                   AND (is_jank = 1 OR (jank_type & ~2049) != 0 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
                    AND (ts + dur) >= ?1 AND ts <= ?2
                  LIMIT ?3",
             )?;

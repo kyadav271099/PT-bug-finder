@@ -9,8 +9,8 @@ use rusqlite::Connection;
 
 use crate::db::open_readonly_at;
 use crate::models::{
-    AnalysisReport, AppHealthScore, BugFinding, EngineResult, ImprovementItem,
-    RuntimeMemoryBudget, Severity,
+    decode_jank_type_label, is_non_animating_only, AnalysisReport, AppHealthScore, BugFinding,
+    EngineResult, ImprovementItem, RuntimeMemoryBudget, Severity,
 };
 
 #[derive(Clone, Copy)]
@@ -144,18 +144,27 @@ pub fn analyze_trace(
         }
         let mut tid_to_upid: AHashMap<i32, i64> = AHashMap::new();
         let mut real_thread_names: AHashMap<i32, String> = AHashMap::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT tid, upid, COALESCE(name, '') FROM thread") {
+        let mut main_tids: AHashMap<(i64, i32), bool> = AHashMap::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT tid, upid, COALESCE(name, ''), is_main_thread FROM thread")
+        {
             if let Ok(mut rows) = stmt.query([]) {
                 while let Ok(Some(r)) = rows.next() {
-                    if let (Ok(tid), Ok(upid), Ok(tname)) = (
+                    if let (Ok(tid), Ok(upid), Ok(tname), Ok(is_main_i)) = (
                         r.get::<_, i32>(0),
                         r.get::<_, i64>(1),
                         r.get::<_, String>(2),
+                        r.get::<_, i32>(3),
                     ) {
                         if upid > 0 {
                             tid_to_upid.insert(tid, upid);
                         }
-                        if !tname.is_empty() && !tname.starts_with("tid_") {
+                        if is_main_i != 0 && upid > 0 && tid > 0 {
+                            main_tids.insert((upid, tid), true);
+                        }
+                        if is_main_i != 0 {
+                            real_thread_names.insert(tid, String::from("main"));
+                        } else if !tname.is_empty() && !tname.starts_with("tid_") {
                             real_thread_names.insert(tid, tname);
                         }
                     }
@@ -184,15 +193,22 @@ pub fn analyze_trace(
                     }
                 }
             }
-            if f.thread_name.is_empty() || f.thread_name.starts_with("tid_") {
+            // Enforce canonical "main" whenever tid == process.pid (is_main_thread == 1),
+            // never exposing a truncated 15-byte kernel comm like "tto.ptbugfinder".
+            let is_main_match = if let Some(u) = f.upid.filter(|&u| u > 0) {
+                main_tids.get(&(u, f.tid)).copied().unwrap_or(false)
+                    || proc_info
+                        .get(&u)
+                        .map(|(pid, _, _, _)| *pid > 0 && f.tid == *pid)
+                        .unwrap_or(false)
+            } else {
+                false
+            };
+            if is_main_match {
+                f.thread_name = String::from("main");
+            } else if f.thread_name.is_empty() || f.thread_name.starts_with("tid_") {
                 if let Some(real) = real_thread_names.get(&f.tid) {
                     f.thread_name = real.clone();
-                } else if let Some(u) = f.upid.filter(|&u| u > 0) {
-                    if let Some((pid, _, _, _)) = proc_info.get(&u) {
-                        if *pid > 0 && f.tid == *pid {
-                            f.thread_name = String::from("main");
-                        }
-                    }
                 }
             }
         }
@@ -462,12 +478,12 @@ fn detect_anrs_and_main_thread_stalls(
             title,
             ts_ns: ts,
             dur_ns: dur,
-            thread_name: tname,
+            thread_name: String::from("main"),
             tid,
             slice_id: None,
             upid,
             package_name: pkg.clone(),
-            evidence_summary: format!("Process '{pkg}' main thread stayed in '{state}' (io_wait={io_wait}) for {ms:.2} ms."),
+            evidence_summary: format!("Process '{pkg}' main thread ({tname}) stayed in '{state}' (io_wait={io_wait}) for {ms:.2} ms."),
             root_cause: cause_label.to_string(),
             improvement_action: match cause_label {
                 "D-state Uninterruptible I/O" => "Move file, SQLite, SharedPreferences/DataStore, and asset reads off Dispatchers.Main onto Dispatchers.IO.".into(),
@@ -550,33 +566,80 @@ fn detect_jank_compose_and_gpu(
     let ff_extra = if ff.is_empty() { String::new() } else { format!("AND {ff}") };
     let fsql = format!(
         "SELECT f.ts, f.dur, f.layer_name, f.jank_label, f.present_type, f.pid, f.gpu_composition,
-                f.upid, COALESCE(NULLIF(p.package_name, ''), p.name, '')
+                f.upid, COALESCE(NULLIF(p.package_name, ''), p.name, ''),
+                f.jank_type, f.surface_frame_token, f.is_jank
          FROM frame_timeline f
          LEFT JOIN process p ON p.upid = f.upid
-         WHERE f.is_expected = 0 AND f.jank_type != 0 {ff_extra}
-         ORDER BY f.dur DESC LIMIT 50"
+         WHERE f.is_expected = 0
+           AND NOT ((f.jank_type & 2048) != 0 AND (f.jank_type & ~2049) = 0)
+           AND (f.is_jank = 1 OR (f.jank_type & ~2049) != 0 OR f.present_type IN ('LATE', 'DROPPED'))
+           {ff_extra}
+         ORDER BY f.dur DESC LIMIT 200"
     );
     let mut stmt = conn.prepare(&fsql)?;
     let mut rows = stmt.query([])?;
+
+    struct DedupFrame {
+        finding: BugFinding,
+        layer_rank: u8,
+        companions: usize,
+        surface_token: i64,
+    }
+    let layer_rank_of = |layer: &str| -> u8 {
+        if layer.contains("VRI") {
+            3
+        } else if layer.contains("SurfaceView") {
+            2
+        } else if !layer.is_empty() {
+            1
+        } else {
+            0
+        }
+    };
+
+    let mut dedup_frames: Vec<DedupFrame> = Vec::new();
+    let mut idx_by_bucket: AHashMap<(Option<i64>, i64, i32), usize> = AHashMap::new();
+    let mut idx_by_token: AHashMap<(Option<i64>, i64, i32), usize> = AHashMap::new();
+
     while let Some(r) = rows.next()? {
         let ts: i64 = r.get(0)?;
         let dur: i64 = r.get(1)?;
         let layer: String = r.get(2)?;
-        let jank: String = r.get(3)?;
+        let raw_jank_label: String = r.get(3)?;
         let ptype: String = r.get(4)?;
         let pid: i32 = r.get(5)?;
         let gpu_comp: i32 = r.get(6)?;
         let upid: Option<i64> = r.get::<_, Option<i64>>(7)?.filter(|&u| u > 0);
         let package_name: String = r.get(8)?;
+        let jank_type: i32 = r.get(9)?;
+        let surface_token: i64 = r.get(10)?;
+        let _is_jank_i: i32 = r.get(11)?;
+
+        // Always exclude NonAnimating-only frames (0x0800 / 0x0801).
+        if is_non_animating_only(jank_type) {
+            continue;
+        }
+        let jank = if jank_type != 0 && jank_type != 1 {
+            decode_jank_type_label(jank_type)
+        } else if !raw_jank_label.is_empty() {
+            raw_jank_label
+        } else {
+            decode_jank_type_label(jank_type)
+        };
         let ms = dur as f64 / 1_000_000.0;
-        let sev = if jank.contains("AppDeadlineMissed") && dur >= 33_000_000 {
+        let sev = if (jank.contains("AppDeadlineMissed") || jank.contains("FrameDropped"))
+            && dur >= 33_000_000
+        {
             Severity::High
-        } else if jank.contains("BufferStuffing") || jank.contains("SfGpuDeadlineMissed") {
+        } else if jank.contains("BufferStuffing")
+            || jank.contains("SfGpuDeadlineMissed")
+            || jank.contains("AppResynced")
+        {
             Severity::Medium
         } else {
             Severity::Low
         };
-        out.push(BugFinding {
+        let candidate = BugFinding {
             id: String::new(),
             severity: sev,
             category: String::from("Frame Jank & Rendering"),
@@ -588,10 +651,59 @@ fn detect_jank_compose_and_gpu(
             slice_id: None,
             upid,
             package_name,
-            evidence_summary: format!("present_type={ptype}, jank={jank}, gpu_composition={gpu_comp}, duration={ms:.2} ms."),
+            evidence_summary: format!(
+                "present_type={ptype}, jank={jank} (0x{jank_type:x}), gpu_composition={gpu_comp}, duration={ms:.2} ms."
+            ),
             root_cause: format!("Frame missed target vsync deadline due to {jank}."),
             improvement_action: "Optimize Measure/Layout/Draw work, avoid unnecessary GPU readbacks/overdraw, and keep UI+RenderThread total < 8.3 ms (120 Hz) or < 16.6 ms (60 Hz).".into(),
-        });
+        };
+
+        let lrank = layer_rank_of(&layer);
+        let bucket_key = (upid, ts / 2_000_000, jank_type);
+        let existing_idx = if surface_token != 0 {
+            idx_by_token
+                .get(&(upid, surface_token, jank_type))
+                .or_else(|| idx_by_bucket.get(&bucket_key))
+                .copied()
+        } else {
+            idx_by_bucket.get(&bucket_key).copied()
+        };
+
+        if let Some(idx) = existing_idx {
+            let entry = &mut dedup_frames[idx];
+            entry.companions += 1;
+            let replace = lrank > entry.layer_rank
+                || (lrank == entry.layer_rank && candidate.dur_ns > entry.finding.dur_ns);
+            if replace {
+                entry.finding = candidate;
+                entry.layer_rank = lrank;
+                if surface_token != 0 {
+                    entry.surface_token = surface_token;
+                }
+            }
+        } else {
+            let idx = dedup_frames.len();
+            idx_by_bucket.insert(bucket_key, idx);
+            if surface_token != 0 {
+                idx_by_token.insert((upid, surface_token, jank_type), idx);
+            }
+            dedup_frames.push(DedupFrame {
+                finding: candidate,
+                layer_rank: lrank,
+                companions: 0,
+                surface_token,
+            });
+        }
+    }
+
+    for mut df in dedup_frames.into_iter().take(50) {
+        if df.companions > 0 {
+            let _ = df.surface_token;
+            df.finding
+                .evidence_summary
+                .push_str(&format!(" (+{} companion BLAST/Surface layers)", df.companions));
+        }
+        out.push(df.finding);
     }
 
     // Compose Recomposition, measure/layout, RenderThread DrawFrame, eglSwapBuffers, ANGLE overhead.
@@ -820,15 +932,34 @@ fn detect_io_sqlite_and_locks(
         let ts: i64 = r.get(1)?;
         let dur: i64 = r.get(2)?;
         let name: String = r.get(3)?;
-        let tname: String = r.get(4)?;
+        let raw_tname: String = r.get(4)?;
         let tid: i32 = r.get(5)?;
+        let is_main: i32 = r.get(6)?;
         let upid: Option<i64> = r.get::<_, Option<i64>>(7)?.filter(|&u| u > 0);
         let package_name: String = r.get(8)?;
+        let tname = if is_main != 0 {
+            String::from("main")
+        } else {
+            raw_tname
+        };
         let ms = dur as f64 / 1_000_000.0;
+        let is_shader_cache_save = name.contains("ShaderCache::saveToDiskLocked");
+        let is_primary_rt = tname == "RenderThread";
+        if is_shader_cache_save && ((!is_primary_rt && is_main == 0) || ms <= 20.0) {
+            // Exclude background HWUI disk-writer ShaderCache saves and sub-20ms primary flushes.
+            continue;
+        }
         let is_io = name.contains("SQLite") || name.contains("SharedPreferences") || name.contains("fs_");
+        let severity = if is_shader_cache_save {
+            Severity::Low
+        } else if ms >= 50.0 {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
         out.push(BugFinding {
             id: String::new(),
-            severity: if ms >= 50.0 { Severity::High } else { Severity::Medium },
+            severity,
             category: String::from("Disk I/O & Lock Contention"),
             title: format!("Blocking {} on {tname}: '{name}' ({ms:.1} ms)", if is_io { "I/O" } else { "lock" }),
             ts_ns: ts,
@@ -839,12 +970,16 @@ fn detect_io_sqlite_and_locks(
             upid,
             package_name,
             evidence_summary: format!("Slice '{name}' executed on latency-critical thread for {ms:.2} ms."),
-            root_cause: if is_io {
+            root_cause: if is_shader_cache_save {
+                "HWUI disk shader cache save held ShaderCache lock > 20 ms on primary RenderThread.".into()
+            } else if is_io {
                 "Synchronous disk/database/preferences access on UI or RenderThread.".into()
             } else {
                 "Lock contention stalled latency-critical UI or RenderThread.".into()
             },
-            improvement_action: if is_io {
+            improvement_action: if is_shader_cache_save {
+                "Informational: HWUI typically saves compiled shader caches asynchronously; reduce shader variant churn if repeated during animations.".into()
+            } else if is_io {
                 "Move SQLite/file I/O to Dispatchers.IO, enable WAL mode, and replace SharedPreferences commit()/reads with async DataStore.".into()
             } else {
                 "Shorten critical sections and avoid holding mutexes across I/O, allocations, or callbacks.".into()
