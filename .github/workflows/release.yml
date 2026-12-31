@@ -42,6 +42,56 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Setup Release Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          KEYSTORE_FILE="${GITHUB_WORKSPACE}/my-upload-key.jks"
+          rm -f "$KEYSTORE_FILE"
+
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$SECRET_STORE_PASSWORD" ] && [ -n "$SECRET_KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE"
+
+            if ! LC_ALL=C keytool -list -keystore "$KEYSTORE_FILE" -alias upload -storepass "$SECRET_STORE_PASSWORD" >/dev/null 2>&1; then
+              EXISTING_ALIAS="$SECRET_KEY_ALIAS"
+              if [ -z "$EXISTING_ALIAS" ]; then
+                EXISTING_ALIAS=$(LC_ALL=C keytool -list -keystore "$KEYSTORE_FILE" -storepass "$SECRET_STORE_PASSWORD" \
+                  | grep "PrivateKeyEntry" | head -n 1 | cut -d',' -f1 | xargs)
+              fi
+              if [ -z "$EXISTING_ALIAS" ]; then
+                echo "::error::No PrivateKeyEntry found in KEYSTORE_BASE64 (check KEYSTORE_BASE64 and STORE_PASSWORD)."
+                exit 1
+              fi
+              echo "Re-aliasing keystore entry '$EXISTING_ALIAS' -> 'upload' (same signing certificate)..."
+              keytool -changealias \
+                -keystore "$KEYSTORE_FILE" \
+                -alias "$EXISTING_ALIAS" \
+                -destalias upload \
+                -storepass "$SECRET_STORE_PASSWORD" \
+                -keypass "$SECRET_KEY_PASSWORD"
+            fi
+
+            LC_ALL=C keytool -list -keystore "$KEYSTORE_FILE" -alias upload -storepass "$SECRET_STORE_PASSWORD" >/dev/null
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            TEMP_PASS="ptbugfinder-ci-release"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -alias upload \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$TEMP_PASS" \
+              -keypass "$TEMP_PASS" \
+              -dname "CN=PT bug finder, OU=Android, O=Perfetto, L=Local, S=Local, C=IN"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+          fi
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
         with:
@@ -59,13 +109,9 @@ jobs:
             "build-tools;${BUILD_TOOLS_VERSION}" \
             "ndk;${NDK_VERSION}"
 
-          # Compatibility symlink if any Gradle/AGP tool resolves android-37
-          if [ -d "$SDK_ROOT/platforms/android-37.0" ] && [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
-            ln -s "$SDK_ROOT/platforms/android-37.0" "$SDK_ROOT/platforms/android-37"
-          fi
-
           NDK_DIR="$SDK_ROOT/ndk/${NDK_VERSION}"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
           echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
 
       - name: Setup Rust & Android Targets
@@ -87,32 +133,6 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: current
-
-      - name: Setup Release Keystore
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          KEYSTORE_FILE="${GITHUB_WORKSPACE}/my-upload-key.jks"
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$SECRET_STORE_PASSWORD" ] && [ -n "$SECRET_KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
-            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
-          else
-            TEMP_PASS="ptbugfinder-ci-release"
-            keytool -genkeypair -v \
-              -keystore "$KEYSTORE_FILE" \
-              -alias upload \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "$TEMP_PASS" \
-              -keypass "$TEMP_PASS" \
-              -dname "CN=PT bug finder, OU=Android, O=Perfetto, L=Local, S=Local, C=IN"
-            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
-          fi
 
       - name: Build Release APK & AAB
         run: |
