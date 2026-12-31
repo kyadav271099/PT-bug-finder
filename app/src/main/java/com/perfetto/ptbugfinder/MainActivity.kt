@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.TransactionTooLargeException
 import android.util.Log
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -72,7 +73,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
@@ -81,12 +84,15 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.perfetto.ptbugfinder.compat.LocalNetworkPermissionHelper
 import com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge
@@ -210,6 +216,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val snackbarHost = remember { SnackbarHostState() }
     val uiContext = LocalContext.current
+    val rootView = LocalView.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     // Zero-overhead sw>=600dp check avoids WindowExtensionsImpl / UiContextUtils warnings on Android 17.
@@ -217,26 +224,40 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
     val hasTrace = state.summary != null
     val isCanvasTab = state.activeTab == AppTab.TIMELINE || state.activeTab == AppTab.FLAMEGRAPH
 
-    val clearFocusAndHideKeyboard: () -> Unit = remember(focusManager, keyboardController, viewModel) {
+    val clearFocusAndHideKeyboard: () -> Unit = remember(focusManager, keyboardController, viewModel, rootView) {
         {
-            focusManager.clearFocus(force = true)
-            keyboardController?.hide()
-            viewModel.setSearchFocused(false)
+            val searchFocused = viewModel.state.value.isSearchFocused
+            val imeVisible = isImeVisible(rootView)
+            if (searchFocused || imeVisible) {
+                if (searchFocused) {
+                    focusManager.clearFocus(force = true)
+                    viewModel.setSearchFocused(false)
+                } else {
+                    focusManager.clearFocus(force = false)
+                }
+                if (imeVisible) {
+                    keyboardController?.hide()
+                }
+            }
         }
     }
 
-    DisposableEffect(viewModel, focusManager, keyboardController) {
+    DisposableEffect(clearFocusAndHideKeyboard) {
         onDispose {
-            focusManager.clearFocus(force = true)
-            keyboardController?.hide()
-            viewModel.setSearchFocused(false)
+            clearFocusAndHideKeyboard()
         }
     }
+
+    var hasCompletedInitialTabSync by remember { mutableStateOf(false) }
 
     // Keep the single permanent Vulkan SurfaceView's mode and vsync pause flag strictly synced to activeTab,
-    // and dismiss any lingering TextField cursor/selection Pop-Up Window on tab switch.
+    // and dismiss any active TextField focus/IME only on real tab switches (never on cold launch).
     LaunchedEffect(state.activeTab) {
-        clearFocusAndHideKeyboard()
+        if (hasCompletedInitialTabSync) {
+            clearFocusAndHideKeyboard()
+        } else {
+            hasCompletedInitialTabSync = true
+        }
         if (NativeRendererBridge.isLoaded) {
             when (state.activeTab) {
                 AppTab.TIMELINE -> {
@@ -384,11 +405,9 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
         }
     }
 
-    val onCanvasActionDown: () -> Unit = remember(clearFocusAndHideKeyboard, viewModel) {
+    val onCanvasActionDown: () -> Unit = remember(clearFocusAndHideKeyboard) {
         {
-            if (viewModel.state.value.isSearchFocused) {
-                clearFocusAndHideKeyboard()
-            }
+            clearFocusAndHideKeyboard()
         }
     }
 
@@ -451,10 +470,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                                 AppTab.entries.forEach { tab ->
                                     NavigationBarItem(
                                         selected = state.activeTab == tab,
-                                        onClick = {
-                                            clearFocusAndHideKeyboard()
-                                            viewModel.selectTab(tab)
-                                        },
+                                        onClick = { viewModel.selectTab(tab) },
                                         icon = { TabIcon(tab) },
                                         label = { Text(tab.label, maxLines = 1) },
                                         modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}"),
@@ -484,10 +500,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                             AppTab.entries.forEach { tab ->
                                 NavigationRailItem(
                                     selected = state.activeTab == tab,
-                                    onClick = {
-                                        clearFocusAndHideKeyboard()
-                                        viewModel.selectTab(tab)
-                                    },
+                                    onClick = { viewModel.selectTab(tab) },
                                     icon = { TabIcon(tab) },
                                     label = { Text(tab.label, maxLines = 1) },
                                     modifier = Modifier.testTag("rail_tab_${tab.name.lowercase()}"),
@@ -1137,3 +1150,12 @@ private fun TabIcon(tab: AppTab) {
     }
     Icon(icon, contentDescription = tab.label)
 }
+
+private fun isImeVisible(view: View): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        view.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true
+    } else {
+        ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+    }
+}
+

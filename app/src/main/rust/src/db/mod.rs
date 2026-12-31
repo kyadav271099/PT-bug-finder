@@ -45,9 +45,16 @@ impl TraceDatabase {
 
         let conn = Connection::open(&db_path)?;
         let sql_page = budget.page_size.clamp(512, 65536);
-        // Point SQLite's disk temp sorter into app cacheDir so Android 17 sandbox permissions
-        // never force temp_store = FILE back into anonymous Scudo heap.
-        let escaped_tmp = cache_dir.to_string_lossy().replace('\'', "''");
+        // Point SQLite's disk temp sorter into `<cacheDir>/sqlite_tmp` so Android sandbox
+        // permissions never force temp_store = FILE back into anonymous Scudo heap.
+        let sqlite_tmp_dir = cache_dir.join("sqlite_tmp");
+        let _ = std::fs::create_dir_all(&sqlite_tmp_dir);
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var("SQLITE_TMPDIR", &sqlite_tmp_dir);
+            std::env::set_var("TMPDIR", &sqlite_tmp_dir);
+        }
+        let escaped_tmp = sqlite_tmp_dir.to_string_lossy().replace('\'', "''");
         let _ = conn.execute_batch(&format!("PRAGMA temp_store_directory = '{escaped_tmp}';"));
         // Fast bulk-ingest mode with strictly bounded page cache for Android 17 safety.
         // Writer is closed and reopened READ_ONLY (journal_mode=DELETE) once indexes finish.
@@ -57,7 +64,7 @@ impl TraceDatabase {
              PRAGMA synchronous = OFF;
              PRAGMA locking_mode = EXCLUSIVE;
              PRAGMA temp_store = FILE;
-             PRAGMA cache_size = -4096;
+             PRAGMA cache_size = -2048;
              PRAGMA mmap_size = 0;
              PRAGMA foreign_keys = OFF;
              PRAGMA busy_timeout = 5000;"
@@ -394,8 +401,8 @@ fn init_schema(conn: &Connection) -> EngineResult<()> {
 }
 
 fn create_secondary_indexes(conn: &Connection) -> EngineResult<()> {
-    // Force SQLite's index sorter to spill to disk inside cacheDir with a tiny 2 MiB cache
-    // so building indexes on multi-million-row traces stays well under 140 MB anon RSS.
+    // Force SQLite's index sorter to spill to disk inside `<cacheDir>/sqlite_tmp` with a
+    // tiny 2 MiB cache so building indexes on multi-million-row traces stays well under 140 MB RSS.
     conn.execute_batch(
         "PRAGMA temp_store = FILE;
          PRAGMA cache_size = -2048;
@@ -404,13 +411,17 @@ fn create_secondary_indexes(conn: &Connection) -> EngineResult<()> {
 
     // Build essential indexes ONE BY ONE, deliberately omitting `idx_slice_parent`
     // (children use `idx_slice_track_ts` and parent hops use O(1) ROWID lookup).
+    let t0 = std::time::Instant::now();
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_slice_track_ts ON slice(track_id, ts, dur);")?;
     let _ = conn.execute_batch("PRAGMA shrink_memory;");
     purge_allocator_pages();
+    log::info!("Index idx_slice_track_ts built in {} ms", t0.elapsed().as_millis());
 
+    let t1 = std::time::Instant::now();
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_sched_cpu_ts ON sched(cpu, ts, dur);")?;
     let _ = conn.execute_batch("PRAGMA shrink_memory;");
     purge_allocator_pages();
+    log::info!("Index idx_sched_cpu_ts built in {} ms", t1.elapsed().as_millis());
 
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_state_utid_ts ON thread_state(utid, ts);")?;
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_counter_track_ts ON counter(track_id, ts);")?;

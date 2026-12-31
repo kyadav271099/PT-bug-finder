@@ -108,6 +108,33 @@ fn cache_dir_store() -> &'static Mutex<PathBuf> {
     CACHE_DIR.get_or_init(|| Mutex::new(PathBuf::from("/data/local/tmp/ptbugfinder")))
 }
 
+/// Points SQLite's temp file sorter to `<base_cache>/sqlite_tmp` so `PRAGMA temp_store = FILE`
+/// actually spills to writable app-private disk on Android instead of Scudo anon heap.
+fn configure_sqlite_tmpdir(base_cache: &std::path::Path) -> PathBuf {
+    let tmp_dir = base_cache.join("sqlite_tmp");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    // Called during nativeInit before opening any SQLite connections or worker threads.
+    #[allow(unused_unsafe)]
+    unsafe {
+        std::env::set_var("SQLITE_TMPDIR", &tmp_dir);
+        std::env::set_var("TMPDIR", &tmp_dir);
+    }
+    tmp_dir
+}
+
+/// Removes any stale SQLite sorter temp files left inside `<base_cache>/sqlite_tmp`.
+fn cleanup_sqlite_tmpdir(base_cache: &std::path::Path) {
+    let tmp_dir = base_cache.join("sqlite_tmp");
+    if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 fn handle_map() -> &'static Mutex<AHashMap<i64, Arc<TraceHandle>>> {
     HANDLES.get_or_init(|| Mutex::new(AHashMap::new()))
 }
@@ -579,16 +606,21 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         init_logger();
+        let mut sqlite_tmp = PathBuf::new();
         if let Ok(dir) = get_str(&mut env, &cache_dir) {
+            let base = PathBuf::from(dir);
+            sqlite_tmp = configure_sqlite_tmpdir(&base);
+            cleanup_sqlite_tmpdir(&base);
             if let Ok(mut guard) = cache_dir_store().lock() {
-                *guard = PathBuf::from(dir);
+                *guard = base;
             }
         }
         let budget = RuntimeMemoryBudget::detect();
         log::info!(
-            "PT bug finder Rust engine initialized: page={}B ram={}B",
+            "PT bug finder Rust engine initialized: page={}B ram={}B sqlite_tmp={}",
             budget.page_size,
-            budget.total_ram_bytes
+            budget.total_ram_bytes,
+            sqlite_tmp.display()
         );
     }));
 }
@@ -841,6 +873,10 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
                 let _ = std::fs::remove_dir_all(parent);
             }
             drop(handle);
+        }
+        let base_cache = cache_dir_store().lock().ok().map(|g| g.clone());
+        if let Some(dir) = base_cache {
+            cleanup_sqlite_tmpdir(&dir);
         }
         purge_allocator_pages();
     }));

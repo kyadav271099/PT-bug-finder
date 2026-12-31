@@ -111,7 +111,7 @@ public:
                 renderThreadMain();
             });
         }
-        wake_locked();
+        wake_render_thread(true);
     }
 
     void attach_surface(ANativeWindow* window, std::uint32_t width, std::uint32_t height) {
@@ -124,12 +124,18 @@ public:
         pending_window_ = window;
         pending_width_ = width;
         pending_height_ = height;
+        detach_requested_.store(false, std::memory_order_release);
         surface_op_ = SurfaceOp::Attach;
+        // Release any superseded detach waiter cleanly before proceeding with the new surface.
+        if (detach_ack_done_ < detach_ack_target_) {
+            detach_ack_done_ = detach_ack_target_;
+            detach_cv_.notify_all();
+        }
         consecutive_acquire_timeouts_ = 0u;
         consecutive_suboptimal_recreates_ = 0u;
         controller_.set_viewport_size(static_cast<float>(width), static_cast<float>(height), density_);
         controller_.mark_dirty();
-        wake_locked();
+        wake_render_thread(true);
     }
 
     void surface_changed(std::uint32_t width, std::uint32_t height, float density) {
@@ -163,12 +169,14 @@ public:
         // Horizontal [viewStartNs, viewEndNs] stays strictly invariant on surface resize.
         controller_.set_viewport_size(static_cast<float>(width), static_cast<float>(height), density_);
         controller_.mark_dirty();
-        wake_locked();
+        wake_render_thread(true);
     }
 
     void detach_surface() {
+        const std::int64_t detach_start_ns = now_monotonic_ns();
         // Immediately stop vsync scheduling & swapchain acquires on hidden surfaces.
         surface_attached_.store(false, std::memory_order_release);
+        detach_requested_.store(true, std::memory_order_release);
         vsync_pending_.store(false, std::memory_order_release);
         vsync_fired_.store(false, std::memory_order_release);
         vsync_post_time_ns_.store(0, std::memory_order_release);
@@ -178,17 +186,34 @@ public:
             pending_window_ = nullptr;
         }
         surface_op_ = SurfaceOp::Detach;
-        const std::uint64_t target_seq = ++surface_ack_target_;
-        wake_locked();
+        const std::uint64_t target_seq = ++detach_ack_target_;
+        // Wake render thread immediately via BOTH non-blocking eventfd AND ALooper_wake.
+        wake_render_thread(true);
+        bool timed_out = false;
         if (thread_running_.load(std::memory_order_acquire)) {
-            ack_cv_.wait_for(lock, std::chrono::milliseconds(500), [this, target_seq]() {
-                return surface_ack_done_ >= target_seq || !thread_running_.load(std::memory_order_acquire);
-            });
+            const bool acked = detach_cv_.wait_for(
+                lock,
+                std::chrono::milliseconds(250),
+                [this, target_seq]() {
+                    return detach_ack_done_ >= target_seq ||
+                           !thread_running_.load(std::memory_order_acquire);
+                }
+            );
+            timed_out = !acked;
         }
+        const double elapsed_ms = static_cast<double>(now_monotonic_ns() - detach_start_ns) * 1e-6;
+        __android_log_print(
+            timed_out ? ANDROID_LOG_WARN : ANDROID_LOG_INFO,
+            kRendTag,
+            "Surface detached in %.2f ms%s",
+            elapsed_ms,
+            timed_out ? " (safety timeout)" : ""
+        );
     }
 
     void shutdown() {
         surface_attached_.store(false, std::memory_order_release);
+        detach_requested_.store(true, std::memory_order_release);
         vsync_pending_.store(false, std::memory_order_release);
         vsync_fired_.store(false, std::memory_order_release);
         vsync_post_time_ns_.store(0, std::memory_order_release);
@@ -199,12 +224,13 @@ public:
                 ANativeWindow_release(pending_window_);
                 pending_window_ = nullptr;
             }
-            wake_locked();
+            wake_render_thread(true);
         }
         if (render_thread_.joinable()) {
             render_thread_.join();
         }
         thread_running_.store(false, std::memory_order_release);
+        detach_cv_.notify_all();
     }
 
     bool upload_viewport(const void* data, std::size_t len) {
@@ -235,7 +261,7 @@ public:
             pending_mode_switch_.store(mode, std::memory_order_release);
             consecutive_acquire_timeouts_ = 0u;
             controller_.mark_dirty();
-            wake_locked();
+            wake_render_thread(true);
         } else {
             request_render();
         }
@@ -246,28 +272,47 @@ public:
         if (paused) {
             reset_vsync_pacing();
             std::lock_guard<std::mutex> lock(state_mu_);
-            wake_locked();
+            wake_render_thread(true);
         } else {
             std::lock_guard<std::mutex> lock(state_mu_);
             consecutive_acquire_timeouts_ = 0u;
             controller_.mark_dirty();
-            wake_locked();
+            wake_render_thread(true);
+        }
+    }
+
+    /// Wakes the render thread immediately using BOTH non-blocking `eventfd` AND `ALooper_wake`.
+    /// When `guaranteed_looper_wake` is false (touch hot path), uses `try_to_lock` on `looper_mu_`
+    /// so Android's main thread stays 100% wait-free while still waking in < 0.05 ms.
+    void wake_render_thread(bool guaranteed_looper_wake) noexcept {
+        if (wake_fd_ >= 0) {
+            const std::uint64_t one = 1u;
+            (void)::write(wake_fd_, &one, sizeof(one));
+        }
+        if (guaranteed_looper_wake) {
+            std::lock_guard<std::mutex> llock(looper_mu_);
+            if (ALooper* looper = render_looper_.load(std::memory_order_acquire)) {
+                ALooper_wake(looper);
+            }
+        } else {
+            std::unique_lock<std::mutex> llock(looper_mu_, std::try_to_lock);
+            if (llock.owns_lock()) {
+                if (ALooper* looper = render_looper_.load(std::memory_order_acquire)) {
+                    ALooper_wake(looper);
+                }
+            }
         }
     }
 
     void wake_fast() noexcept {
-        if (wake_fd_ >= 0) {
-            // Linux eventfd requires an 8-byte uint64_t counter increment; EFD_NONBLOCK prevents blocking main.
-            const std::uint64_t one = 1u;
-            (void)::write(wake_fd_, &one, sizeof(one));
-        }
+        wake_render_thread(false);
     }
 
     void request_render() {
         std::lock_guard<std::mutex> lock(state_mu_);
         consecutive_acquire_timeouts_ = 0u;
         controller_.mark_dirty();
-        wake_locked();
+        wake_render_thread(true);
     }
 
     void trim_memory(int level) {
@@ -287,7 +332,7 @@ public:
         }
         std::lock_guard<std::mutex> lock(state_mu_);
         trim_pending_level_ = level;
-        wake_locked();
+        wake_render_thread(true);
     }
 
     ptbf::timeline::TimelineController& controller() noexcept { return controller_; }
@@ -384,14 +429,6 @@ private:
         }
     }
 
-    void wake_locked() noexcept {
-        wake_fast();
-        ALooper* looper = render_looper_.load(std::memory_order_acquire);
-        if (looper != nullptr) {
-            ALooper_wake(looper);
-        }
-    }
-
     void reset_vsync_pacing() noexcept {
         vsync_pending_.store(false, std::memory_order_release);
         vsync_fired_.store(false, std::memory_order_release);
@@ -451,6 +488,7 @@ private:
         ANativeWindow* new_win = nullptr;
         std::uint32_t w = 0, h = 0;
         std::uint64_t ack_seq = 0;
+        bool detach_req = false;
         int trim_lvl = -1;
         std::string cache_dir;
 
@@ -458,11 +496,12 @@ private:
             std::lock_guard<std::mutex> lock(state_mu_);
             op = surface_op_;
             surface_op_ = SurfaceOp::None;
+            detach_req = detach_requested_.exchange(false, std::memory_order_acq_rel);
             new_win = pending_window_;
             pending_window_ = nullptr;
             w = pending_width_;
             h = pending_height_;
-            ack_seq = surface_ack_target_;
+            ack_seq = detach_ack_target_;
             trim_lvl = trim_pending_level_;
             trim_pending_level_ = -1;
             cache_dir = cache_dir_;
@@ -544,7 +583,7 @@ private:
                     }
                 }
             }
-        } else if (op == SurfaceOp::Detach) {
+        } else if (op == SurfaceOp::Detach || detach_req) {
             surface_attached_.store(false, std::memory_order_release);
             reset_vsync_pacing();
             last_frame_ns_ = 0;
@@ -557,8 +596,8 @@ private:
                 active_window_ = nullptr;
             }
             std::lock_guard<std::mutex> lock(state_mu_);
-            surface_ack_done_ = ack_seq;
-            ack_cv_.notify_all();
+            detach_ack_done_ = ack_seq;
+            detach_cv_.notify_all();
         }
     }
 
@@ -654,10 +693,14 @@ private:
         (void)::pthread_setname_np(::pthread_self(), "ptbf-vk-render");
         // Strictly never attach this Vulkan render thread to JavaVM (zero JNI calls here).
         ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
-        if (looper != nullptr && wake_fd_ >= 0) {
-            ALooper_addFd(looper, wake_fd_, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, &RendererEngine::on_wake_fd, this);
+        if (looper != nullptr) {
+            ALooper_acquire(looper);
+            if (wake_fd_ >= 0) {
+                ALooper_addFd(looper, wake_fd_, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, &RendererEngine::on_wake_fd, this);
+            }
+            std::lock_guard<std::mutex> llock(looper_mu_);
+            render_looper_.store(looper, std::memory_order_release);
         }
-        render_looper_.store(looper, std::memory_order_release);
         start_ns_ = now_monotonic_ns();
         adpf_.init_for_render_thread(current_tid(), 8'333'333LL);
 
@@ -686,6 +729,7 @@ private:
 
             const bool paused = render_paused_.load(std::memory_order_acquire);
             const bool attached = surface_attached_.load(std::memory_order_acquire) &&
+                                  !detach_requested_.load(std::memory_order_acquire) &&
                                   vk_ctx_.has_swapchain() &&
                                   renderer_ != nullptr;
             if (attached && !paused) {
@@ -707,6 +751,10 @@ private:
                     // Strict 1-frame-per-vsync gate: drain batched wait-free touch inputs ONCE per vsync
                     // and never submit a second frame inside the same vsync period (prevents BufferStuffing).
                     if (vsync_fired_.exchange(false, std::memory_order_acq_rel)) {
+                        if (detach_requested_.load(std::memory_order_acquire) ||
+                            stop_requested_.load(std::memory_order_acquire)) {
+                            continue;
+                        }
                         const std::int64_t frame_now_ns = now_monotonic_ns();
                         const std::int64_t vsync_ts_ns =
                             last_vsync_frame_time_ns_.load(std::memory_order_acquire);
@@ -725,7 +773,10 @@ private:
                              (frame_now_ns - last_present_done_ns_) < 3'000'000LL);
                         if (same_vsync_ts || too_soon_start || too_soon_done) {
                             schedule_vsync_if_needed();
-                            ALooper_pollOnce(8, nullptr, nullptr, nullptr);
+                            if (!detach_requested_.load(std::memory_order_acquire) &&
+                                !stop_requested_.load(std::memory_order_acquire)) {
+                                ALooper_pollOnce(8, nullptr, nullptr, nullptr);
+                            }
                             continue;
                         }
 
@@ -738,6 +789,10 @@ private:
                             if (vsync_ts_ns > 0) {
                                 last_presented_vsync_ns_.store(vsync_ts_ns, std::memory_order_release);
                             }
+                        }
+                        if (detach_requested_.load(std::memory_order_acquire) ||
+                            stop_requested_.load(std::memory_order_acquire)) {
+                            continue;
                         }
                         if (status == ptbf::vk::FrameRenderStatus::TimedOut) {
                             if (!render_paused_.load(std::memory_order_acquire) &&
@@ -764,7 +819,10 @@ private:
                         }
                     } else {
                         schedule_vsync_if_needed();
-                        ALooper_pollOnce(16, nullptr, nullptr, nullptr);
+                        if (!detach_requested_.load(std::memory_order_acquire) &&
+                            !stop_requested_.load(std::memory_order_acquire)) {
+                            ALooper_pollOnce(16, nullptr, nullptr, nullptr);
+                        }
                         continue;
                     }
                 } else {
@@ -786,8 +844,12 @@ private:
                 }
             }
 
-            // Event-driven sleep until next touch (via eventfd), data upload, surface event, or shutdown.
-            ALooper_pollOnce(250, nullptr, nullptr, nullptr);
+            if (detach_requested_.load(std::memory_order_acquire) ||
+                stop_requested_.load(std::memory_order_acquire)) {
+                continue;
+            }
+            // True infinite event-driven sleep woken in < 0.05 ms by ALooper_wake / eventfd.
+            ALooper_pollOnce(-1, nullptr, nullptr, nullptr);
         }
 
         // Full teardown strictly on nativeDestroy / process exit.
@@ -807,11 +869,22 @@ private:
             active_window_ = nullptr;
         }
         adpf_.shutdown();
-        if (looper != nullptr && wake_fd_ >= 0) {
-            ALooper_removeFd(looper, wake_fd_);
+        ALooper* looper_to_release = nullptr;
+        {
+            std::lock_guard<std::mutex> llock(looper_mu_);
+            looper_to_release = render_looper_.exchange(nullptr, std::memory_order_acq_rel);
         }
-        render_looper_.store(nullptr, std::memory_order_release);
-        ack_cv_.notify_all();
+        if (looper_to_release != nullptr) {
+            if (wake_fd_ >= 0) {
+                ALooper_removeFd(looper_to_release, wake_fd_);
+            }
+            ALooper_release(looper_to_release);
+        }
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            detach_ack_done_ = detach_ack_target_;
+            detach_cv_.notify_all();
+        }
     }
 
     ptbf::font::AtlasData atlas_;
@@ -830,10 +903,12 @@ private:
     bool fallback_last_logged_flame_mode_ = false;
 
     std::mutex state_mu_;
-    std::condition_variable ack_cv_;
+    std::condition_variable detach_cv_;
+    std::mutex looper_mu_;
     std::atomic<ALooper*> render_looper_{ nullptr };
     std::atomic<bool> thread_running_{ false };
     std::atomic<bool> stop_requested_{ false };
+    std::atomic<bool> detach_requested_{ false };
     std::atomic<bool> surface_attached_{ false };
     std::atomic<bool> render_paused_{ false };
     std::atomic<bool> vsync_pending_{ false };
@@ -854,8 +929,8 @@ private:
     ANativeWindow* active_window_ = nullptr;
     std::uint32_t pending_width_ = 0;
     std::uint32_t pending_height_ = 0;
-    std::uint64_t surface_ack_target_ = 0;
-    std::uint64_t surface_ack_done_ = 0;
+    std::uint64_t detach_ack_target_ = 0;
+    std::uint64_t detach_ack_done_ = 0;
     int trim_pending_level_ = -1;
     std::uint32_t consecutive_acquire_timeouts_ = 0u;
     std::uint32_t consecutive_suboptimal_recreates_ = 0u;
@@ -868,20 +943,29 @@ private:
 };
 
 std::mutex g_engine_mu;
-std::unique_ptr<RendererEngine> g_engine;
+std::shared_ptr<RendererEngine> g_engine;
 std::atomic<RendererEngine*> g_engine_raw{ nullptr };
+
+std::shared_ptr<RendererEngine> get_engine_ptr() {
+    std::lock_guard<std::mutex> lock(g_engine_mu);
+    if (!g_engine) {
+        g_engine = std::make_shared<RendererEngine>();
+        g_engine_raw.store(g_engine.get(), std::memory_order_release);
+    }
+    return g_engine;
+}
+
+std::shared_ptr<RendererEngine> try_get_engine_ptr() noexcept {
+    std::lock_guard<std::mutex> lock(g_engine_mu);
+    return g_engine;
+}
 
 RendererEngine& get_engine() {
     RendererEngine* raw = g_engine_raw.load(std::memory_order_acquire);
     if (raw != nullptr) {
         return *raw;
     }
-    std::lock_guard<std::mutex> lock(g_engine_mu);
-    if (!g_engine) {
-        g_engine = std::make_unique<RendererEngine>();
-        g_engine_raw.store(g_engine.get(), std::memory_order_release);
-    }
-    return *g_engine;
+    return *get_engine_ptr();
 }
 
 } // namespace
@@ -980,9 +1064,8 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSurfaceDes
     JNIEnv* /*env*/, jobject /*thiz*/
 ) {
     try {
-        std::lock_guard<std::mutex> lock(g_engine_mu);
-        if (g_engine) {
-            g_engine->detach_surface();
+        if (auto eng = try_get_engine_ptr()) {
+            eng->detach_surface();
         }
     } catch (...) {
     }
@@ -993,9 +1076,8 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeDetachSurf
     JNIEnv* /*env*/, jobject /*thiz*/
 ) {
     try {
-        std::lock_guard<std::mutex> lock(g_engine_mu);
-        if (g_engine) {
-            g_engine->detach_surface();
+        if (auto eng = try_get_engine_ptr()) {
+            eng->detach_surface();
         }
     } catch (...) {
     }
@@ -1135,15 +1217,23 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeHitTest(
 ) {
     try {
         if (env == nullptr) return nullptr;
-        auto& eng = get_engine();
-        const auto hit = eng.controller().hit_test(static_cast<float>(x_px), static_cast<float>(y_px));
-        if (hit.item_type != ptbf::proto::kHitNone) {
-            eng.controller().set_selected_item_at(hit.item_type, hit.item_id, hit.ts_ns);
-        } else {
-            // Empty-space tap clears active selection highlight so info drawer dismisses cleanly.
-            eng.controller().set_selected_item(ptbf::proto::kHitNone, -1);
+        RendererEngine* eng = g_engine_raw.load(std::memory_order_acquire);
+        ptbf::timeline::HitResult hit{};
+        if (eng != nullptr) {
+            // Reads ONLY lightweight hit_snapshot_mutex_ (< 0.05 ms), NEVER contending with
+            // build_frame_geometry(), vkAcquireNextImageKHR, or vkQueuePresentKHR.
+            hit = eng->controller().hit_test(static_cast<float>(x_px), static_cast<float>(y_px));
+            if (hit.item_type != ptbf::proto::kHitNone) {
+                if (eng->controller().enqueue_selection(hit.item_type, hit.item_id, hit.ts_ns)) {
+                    eng->wake_fast();
+                }
+            } else {
+                // Empty-space tap clears active selection highlight so info drawer dismisses cleanly.
+                if (eng->controller().enqueue_selection(ptbf::proto::kHitNone, -1, -1)) {
+                    eng->wake_fast();
+                }
+            }
         }
-        eng.request_render();
         jlong out[4] = {
             static_cast<jlong>(hit.item_type),
             static_cast<jlong>(hit.item_id),
@@ -1329,9 +1419,8 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeOnTrimMemo
     JNIEnv* /*env*/, jobject /*thiz*/, jint level
 ) {
     try {
-        std::lock_guard<std::mutex> lock(g_engine_mu);
-        if (g_engine) {
-            g_engine->trim_memory(static_cast<int>(level));
+        if (auto eng = try_get_engine_ptr()) {
+            eng->trim_memory(static_cast<int>(level));
         }
     } catch (...) {
     }
@@ -1342,7 +1431,7 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeDestroy(
     JNIEnv* /*env*/, jobject /*thiz*/
 ) {
     try {
-        std::unique_ptr<RendererEngine> local;
+        std::shared_ptr<RendererEngine> local;
         {
             std::lock_guard<std::mutex> lock(g_engine_mu);
             g_engine_raw.store(nullptr, std::memory_order_release);

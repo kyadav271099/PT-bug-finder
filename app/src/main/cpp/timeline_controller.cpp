@@ -216,7 +216,10 @@ inline bool starts_with_sv(std::string_view s, std::string_view prefix) noexcept
 }
 } // namespace
 
-TimelineController::TimelineController() = default;
+TimelineController::TimelineController()
+    : track_layouts_ref_(std::make_shared<const std::vector<TrackLayout>>()) {
+    hit_snapshot_.track_layouts = track_layouts_ref_;
+}
 
 void TimelineController::update_gutter_width_locked() noexcept {
     if (!track_gutter_visible_) {
@@ -334,11 +337,12 @@ bool TimelineController::upload_viewport_buffer_checked(
         return false;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    raw_buffer_.resize(parsed.size);
-    std::memcpy(raw_buffer_.data(), data, parsed.size);
-    if (!proto::parse_viewport_buffer_ex(raw_buffer_.data(), raw_buffer_.size(), view_, out_status, out_detail)) {
-        raw_buffer_.clear();
+    auto next_raw = std::make_shared<std::vector<std::uint8_t>>(parsed.size);
+    std::memcpy(next_raw->data(), data, parsed.size);
+    if (!proto::parse_viewport_buffer_ex(next_raw->data(), next_raw->size(), view_, out_status, out_detail)) {
+        raw_buffer_ref_.reset();
         view_ = proto::ViewportView{};
+        track_layouts_ref_ = std::make_shared<const std::vector<TrackLayout>>();
         buffer_is_flamegraph_only_ = false;
         has_cached_window_ = false;
         has_timeline_bounds_ = false;
@@ -350,6 +354,7 @@ bool TimelineController::upload_viewport_buffer_checked(
         publish_window_snapshot_locked();
         return false;
     }
+    raw_buffer_ref_ = std::move(next_raw);
 
     const bool flame_only = detect_flamegraph_only_packet(view_.header);
     buffer_is_flamegraph_only_ = flame_only;
@@ -412,7 +417,7 @@ int TimelineController::sched_row_for_cpu_locked(std::int32_t cpu) const noexcep
 }
 
 void TimelineController::rebuild_layout_locked() {
-    track_layouts_.clear();
+    auto next_layouts = std::make_shared<std::vector<TrackLayout>>();
     slice_id_to_index_.clear();
     utid_to_track_index_.clear();
     sched_cpu_rows_ = 0u;
@@ -420,7 +425,10 @@ void TimelineController::rebuild_layout_locked() {
     total_content_h_ = 0.0f;
     total_track_count_ = 0u;
     flame_content_h_ = 0.0f;
-    if (!view_.valid()) return;
+    if (!view_.valid()) {
+        track_layouts_ref_ = std::move(next_layouts);
+        return;
+    }
 
     if (view_.header.flame_count > 0u) {
         std::uint16_t max_depth = 0u;
@@ -429,7 +437,10 @@ void TimelineController::rebuild_layout_locked() {
         }
         flame_content_h_ = static_cast<float>(static_cast<std::uint32_t>(max_depth) + 1u) * (kSliceRowHeightDp * density_);
     }
-    if (buffer_is_flamegraph_only_) return;
+    if (buffer_is_flamegraph_only_) {
+        track_layouts_ref_ = std::move(next_layouts);
+        return;
+    }
 
     if (view_.header.sched_count > 0u) {
         std::array<std::int32_t, kMaxSchedCpuRows> cpus{};
@@ -464,7 +475,7 @@ void TimelineController::rebuild_layout_locked() {
 
     const std::uint32_t tc = view_.header.track_count;
     total_track_count_ = std::max(view_.header.total_track_count, tc);
-    track_layouts_.reserve(tc);
+    next_layouts->reserve(tc);
     utid_to_track_index_.reserve(tc);
     std::vector<std::uint16_t> max_depths(tc, 1u);
 
@@ -514,15 +525,15 @@ void TimelineController::rebuild_layout_locked() {
         if (tr.kind != proto::kTrackKindCounter && tr.utid > 0) {
             utid_to_track_index_.emplace(tr.utid, t);
         }
-        track_layouts_.push_back(lay);
+        next_layouts->push_back(lay);
         y = lay.y_top + lay.height + gap;
     }
 
     const std::uint32_t state_scan = std::min<std::uint32_t>(view_.header.state_count, 20000u);
     for (std::uint32_t i = 0; i < state_scan; ++i) {
         const auto it = utid_to_track_index_.find(view_.states[i].utid);
-        if (it != utid_to_track_index_.end() && it->second < track_layouts_.size()) {
-            track_layouts_[it->second].has_thread_states = true;
+        if (it != utid_to_track_index_.end() && it->second < next_layouts->size()) {
+            (*next_layouts)[it->second].has_thread_states = true;
         }
     }
 
@@ -532,6 +543,7 @@ void TimelineController::rebuild_layout_locked() {
     // Match Rust viewport_bridge.rs content height 1:1 when provided so scrollY can never
     // overshoot past totalTracks into an empty page (tracks=0).
     total_content_h_ = (header_total_h > 0.0f) ? header_total_h : std::max(0.0f, y);
+    track_layouts_ref_ = std::move(next_layouts);
 }
 
 void TimelineController::clamp_horizontal_view_locked() noexcept {
@@ -587,6 +599,27 @@ void TimelineController::publish_window_snapshot_locked() noexcept {
     snap_needs_refresh_.store(need_ref, std::memory_order_relaxed);
     needs_refresh_cached_.store(need_ref, std::memory_order_release);
     window_seq_.store(seq + 2u, std::memory_order_release);
+    publish_hit_snapshot_locked();
+}
+
+void TimelineController::publish_hit_snapshot_locked() noexcept {
+    std::lock_guard<std::mutex> hlock(hit_snapshot_mutex_);
+    hit_snapshot_.raw_buffer = raw_buffer_ref_;
+    hit_snapshot_.track_layouts = track_layouts_ref_;
+    hit_snapshot_.view = view_;
+    hit_snapshot_.viewport_w = viewport_w_;
+    hit_snapshot_.viewport_h = viewport_h_;
+    hit_snapshot_.density = density_;
+    hit_snapshot_.header_w = header_w_;
+    hit_snapshot_.ruler_h = ruler_h_;
+    hit_snapshot_.jank_strip_h = jank_strip_h_;
+    hit_snapshot_.sched_strip_h = sched_strip_h_;
+    hit_snapshot_.scroll_y = scroll_y_;
+    hit_snapshot_.view_start_ns = view_start_ns_;
+    hit_snapshot_.view_end_ns = view_end_ns_;
+    hit_snapshot_.flame_mode = is_flamegraph_active_locked();
+    hit_snapshot_.sched_cpu_rows = sched_cpu_rows_;
+    hit_snapshot_.sched_cpu_ids = sched_cpu_ids_;
 }
 
 float TimelineController::time_to_x_locked(std::int64_t ts_ns) const noexcept {
@@ -733,9 +766,9 @@ void TimelineController::focus_bug(std::int64_t ts_ns, std::int64_t dur_ns, std:
     focus_to_y_ = scroll_y_;
     selected_ts_ns_ = ts_ns;
 
-    if (track_id >= 0) {
+    if (track_id >= 0 && track_layouts_ref_) {
         const float content_viewport_h = std::max(1.0f, viewport_h_ - ruler_h_ - jank_strip_h_ - sched_strip_h_);
-        for (const auto& lay : track_layouts_) {
+        for (const auto& lay : *track_layouts_ref_) {
             if (lay.track_id == track_id) {
                 const float centered_y = (lay.y_top + lay.height * 0.5f) - (content_viewport_h * 0.5f);
                 focus_to_y_ = std::clamp(centered_y, 0.0f, max_vertical_scroll_locked());
@@ -839,6 +872,16 @@ bool TimelineController::enqueue_area_select(int phase, float x_px, float y_px) 
     return !input_dirty_.exchange(true, std::memory_order_acq_rel);
 }
 
+bool TimelineController::enqueue_selection(
+    std::int32_t item_type, std::int64_t item_id, std::int64_t ts_ns
+) noexcept {
+    pending_sel_type_.store(item_type, std::memory_order_relaxed);
+    pending_sel_id_.store(item_id, std::memory_order_relaxed);
+    pending_sel_ts_ns_.store((item_type == proto::kHitNone) ? -1 : ts_ns, std::memory_order_relaxed);
+    pending_has_selection_.store(true, std::memory_order_release);
+    return !input_dirty_.exchange(true, std::memory_order_acq_rel);
+}
+
 bool TimelineController::has_pending_input() const noexcept {
     return input_dirty_.load(std::memory_order_acquire);
 }
@@ -848,6 +891,10 @@ bool TimelineController::drain_pending_inputs() noexcept {
         return false;
     }
     const bool cancel_req = pending_cancel_input_.exchange(false, std::memory_order_acq_rel);
+    const bool has_sel = pending_has_selection_.exchange(false, std::memory_order_acq_rel);
+    const std::int32_t sel_type = has_sel ? pending_sel_type_.load(std::memory_order_relaxed) : proto::kHitNone;
+    const std::int64_t sel_id = has_sel ? pending_sel_id_.load(std::memory_order_relaxed) : -1;
+    const std::int64_t sel_ts = has_sel ? pending_sel_ts_ns_.load(std::memory_order_relaxed) : -1;
     const std::int64_t dx_fp = pending_scroll_dx_fp_.exchange(0, std::memory_order_relaxed);
     const std::int64_t dy_fp = pending_scroll_dy_fp_.exchange(0, std::memory_order_relaxed);
     const bool has_zoom = pending_has_zoom_.exchange(false, std::memory_order_acq_rel);
@@ -868,6 +915,13 @@ bool TimelineController::drain_pending_inputs() noexcept {
 
     std::lock_guard<std::mutex> lock(mutex_);
     bool mutated = false;
+
+    if (has_sel) {
+        selected_type_ = sel_type;
+        selected_id_ = sel_id;
+        selected_ts_ns_ = sel_ts;
+        mutated = true;
+    }
 
     if (area_clear) {
         area_active_ = false;
@@ -1138,8 +1192,8 @@ void TimelineController::focus_range(std::int64_t ts_start_ns, std::int64_t ts_e
     focus_to_end_ = std::max(target_start + kMinZoomSpanNs, target_end);
     focus_from_y_ = scroll_y_;
     focus_to_y_ = scroll_y_;
-    if (track_id >= 0) {
-        for (const auto& lay : track_layouts_) {
+    if (track_id >= 0 && track_layouts_ref_) {
+        for (const auto& lay : *track_layouts_ref_) {
             if (lay.track_id == track_id) {
                 focus_to_y_ = std::clamp(lay.y_top - 24.0f * density_, 0.0f, max_vertical_scroll_locked());
                 break;
@@ -1152,21 +1206,40 @@ void TimelineController::focus_range(std::int64_t ts_start_ns, std::int64_t ts_e
 
 HitResult TimelineController::hit_test(float x_px, float y_px) const {
     HitResult res{};
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!view_.valid() || y_px < ruler_h_ || y_px > viewport_h_ || x_px < 0.0f || x_px > viewport_w_) {
+    HitSnapshot snap{};
+    {
+        // Zero-contention snapshot grab (< 0.05 ms): NEVER touches `mutex_` or Vulkan queue locks.
+        std::lock_guard<std::mutex> hlock(hit_snapshot_mutex_);
+        snap = hit_snapshot_;
+    }
+    if (!snap.raw_buffer || !snap.view.valid() ||
+        y_px < snap.ruler_h || y_px > snap.viewport_h ||
+        x_px < 0.0f || x_px > snap.viewport_w) {
         return res;
     }
-    res.ts_ns = x_to_time_locked(std::max(header_w_, x_px));
 
-    if (is_flamegraph_active_locked()) {
-        const float top = ruler_h_ + 4.0f * density_;
-        const float row_h = kSliceRowHeightDp * density_;
-        for (std::uint32_t i = 0; i < view_.header.flame_count; ++i) {
-            const auto& f = view_.flames[i];
-            const float rx = f.x_start * viewport_w_;
-            const float rw = f.x_width * viewport_w_;
-            const float ry = top + static_cast<float>(f.depth) * row_h - scroll_y_;
-            if (ry + row_h < ruler_h_ || ry > viewport_h_) continue;
+    const float chart_w = std::max(1.0f, snap.viewport_w - snap.header_w);
+    const std::int64_t span = std::max<std::int64_t>(1, snap.view_end_ns - snap.view_start_ns);
+    auto time_to_x = [&](std::int64_t ts_ns) noexcept -> float {
+        const double rel = static_cast<double>(ts_ns - snap.view_start_ns) / static_cast<double>(span);
+        return snap.header_w + static_cast<float>(rel * static_cast<double>(chart_w));
+    };
+    auto x_to_time = [&](float px) noexcept -> std::int64_t {
+        const double norm = static_cast<double>(px - snap.header_w) / static_cast<double>(chart_w);
+        return snap.view_start_ns + static_cast<std::int64_t>(norm * static_cast<double>(span));
+    };
+
+    res.ts_ns = x_to_time(std::max(snap.header_w, x_px));
+
+    if (snap.flame_mode) {
+        const float top = snap.ruler_h + 4.0f * snap.density;
+        const float row_h = kSliceRowHeightDp * snap.density;
+        for (std::uint32_t i = 0; i < snap.view.header.flame_count; ++i) {
+            const auto& f = snap.view.flames[i];
+            const float rx = f.x_start * snap.viewport_w;
+            const float rw = f.x_width * snap.viewport_w;
+            const float ry = top + static_cast<float>(f.depth) * row_h - snap.scroll_y;
+            if (ry + row_h < snap.ruler_h || ry > snap.viewport_h) continue;
             if (x_px >= rx && x_px <= rx + rw && y_px >= ry && y_px <= ry + row_h) {
                 res.item_type = proto::kHitFlame;
                 res.item_id = static_cast<std::int64_t>(i);
@@ -1176,12 +1249,12 @@ HitResult TimelineController::hit_test(float x_px, float y_px) const {
         return res;
     }
 
-    if (y_px >= ruler_h_ && y_px <= ruler_h_ + jank_strip_h_) {
-        if (x_px < header_w_) return res;
-        for (std::uint32_t i = 0; i < view_.header.jank_count; ++i) {
-            const auto& j = view_.janks[i];
-            const float x0 = time_to_x_locked(j.ts_start_ns);
-            const float x1 = std::max(x0 + 6.0f * density_, time_to_x_locked(j.ts_start_ns + std::max<std::int64_t>(0, j.dur_ns)));
+    if (y_px >= snap.ruler_h && y_px <= snap.ruler_h + snap.jank_strip_h) {
+        if (x_px < snap.header_w) return res;
+        for (std::uint32_t i = 0; i < snap.view.header.jank_count; ++i) {
+            const auto& j = snap.view.janks[i];
+            const float x0 = time_to_x(j.ts_start_ns);
+            const float x1 = std::max(x0 + 6.0f * snap.density, time_to_x(j.ts_start_ns + std::max<std::int64_t>(0, j.dur_ns)));
             if (x_px >= x0 && x_px <= x1) {
                 res.item_type = proto::kHitJank;
                 res.item_id = static_cast<std::int64_t>(i);
@@ -1192,20 +1265,20 @@ HitResult TimelineController::hit_test(float x_px, float y_px) const {
         return res;
     }
 
-    const float content_top = ruler_h_ + jank_strip_h_;
-    const float tracks_top = content_top + sched_strip_h_;
-    if (sched_strip_h_ > 0.0f && y_px >= content_top && y_px < tracks_top) {
-        if (x_px < header_w_) return res;
-        const float sched_row_h = kSchedRowHeightDp * density_;
+    const float content_top = snap.ruler_h + snap.jank_strip_h;
+    const float tracks_top = content_top + snap.sched_strip_h;
+    if (snap.sched_strip_h > 0.0f && y_px >= content_top && y_px < tracks_top) {
+        if (x_px < snap.header_w) return res;
+        const float sched_row_h = kSchedRowHeightDp * snap.density;
         const int hit_row = static_cast<int>((y_px - content_top) / sched_row_h);
-        if (hit_row >= 0 && static_cast<std::uint32_t>(hit_row) < sched_cpu_rows_) {
-            const std::int32_t hit_cpu = sched_cpu_ids_[static_cast<std::size_t>(hit_row)];
-            const std::uint32_t limit = std::min<std::uint32_t>(view_.header.sched_count, 20000u);
+        if (hit_row >= 0 && static_cast<std::uint32_t>(hit_row) < snap.sched_cpu_rows) {
+            const std::int32_t hit_cpu = snap.sched_cpu_ids[static_cast<std::size_t>(hit_row)];
+            const std::uint32_t limit = std::min<std::uint32_t>(snap.view.header.sched_count, 20000u);
             for (std::uint32_t i = 0; i < limit; ++i) {
-                const auto& sh = view_.scheds[i];
+                const auto& sh = snap.view.scheds[i];
                 if (sh.cpu != hit_cpu) continue;
-                const float x0 = time_to_x_locked(sh.ts_start_ns);
-                const float x1 = std::max(x0 + 3.0f * density_, time_to_x_locked(sh.ts_start_ns + std::max<std::int64_t>(0, sh.dur_ns)));
+                const float x0 = time_to_x(sh.ts_start_ns);
+                const float x1 = std::max(x0 + 3.0f * snap.density, time_to_x(sh.ts_start_ns + std::max<std::int64_t>(0, sh.dur_ns)));
                 if (x_px >= x0 && x_px <= x1) {
                     res.item_type = proto::kHitSched;
                     res.item_id = static_cast<std::int64_t>(sh.utid);
@@ -1218,10 +1291,14 @@ HitResult TimelineController::hit_test(float x_px, float y_px) const {
         return res;
     }
 
-    const float local_y = (y_px - tracks_top) + scroll_y_;
-    const float row_h = kSliceRowHeightDp * density_;
-    if (header_w_ > 0.0f && x_px < header_w_) {
-        for (const auto& lay : track_layouts_) {
+    if (!snap.track_layouts) {
+        return res;
+    }
+    const auto& layouts = *snap.track_layouts;
+    const float local_y = (y_px - tracks_top) + snap.scroll_y;
+    const float row_h = kSliceRowHeightDp * snap.density;
+    if (snap.header_w > 0.0f && x_px < snap.header_w) {
+        for (const auto& lay : layouts) {
             if (local_y >= lay.y_top && local_y <= lay.y_top + lay.height) {
                 res.item_type = proto::kHitTrackHeader;
                 res.item_id = lay.track_id;
@@ -1233,15 +1310,15 @@ HitResult TimelineController::hit_test(float x_px, float y_px) const {
     }
 
     std::int64_t best_dur = INT64_MAX;
-    const float touch_min_w = 4.0f * density_;
-    for (std::uint32_t i = 0; i < view_.header.slice_count; ++i) {
-        const auto& sl = view_.slices[i];
-        if (sl.track_index >= track_layouts_.size()) continue;
-        const auto& lay = track_layouts_[sl.track_index];
-        const float sy = lay.y_top + 2.0f * density_ + static_cast<float>(sl.depth) * row_h;
+    const float touch_min_w = 4.0f * snap.density;
+    for (std::uint32_t i = 0; i < snap.view.header.slice_count; ++i) {
+        const auto& sl = snap.view.slices[i];
+        if (sl.track_index >= layouts.size()) continue;
+        const auto& lay = layouts[sl.track_index];
+        const float sy = lay.y_top + 2.0f * snap.density + static_cast<float>(sl.depth) * row_h;
         if (local_y < sy || local_y > sy + row_h) continue;
-        const float x0 = time_to_x_locked(sl.ts_start_ns);
-        const float x1 = std::max(x0 + touch_min_w, time_to_x_locked(sl.ts_start_ns + std::max<std::int64_t>(0, sl.dur_ns)));
+        const float x0 = time_to_x(sl.ts_start_ns);
+        const float x1 = std::max(x0 + touch_min_w, time_to_x(sl.ts_start_ns + std::max<std::int64_t>(0, sl.dur_ns)));
         if (x_px >= x0 && x_px <= x1 && sl.dur_ns <= best_dur) {
             best_dur = sl.dur_ns;
             res.item_type = proto::kHitSlice;
@@ -1464,6 +1541,8 @@ void TimelineController::build_frame_geometry(
     const int tick_count = std::clamp(static_cast<int>(chart_w / (94.0f * density_)), 3, 12);
 
     const bool has_any_timeline_data = view_.valid() && (view_.header.track_count > 0u || view_.header.slice_count > 0u || view_.header.sched_count > 0u || view_.header.jank_count > 0u);
+    static const std::vector<TrackLayout> kEmptyLayouts;
+    const auto& track_layouts = track_layouts_ref_ ? *track_layouts_ref_ : kEmptyLayouts;
 
     struct SelectedSliceOverlay {
         bool valid = false;
@@ -1476,7 +1555,7 @@ void TimelineController::build_frame_geometry(
     std::int64_t guide_ts_ns = selected_ts_ns_;
 
     if (has_any_timeline_data) {
-        for (const auto& lay : track_layouts_) {
+        for (const auto& lay : track_layouts) {
             float sy = tracks_top + lay.y_top - scroll_y_;
             float sh = lay.height;
             const float divider_y = sy + sh;
@@ -1495,11 +1574,11 @@ void TimelineController::build_frame_geometry(
         for (std::uint32_t i = 0; i < state_cnt; ++i) {
             const auto& st = view_.states[i];
             const auto it = utid_to_track_index_.find(st.utid);
-            if (it == utid_to_track_index_.end() || it->second >= track_layouts_.size()) continue;
+            if (it == utid_to_track_index_.end() || it->second >= track_layouts.size()) continue;
             const float x0 = time_to_x_locked(st.ts_start_ns);
             const float x1 = time_to_x_locked(st.ts_start_ns + std::max<std::int64_t>(0, st.dur_ns));
             if (x1 < chart_left || x0 > chart_right || (x1 - x0) < 0.75f) continue;
-            const auto& lay = track_layouts_[it->second];
+            const auto& lay = track_layouts[it->second];
             float sy = tracks_top + lay.y_top - scroll_y_ + lay.height - 4.0f * density_;
             float sh = 3.5f * density_;
             if (!clip_vertical_rect(sy, sh, tracks_top, viewport_h_)) continue;
@@ -1509,7 +1588,7 @@ void TimelineController::build_frame_geometry(
 
         const std::uint32_t sched_limit = std::min<std::uint32_t>(view_.header.sched_count, 20000u);
         if (sched_limit > 0u) {
-            for (const auto& lay : track_layouts_) {
+            for (const auto& lay : track_layouts) {
                 if (lay.accent != TrackAccent::SchedBlue) continue;
                 float sy = tracks_top + lay.y_top - scroll_y_ + 3.0f * density_;
                 float sh = std::max(4.0f, lay.height - 6.0f * density_);
@@ -1544,8 +1623,8 @@ void TimelineController::build_frame_geometry(
             cull::CoalesceKeyBucket bucket{};
             for (std::uint32_t idx : scratch_visible_) {
                 const auto& sl = view_.slices[idx];
-                if (sl.track_index >= track_layouts_.size()) continue;
-                const auto& lay = track_layouts_[sl.track_index];
+                if (sl.track_index >= track_layouts.size()) continue;
+                const auto& lay = track_layouts[sl.track_index];
                 float sy = tracks_top + lay.y_top - scroll_y_ + 2.0f * density_ + static_cast<float>(sl.depth) * row_h;
                 float sh = row_h - 1.5f * density_;
                 if (!clip_vertical_rect(sy, sh, tracks_top, viewport_h_)) continue;
@@ -1608,8 +1687,8 @@ void TimelineController::build_frame_geometry(
             const std::uint32_t counter_fill = (accent_emerald & 0x00FFFFFFu) | 0x3C000000u;
             for (std::uint32_t i = 0; i < view_.header.counter_count; ++i) {
                 const auto& cp = view_.counters[i];
-                if (cp.track_index >= track_layouts_.size()) continue;
-                const auto& lay = track_layouts_[cp.track_index];
+                if (cp.track_index >= track_layouts.size()) continue;
+                const auto& lay = track_layouts[cp.track_index];
                 const float sy = tracks_top + lay.y_top - scroll_y_;
                 if (sy + lay.height < tracks_top || sy > viewport_h_) continue;
                 const auto [vmin, vmax] = min_max[cp.track_index];
@@ -1647,11 +1726,11 @@ void TimelineController::build_frame_geometry(
                 if (it_out == slice_id_to_index_.end() || it_in == slice_id_to_index_.end()) continue;
                 const auto& s_out = view_.slices[it_out->second];
                 const auto& s_in = view_.slices[it_in->second];
-                if (s_out.track_index >= track_layouts_.size() || s_in.track_index >= track_layouts_.size()) continue;
+                if (s_out.track_index >= track_layouts.size() || s_in.track_index >= track_layouts.size()) continue;
                 const float p0x = time_to_x_locked(s_out.ts_start_ns + s_out.dur_ns);
-                const float p0y = tracks_top + track_layouts_[s_out.track_index].y_top - scroll_y_ + (static_cast<float>(s_out.depth) + 0.5f) * row_h;
+                const float p0y = tracks_top + track_layouts[s_out.track_index].y_top - scroll_y_ + (static_cast<float>(s_out.depth) + 0.5f) * row_h;
                 const float p3x = time_to_x_locked(s_in.ts_start_ns);
-                const float p3y = tracks_top + track_layouts_[s_in.track_index].y_top - scroll_y_ + (static_cast<float>(s_in.depth) + 0.5f) * row_h;
+                const float p3y = tracks_top + track_layouts[s_in.track_index].y_top - scroll_y_ + (static_cast<float>(s_in.depth) + 0.5f) * row_h;
                 if ((p0x < chart_left && p3x < chart_left) || (p0x > chart_right && p3x > chart_right)) continue;
                 if ((p0y < tracks_top && p3y < tracks_top) || (p0y > viewport_h_ && p3y > viewport_h_)) continue;
                 const float dx = std::max(28.0f * density_, std::fabs(p3x - p0x) * 0.45f);
@@ -1756,10 +1835,10 @@ void TimelineController::build_frame_geometry(
     std::string_view hud_sv{};
 
     if (show_hud_pill) {
-        const std::size_t total_tracks = std::max<std::size_t>(total_track_count_, track_layouts_.size());
+        const std::size_t total_tracks = std::max<std::size_t>(total_track_count_, track_layouts.size());
         std::size_t first_vis = 0;
         std::size_t last_vis = 0;
-        for (const auto& lay : track_layouts_) {
+        for (const auto& lay : track_layouts) {
             const float sy = tracks_top + lay.y_top - scroll_y_;
             if (sy + lay.height > tracks_top && sy < viewport_h_) {
                 const std::size_t idx1 = static_cast<std::size_t>(lay.track_index) + 1u;
@@ -1898,7 +1977,7 @@ void TimelineController::build_frame_geometry(
         const float lbl_max_w = std::max(0.0f, header_w_ - lbl_x - 4.0f * density_);
         out.rects.push_back(cull::GpuRectInstance{ 0.0f, ruler_h_, header_w_, viewport_h_ - ruler_h_, bg_gutter, 0u, 0.0f, 0.0f });
 
-        for (const auto& lay : track_layouts_) {
+        for (const auto& lay : track_layouts) {
             float sy = tracks_top + lay.y_top - scroll_y_, sh = lay.height;
             const float raw_top = sy, divider_y = sy + sh;
             if (!clip_vertical_rect(sy, sh, tracks_top, viewport_h_)) continue;

@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -133,6 +134,7 @@ public:
     bool enqueue_pinch_zoom(float focal_x_px, float scale_factor) noexcept;
     bool enqueue_fling(float velocity_x_px_s, float velocity_y_px_s) noexcept;
     bool enqueue_area_select(int phase, float x_px, float y_px) noexcept;
+    bool enqueue_selection(std::int32_t item_type, std::int64_t item_id, std::int64_t ts_ns) noexcept;
     /// Called strictly on the render thread once per vsync tick to apply batched touch deltas.
     bool drain_pending_inputs() noexcept;
     [[nodiscard]] bool has_pending_input() const noexcept;
@@ -218,6 +220,7 @@ private:
     void clamp_vertical_scroll_locked() noexcept;
     void clamp_view_locked() noexcept;
     void publish_window_snapshot_locked() noexcept;
+    void publish_hit_snapshot_locked() noexcept;
     [[nodiscard]] bool needs_viewport_refresh_locked() const noexcept;
     [[nodiscard]] bool is_flamegraph_buffer_locked() const noexcept;
     [[nodiscard]] bool is_flamegraph_active_locked() const noexcept;
@@ -281,12 +284,36 @@ private:
         std::vector<GpuLineVertex>& lines
     ) const;
 
+    struct HitSnapshot {
+        std::shared_ptr<const std::vector<std::uint8_t>> raw_buffer;
+        std::shared_ptr<const std::vector<TrackLayout>> track_layouts;
+        proto::ViewportView view{};
+        float viewport_w = 1080.0f;
+        float viewport_h = 2200.0f;
+        float density = 2.75f;
+        float header_w = 259.2f;
+        float ruler_h = 93.5f;
+        float jank_strip_h = 49.5f;
+        float sched_strip_h = 0.0f;
+        float scroll_y = 0.0f;
+        std::int64_t view_start_ns = 0;
+        std::int64_t view_end_ns = 1'000'000'000LL;
+        bool flame_mode = false;
+        std::uint32_t sched_cpu_rows = 0u;
+        std::array<std::int32_t, kMaxSchedCpuRows> sched_cpu_ids{};
+    };
+
     mutable std::mutex mutex_;
-    std::vector<std::uint8_t> raw_buffer_;
+    std::shared_ptr<const std::vector<std::uint8_t>> raw_buffer_ref_;
     proto::ViewportView view_{};
-    std::vector<TrackLayout> track_layouts_;
+    std::shared_ptr<const std::vector<TrackLayout>> track_layouts_ref_;
     std::unordered_map<std::int64_t, std::size_t> slice_id_to_index_;
     std::unordered_map<std::int32_t, std::uint32_t> utid_to_track_index_;
+
+    // Dedicated lightweight mutex swapped in < 0.05 ms on upload/camera update so
+    // nativeHitTest NEVER contends with build_frame_geometry or Vulkan presentation.
+    mutable std::mutex hit_snapshot_mutex_;
+    HitSnapshot hit_snapshot_{};
 
     float viewport_w_ = 1080.0f;
     float viewport_h_ = 2200.0f;
@@ -340,6 +367,10 @@ private:
     std::atomic<bool> pending_area_finish_{ false };
     std::atomic<bool> pending_area_clear_{ false };
     std::atomic<bool> pending_cancel_input_{ false };
+    std::atomic<bool> pending_has_selection_{ false };
+    std::atomic<std::int32_t> pending_sel_type_{ proto::kHitNone };
+    std::atomic<std::int64_t> pending_sel_id_{ -1 };
+    std::atomic<std::int64_t> pending_sel_ts_ns_{ -1 };
     std::atomic<bool> input_dirty_{ false };
 
     // Lock-free seqlock viewport snapshot for zero-contention main-thread polling.

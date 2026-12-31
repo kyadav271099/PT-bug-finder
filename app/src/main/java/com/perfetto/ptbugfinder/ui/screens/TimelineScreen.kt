@@ -1,5 +1,7 @@
 package com.perfetto.ptbugfinder.ui.screens
 
+import android.os.Build
+import android.view.View
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -59,10 +61,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -754,14 +760,26 @@ fun AndroidAppPickerSheet(
     onSelectProcess: (Long?) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val rootView = LocalView.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val consumeClick = remember { MutableInteractionSource() }
     val scrimClick = remember { MutableInteractionSource() }
-    val hideKeyboardAndClearFocus: () -> Unit = remember(focusManager, keyboardController) {
+    var hasPickerInputFocus by remember { mutableStateOf(false) }
+    val hideKeyboardAndClearFocus: () -> Unit = remember(focusManager, keyboardController, rootView) {
         {
-            focusManager.clearFocus(force = true)
-            keyboardController?.hide()
+            val imeVisible = isImeVisible(rootView)
+            if (hasPickerInputFocus || imeVisible) {
+                if (hasPickerInputFocus) {
+                    focusManager.clearFocus(force = true)
+                    hasPickerInputFocus = false
+                } else {
+                    focusManager.clearFocus(force = false)
+                }
+                if (imeVisible) {
+                    keyboardController?.hide()
+                }
+            }
         }
     }
     val dismissAndHide: () -> Unit = remember(hideKeyboardAndClearFocus, onDismiss) {
@@ -777,10 +795,9 @@ fun AndroidAppPickerSheet(
         }
     }
 
-    DisposableEffect(focusManager, keyboardController) {
+    DisposableEffect(hideKeyboardAndClearFocus) {
         onDispose {
-            focusManager.clearFocus(force = true)
-            keyboardController?.hide()
+            hideKeyboardAndClearFocus()
         }
     }
 
@@ -864,6 +881,7 @@ fun AndroidAppPickerSheet(
                     shape = FlatCardShape,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .onFocusChanged { hasPickerInputFocus = it.isFocused }
                         .testTag("app_picker_search_input"),
                 )
 
@@ -1257,4 +1275,13 @@ private fun TrackSidebarPane(
     }
 }
 
+private fun isImeVisible(view: View): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        view.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true
+    } else {
+        ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+    }
+}
+
 private fun Double.format2(): String = String.format(Locale.US, "%.2f", this)
+

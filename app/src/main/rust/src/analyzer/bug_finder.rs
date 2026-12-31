@@ -3,9 +3,9 @@
 
 use std::path::Path;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
 use crate::db::open_readonly_at;
 use crate::models::{
@@ -92,13 +92,31 @@ pub fn analyze_trace(
         detect_cpu_thermal_and_overhead,
     ];
 
-    let results: Vec<EngineResult<Vec<BugFinding>>> = detectors
-        .par_iter()
-        .map(|detector| {
-            let conn = open_readonly_at(db_path, budget, start_ts_ns, end_ts_ns)?;
-            detector(&conn, scope)
-        })
-        .collect();
+    // Bound background bug scanning to at most 2 `ptbf-work-*` threads so user interaction
+    // and Vulkan rendering never suffer CPU starvation during trace analysis.
+    let scan_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .thread_name(|i| format!("ptbf-work-{i}"))
+        .build()
+        .ok();
+    let results: Vec<EngineResult<Vec<BugFinding>>> = match scan_pool {
+        Some(ref pool) => pool.install(|| {
+            detectors
+                .par_iter()
+                .map(|detector| {
+                    let conn = open_readonly_at(db_path, budget, start_ts_ns, end_ts_ns)?;
+                    detector(&conn, scope)
+                })
+                .collect()
+        }),
+        None => detectors
+            .iter()
+            .map(|detector| {
+                let conn = open_readonly_at(db_path, budget, start_ts_ns, end_ts_ns)?;
+                detector(&conn, scope)
+            })
+            .collect(),
+    };
 
     let mut findings: Vec<BugFinding> = Vec::new();
     for res in results {
@@ -408,15 +426,15 @@ fn detect_anrs_and_main_thread_stalls(
     scope: AnalysisScope,
 ) -> EngineResult<Vec<BugFinding>> {
     let mut out = Vec::new();
-    let f = scope.slice_filter("ts");
-    let extra = if f.is_empty() {
-        String::new()
-    } else {
-        format!("AND {}", f.replace("ts.upid", "t.upid"))
-    };
+    let mut stall_candidates: Vec<BugFinding> = Vec::new();
 
     let max_dur = scope.max_valid_dur_ns;
-    let min_ts = scope.trace_min_ts;
+    let min_ts = scope.trace_min_ts.max(scope.ts_start.unwrap_or(0));
+    let max_ts_bound = scope.ts_end.unwrap_or(i64::MAX);
+    let upid_extra = match scope.upid.filter(|&u| u > 0) {
+        Some(u) => format!("AND t.upid = {u} AND t.upid > 0"),
+        None => String::new(),
+    };
     let kthread_exclude =
         "AND LOWER(t.name) NOT LIKE 'rcu%' \
          AND LOWER(t.name) NOT LIKE 'kworker/%' \
@@ -430,113 +448,295 @@ fn detect_anrs_and_main_thread_stalls(
          AND LOWER(t.name) NOT LIKE 'sensors.%' \
          AND LOWER(t.name) NOT LIKE 'sensors@%' \
          AND LOWER(t.name) NOT LIKE 'sensors_%'";
-    let sql = format!(
-        "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, t.name, t.tid, t.utid, p.name, t.upid, COALESCE(p.package_name, ''), t.is_main_thread
-         FROM thread_state ts
-         JOIN thread t ON t.utid = ts.utid
-         LEFT JOIN process p ON p.upid = t.upid
-         WHERE (t.is_main_thread = 1 OR (p.pid > 0 AND t.tid = p.pid) OR LOWER(t.name) = 'renderthread')
-           AND ts.ts >= {min_ts} AND ts.dur <= {max_dur} {kthread_exclude} {extra}
-           AND (
-             ((UPPER(ts.state) = 'D' OR ts.io_wait = 1) AND ts.dur >= 16000000)
-             OR (UPPER(ts.state) IN ('R', 'R+', 'RUNNABLE') AND ts.dur >= 16000000)
-             OR (
-               (t.is_main_thread = 1 OR (p.pid > 0 AND t.tid = p.pid))
-               AND UPPER(ts.state) IN ('S', 'SLEEPING')
-               AND ts.io_wait = 0
-               AND ts.dur >= 100000000
-               AND EXISTS (
-                 SELECT 1 FROM slice s
-                 JOIN track tr ON s.track_id = tr.id
-                 WHERE tr.utid = ts.utid
-                   AND s.dur >= 100000000
-                   AND s.ts <= ts.ts
-                   AND (s.ts + s.dur) >= (ts.ts + ts.dur)
-                   AND s.name NOT LIKE '%epoll%'
-                   AND s.name NOT LIKE '%nativePollOnce%'
-                   AND s.name NOT LIKE '%waitForever%'
-                   AND s.name NOT LIKE '%Looper%'
-               )
-             )
-           )
-         ORDER BY ts.dur DESC LIMIT 60"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        let ts: i64 = r.get(0)?;
-        let dur: i64 = r.get(1)?;
-        let state: String = r.get(2)?;
-        let io_wait: i32 = r.get(3)?;
-        let tname: String = r.get(4)?;
-        if crate::parser::perfetto_decoder::is_foreign_daemon_thread(&tname) {
-            continue;
-        }
-        let tid: i32 = r.get(5)?;
-        let raw_pname: String = r.get::<_, Option<String>>(7)?.unwrap_or_default();
-        let upid: Option<i64> = r.get::<_, Option<i64>>(8)?.filter(|&u| u > 0);
-        let pkg_only: String = r.get::<_, Option<String>>(9)?.unwrap_or_default();
-        let is_main_flag: i32 = r.get::<_, i32>(10).unwrap_or(0);
-        let pkg = if !pkg_only.is_empty() { pkg_only } else { raw_pname };
-        let ms = dur as f64 / 1_000_000.0;
-        let state_up = state.trim().to_ascii_uppercase();
-        let is_io = io_wait == 1 || state_up == "D";
-        let is_runnable = state_up == "R" || state_up == "R+" || state_up == "RUNNABLE";
-        let display_thread = if is_main_flag != 0 || tname.eq_ignore_ascii_case("main") {
-            String::from("main")
-        } else {
-            tname.clone()
-        };
 
-        let severity = if is_io {
-            if dur >= 100_000_000 { Severity::Critical } else { Severity::High }
-        } else if is_runnable {
-            if dur >= 100_000_000 { Severity::High } else { Severity::Medium }
-        } else if dur >= 500_000_000 {
-            Severity::Critical
-        } else {
-            Severity::High
-        };
-
-        let cause_label = if is_io {
-            "D-state Uninterruptible I/O"
-        } else if is_runnable {
-            "Runnable CPU Starvation"
-        } else {
-            "Sleeping While Blocked Inside Active Slice"
-        };
-
-        let title = if is_io {
-            format!("UI/Render I/O stall {ms:.1} ms ({cause_label})")
-        } else if is_runnable {
-            format!("CPU starvation on {display_thread}: runnable {ms:.1} ms")
-        } else if dur >= 5_000_000_000 {
-            format!("ANR Risk: UI thread blocked {ms:.1} ms ({cause_label})")
-        } else {
-            format!("Visible Freeze: UI blocked {ms:.1} ms inside active slice")
-        };
-
-        out.push(BugFinding {
-            id: String::new(),
-            severity,
-            category: String::from("ANR & Main-Thread Stalls"),
-            title,
-            ts_ns: ts,
-            dur_ns: dur,
-            thread_name: display_thread.clone(),
-            tid,
-            slice_id: None,
-            upid,
-            package_name: pkg.clone(),
-            evidence_summary: format!("Process '{pkg}' thread '{display_thread}' ({tname}) stayed in '{state}' (io_wait={io_wait}) for {ms:.2} ms."),
-            root_cause: cause_label.to_string(),
-            improvement_action: match cause_label {
-                "D-state Uninterruptible I/O" => "Move file, SQLite, SharedPreferences/DataStore, and asset reads off Dispatchers.Main onto Dispatchers.IO.".into(),
-                "Runnable CPU Starvation" => "Lower background thread priorities (Process.THREAD_PRIORITY_BACKGROUND) and avoid saturating cores during UI frames.".into(),
-                _ => "Inspect the enclosing active UI/lock/binder slice at this timestamp; move blocking waits off the main thread onto suspending coroutines.".into(),
-            },
-        });
+    // Step 1: Collect candidate main/RenderThread utids once (typically < 100 threads).
+    #[derive(Clone)]
+    struct CandThread {
+        tid: i32,
+        tname: String,
+        display_thread: String,
+        upid: Option<i64>,
+        pkg: String,
+        is_ui_main: bool,
     }
+    let mut cand_threads: AHashMap<i64, CandThread> = AHashMap::new();
+    let mut cand_utids: Vec<i64> = Vec::new();
+    {
+        let thr_sql = format!(
+            "SELECT t.utid, t.tid, t.name, t.upid, t.is_main_thread,
+                    COALESCE(p.package_name, ''), COALESCE(p.name, ''), COALESCE(p.pid, 0)
+             FROM thread t
+             LEFT JOIN process p ON p.upid = t.upid
+             WHERE (t.is_main_thread = 1 OR (p.pid > 0 AND t.tid = p.pid) OR LOWER(t.name) = 'renderthread')
+               {kthread_exclude} {upid_extra}"
+        );
+        let mut stmt = conn.prepare(&thr_sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let utid: i64 = r.get(0)?;
+            let tid: i32 = r.get(1)?;
+            let tname: String = r.get(2)?;
+            if crate::parser::perfetto_decoder::is_foreign_daemon_thread(&tname) {
+                continue;
+            }
+            let upid: Option<i64> = r.get::<_, Option<i64>>(3)?.filter(|&u| u > 0);
+            let is_main_flag: i32 = r.get::<_, i32>(4).unwrap_or(0);
+            let pkg_only: String = r.get::<_, Option<String>>(5)?.unwrap_or_default();
+            let raw_pname: String = r.get::<_, Option<String>>(6)?.unwrap_or_default();
+            let pid: i32 = r.get::<_, i32>(7).unwrap_or(0);
+            let is_ui_main = is_main_flag != 0 || (pid > 0 && tid == pid);
+            let pkg = if !pkg_only.is_empty() { pkg_only } else { raw_pname };
+            let display_thread = if is_main_flag != 0 || tname.eq_ignore_ascii_case("main") {
+                String::from("main")
+            } else {
+                tname.clone()
+            };
+            cand_threads.insert(
+                utid,
+                CandThread {
+                    tid,
+                    tname,
+                    display_thread,
+                    upid,
+                    pkg,
+                    is_ui_main,
+                },
+            );
+            cand_utids.push(utid);
+        }
+    }
+
+    // Step 2: Indexed D-state / I/O and Runnable CPU starvation query per candidate utid.
+    if !cand_utids.is_empty() {
+        let mut dr_stmt = conn.prepare(
+            "SELECT ts, dur, state, io_wait
+             FROM thread_state
+             WHERE utid = ?1
+               AND ts >= ?2 AND ts <= ?3
+               AND dur >= 16000000 AND dur <= ?4
+               AND (UPPER(state) IN ('D', 'R', 'R+', 'RUNNABLE') OR io_wait = 1)
+             ORDER BY dur DESC
+             LIMIT 8",
+        )?;
+        for &utid in &cand_utids {
+            let Some(ct) = cand_threads.get(&utid) else {
+                continue;
+            };
+            let mut rows = dr_stmt.query(params![utid, min_ts, max_ts_bound, max_dur])?;
+            while let Some(r) = rows.next()? {
+                let ts: i64 = r.get(0)?;
+                let dur: i64 = r.get(1)?;
+                let state: String = r.get(2)?;
+                let io_wait: i32 = r.get(3)?;
+                let ms = dur as f64 / 1_000_000.0;
+                let state_up = state.trim().to_ascii_uppercase();
+                let is_io = io_wait == 1 || state_up == "D";
+                let severity = if is_io {
+                    if dur >= 100_000_000 { Severity::Critical } else { Severity::High }
+                } else if dur >= 100_000_000 {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                };
+                let cause_label = if is_io {
+                    "D-state Uninterruptible I/O"
+                } else {
+                    "Runnable CPU Starvation"
+                };
+                let title = if is_io {
+                    format!("UI/Render I/O stall {ms:.1} ms ({cause_label})")
+                } else {
+                    format!("CPU starvation on {}: runnable {ms:.1} ms", ct.display_thread)
+                };
+                stall_candidates.push(BugFinding {
+                    id: String::new(),
+                    severity,
+                    category: String::from("ANR & Main-Thread Stalls"),
+                    title,
+                    ts_ns: ts,
+                    dur_ns: dur,
+                    thread_name: ct.display_thread.clone(),
+                    tid: ct.tid,
+                    slice_id: None,
+                    upid: ct.upid,
+                    package_name: ct.pkg.clone(),
+                    evidence_summary: format!(
+                        "Process '{}' thread '{}' ({}) stayed in '{}' (io_wait={io_wait}) for {ms:.2} ms.",
+                        ct.pkg, ct.display_thread, ct.tname, state
+                    ),
+                    root_cause: cause_label.to_string(),
+                    improvement_action: if is_io {
+                        "Move file, SQLite, SharedPreferences/DataStore, and asset reads off Dispatchers.Main onto Dispatchers.IO.".into()
+                    } else {
+                        "Lower background thread priorities (Process.THREAD_PRIORITY_BACKGROUND) and avoid saturating cores during UI frames.".into()
+                    },
+                });
+            }
+        }
+    }
+
+    // Step 3: Replace the slow correlated EXISTS scan over thread_state with a two-phase
+    // indexed lookup: top 200 long active main/RenderThread slices -> idx_state_utid_ts overlap.
+    if !cand_utids.is_empty() {
+        let mut track_ids: Vec<i64> = Vec::new();
+        for chunk in cand_utids.chunks(250) {
+            let utid_csv = chunk
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let tr_sql = format!(
+                "SELECT id FROM track WHERE track_type = 'thread' AND utid IN ({utid_csv})"
+            );
+            if let Ok(mut tstmt) = conn.prepare(&tr_sql) {
+                if let Ok(mut trows) = tstmt.query([]) {
+                    while let Ok(Some(r)) = trows.next() {
+                        if let Ok(tid_val) = r.get::<_, i64>(0) {
+                            track_ids.push(tid_val);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut active_slices: Vec<(i64, i64, i64, String, i64)> = Vec::new();
+        if !track_ids.is_empty() {
+            let mut slice_time_extra = String::new();
+            if let Some(t0) = scope.ts_start {
+                slice_time_extra.push_str(&format!(" AND (s.ts + s.dur) >= {t0}"));
+            }
+            if let Some(t1) = scope.ts_end {
+                slice_time_extra.push_str(&format!(" AND s.ts <= {t1}"));
+            }
+            for chunk in track_ids.chunks(250) {
+                let tr_csv = chunk
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let act_sql = format!(
+                    "SELECT s.id, s.ts, s.dur, s.name, tr.utid
+                     FROM slice s
+                     JOIN track tr ON tr.id = s.track_id
+                     WHERE s.track_id IN ({tr_csv})
+                       AND COALESCE(s.is_incomplete, 0) = 0
+                       AND s.dur >= 100000000
+                       AND s.dur <= 30000000000
+                       AND s.name NOT LIKE '%epoll%'
+                       AND s.name NOT LIKE '%nativePollOnce%'
+                       AND s.name NOT LIKE '%waitForever%'
+                       AND s.name NOT LIKE '%Looper%'
+                       AND s.name NOT LIKE '%waiting for GPU completion%'
+                       {slice_time_extra}
+                     ORDER BY s.dur DESC
+                     LIMIT 200"
+                );
+                if let Ok(mut astmt) = conn.prepare(&act_sql) {
+                    if let Ok(mut arows) = astmt.query([]) {
+                        while let Ok(Some(r)) = arows.next() {
+                            if let (Ok(sid), Ok(sts), Ok(sdur), Ok(sname), Ok(utid)) = (
+                                r.get::<_, i64>(0),
+                                r.get::<_, i64>(1),
+                                r.get::<_, i64>(2),
+                                r.get::<_, String>(3),
+                                r.get::<_, i64>(4),
+                            ) {
+                                active_slices.push((sid, sts, sdur, sname, utid));
+                            }
+                        }
+                    }
+                }
+            }
+            active_slices.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+            active_slices.truncate(200);
+        }
+
+        if !active_slices.is_empty() {
+            let mut ov_stmt = conn.prepare(
+                "SELECT ts, dur, state, io_wait
+                 FROM thread_state
+                 WHERE utid = ?1
+                   AND ts >= ?4 AND ts < ?3 AND (ts + dur) > ?2
+                   AND (UPPER(state) IN ('S', 'SLEEPING', 'D') OR io_wait = 1)
+                   AND dur >= 100000000
+                 ORDER BY dur DESC
+                 LIMIT 4",
+            )?;
+            let mut seen_stalls: AHashSet<(i64, i64)> = AHashSet::new();
+            for (sid, s_ts, s_dur, s_name, utid) in active_slices {
+                let Some(ct) = cand_threads.get(&utid) else {
+                    continue;
+                };
+                let s_end = s_ts.saturating_add(s_dur);
+                let lookback = s_ts.saturating_sub(30_000_000_000);
+                let mut rows = ov_stmt.query(params![utid, s_ts, s_end, lookback])?;
+                while let Some(r) = rows.next()? {
+                    let st_ts: i64 = r.get(0)?;
+                    let st_dur: i64 = r.get(1)?;
+                    let state: String = r.get(2)?;
+                    let io_wait: i32 = r.get(3)?;
+                    let state_up = state.trim().to_ascii_uppercase();
+                    let is_io = io_wait == 1 || state_up == "D";
+                    // Skip normal sleeping waits on RenderThread unless uninterruptible I/O.
+                    if !is_io && !ct.is_ui_main {
+                        continue;
+                    }
+                    let ov_dur = st_ts
+                        .saturating_add(st_dur)
+                        .min(s_end)
+                        .saturating_sub(st_ts.max(s_ts));
+                    if ov_dur < 100_000_000 || !seen_stalls.insert((utid, st_ts)) {
+                        continue;
+                    }
+                    let ms = ov_dur as f64 / 1_000_000.0;
+                    let severity = if is_io || ov_dur >= 500_000_000 {
+                        Severity::Critical
+                    } else {
+                        Severity::High
+                    };
+                    let cause_label = if is_io {
+                        "D-state Uninterruptible I/O"
+                    } else {
+                        "Sleeping While Blocked Inside Active Slice"
+                    };
+                    let title = if is_io {
+                        format!("UI/Render I/O stall {ms:.1} ms inside '{s_name}'")
+                    } else if ov_dur >= 5_000_000_000 {
+                        format!("ANR Risk: UI thread blocked {ms:.1} ms ({cause_label})")
+                    } else {
+                        format!("Visible Freeze: UI blocked {ms:.1} ms inside '{s_name}'")
+                    };
+                    stall_candidates.push(BugFinding {
+                        id: String::new(),
+                        severity,
+                        category: String::from("ANR & Main-Thread Stalls"),
+                        title,
+                        ts_ns: st_ts.max(s_ts),
+                        dur_ns: ov_dur,
+                        thread_name: ct.display_thread.clone(),
+                        tid: ct.tid,
+                        slice_id: Some(sid),
+                        upid: ct.upid,
+                        package_name: ct.pkg.clone(),
+                        evidence_summary: format!(
+                            "Process '{}' thread '{}' ({}) spent {ms:.2} ms in '{state}' (io_wait={io_wait}) inside active slice '{s_name}'.",
+                            ct.pkg, ct.display_thread, ct.tname
+                        ),
+                        root_cause: cause_label.to_string(),
+                        improvement_action: if is_io {
+                            "Move file, SQLite, SharedPreferences/DataStore, and asset reads off Dispatchers.Main onto Dispatchers.IO.".into()
+                        } else {
+                            "Inspect the enclosing active UI/lock/binder slice at this timestamp; move blocking waits off the main thread onto suspending coroutines.".into()
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    stall_candidates.sort_by(|a, b| b.dur_ns.cmp(&a.dur_ns));
+    stall_candidates.truncate(60);
+    out.extend(stall_candidates);
 
     // Also catch long Choreographer#doFrame / MessageQueue stalls directly from slices.
     let sf = scope.slice_filter("s");
@@ -787,6 +987,7 @@ fn detect_jank_compose_and_gpu(
                        s.name LIKE '%DrawFrame%'
                        OR s.name LIKE '%Recompose%'
                        OR s.name LIKE '%Compose:%'
+                       OR s.name LIKE '%dequeueBuffer%'
                        OR COALESCE(t.name, '') LIKE '%RenderThread%'
                    )
                    AND s.dur >= 12000000
@@ -795,6 +996,7 @@ fn detect_jank_compose_and_gpu(
                    s.name NOT LIKE '%DrawFrame%'
                    AND s.name NOT LIKE '%Recompose%'
                    AND s.name NOT LIKE '%Compose:%'
+                   AND s.name NOT LIKE '%dequeueBuffer%'
                    AND COALESCE(t.name, '') NOT LIKE '%RenderThread%'
                    AND s.dur >= 4000000
                )
@@ -819,7 +1021,8 @@ fn detect_jank_compose_and_gpu(
         let is_drawframe = name.contains("DrawFrame");
         let is_render_thread = tname.contains("RenderThread");
         let is_compose = name.contains("Recompose") || name.contains("Compose:");
-        if (is_drawframe || is_render_thread || is_compose) && ms < 12.0 {
+        let is_dequeue_buffer = name.contains("dequeueBuffer");
+        if (is_drawframe || is_render_thread || is_compose || is_dequeue_buffer) && ms < 12.0 {
             continue;
         }
         let is_angle = name.contains("ANGLE") || name.contains("rx::");

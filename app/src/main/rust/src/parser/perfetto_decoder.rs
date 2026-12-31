@@ -24,12 +24,29 @@ use crate::parser::proto_wire::{
 };
 
 const MAX_COMPRESSED_DEPTH: u8 = 4;
-const MAX_PENDING_SLICE_EVENTS: usize = 100_000;
-const MAX_PENDING_ASYNC_EVENTS: usize = 100_000;
-const MAX_PENDING_SCHED_EVENTS: usize = 100_000;
+const MAX_PENDING_SLICE_EVENTS: usize = 150_000;
+const MAX_PENDING_ASYNC_EVENTS: usize = 150_000;
+const MAX_PENDING_SCHED_EVENTS: usize = 150_000;
+const EMERGENCY_PENDING_CAP: usize = 600_000;
 const STAGING_SHRINK_CAP: usize = 16_384;
-const REORDER_OVERLAP_NS: i64 = 5_000_000_000;
+const WATERMARK_NS: i64 = 10_000_000_000;
+const EMERGENCY_WATERMARK_NS: i64 = 1_000_000_000;
+const STALE_UI_SLICE_MAX_NS: i64 = 15_000_000_000;
 const MAX_INTERMEDIATE_SPAN_NS: i64 = 86_400_000_000_000;
+
+/// Returns true for UI/frame/input slices that must never remain falsely open across seconds
+/// of idle gaps or reopened frames without closing their predecessor.
+#[inline]
+fn is_guarded_ui_slice_name(name: &str) -> bool {
+    name.contains("Choreographer#doFrame")
+        || name.contains("traversal")
+        || name.starts_with("draw-")
+        || name.contains("measureAndLayout")
+        || name.contains("Recomposer:")
+        || name == "input"
+        || name.starts_with("input")
+        || name.contains("InputConsumer")
+}
 
 /// Returns true for Linux kernel threads or system/vendor daemons (e.g. `fas_looper`,
 /// `sensors.*`, `rcu*`, `kworker/*`) that must never be attributed to user Android apps.
@@ -71,6 +88,7 @@ fn hash_cookie(s: &str) -> u64 {
 struct PendingSliceEvent {
     track_id: i64,
     ts: i64,
+    seq_order: u64,
     slice_id: i64,
     arg_set_id: i64, // -1 = None
     utid: i64,       // -1 = None
@@ -196,6 +214,10 @@ pub struct PerfettoDecoder {
     max_seen_slice_ts: i64,
     max_seen_async_ts: i64,
     max_seen_sched_ts: i64,
+    next_slice_seq: u64,
+    next_slice_flush_at: usize,
+    next_async_flush_at: usize,
+    next_sched_flush_at: usize,
     open_flows: AHashMap<i64, i64>,
     active_sched: AHashMap<i32, PendingSched>,
     active_state: AHashMap<i64, PendingThreadState>,
@@ -234,6 +256,10 @@ impl PerfettoDecoder {
             max_seen_slice_ts: 0,
             max_seen_async_ts: 0,
             max_seen_sched_ts: 0,
+            next_slice_seq: 0,
+            next_slice_flush_at: MAX_PENDING_SLICE_EVENTS,
+            next_async_flush_at: MAX_PENDING_ASYNC_EVENTS,
+            next_sched_flush_at: MAX_PENDING_SCHED_EVENTS,
             open_flows: AHashMap::new(),
             active_sched: AHashMap::new(),
             active_state: AHashMap::new(),
@@ -1087,6 +1113,7 @@ impl PerfettoDecoder {
                     PendingSliceEvent {
                         track_id,
                         ts: ts_ns,
+                        seq_order: 0,
                         slice_id: sid,
                         arg_set_id: arg_set_id.unwrap_or(-1),
                         utid: utid.unwrap_or(-1),
@@ -1107,6 +1134,7 @@ impl PerfettoDecoder {
                     PendingSliceEvent {
                         track_id,
                         ts: ts_ns,
+                        seq_order: 0,
                         slice_id: 0,
                         arg_set_id: -1,
                         utid: utid.unwrap_or(-1),
@@ -1130,6 +1158,7 @@ impl PerfettoDecoder {
                     PendingSliceEvent {
                         track_id,
                         ts: ts_ns,
+                        seq_order: 0,
                         slice_id: sid,
                         arg_set_id: arg_set_id.unwrap_or(-1),
                         utid: utid.unwrap_or(-1),
@@ -1637,6 +1666,7 @@ impl PerfettoDecoder {
                     PendingSliceEvent {
                         track_id,
                         ts: ts_ns,
+                        seq_order: 0,
                         slice_id: sid,
                         arg_set_id: -1,
                         utid,
@@ -1657,6 +1687,7 @@ impl PerfettoDecoder {
                     PendingSliceEvent {
                         track_id,
                         ts: ts_ns,
+                        seq_order: 0,
                         slice_id: 0,
                         arg_set_id: -1,
                         utid,
@@ -1681,6 +1712,7 @@ impl PerfettoDecoder {
                     PendingSliceEvent {
                         track_id,
                         ts: ts_ns,
+                        seq_order: 0,
                         slice_id: sid,
                         arg_set_id: -1,
                         utid,
@@ -2393,21 +2425,32 @@ impl PerfettoDecoder {
 
     fn push_pending_slice(
         &mut self,
-        ev: PendingSliceEvent,
+        mut ev: PendingSliceEvent,
         sink: &mut IngestSink<'_>,
     ) -> EngineResult<()> {
+        ev.seq_order = self.next_slice_seq;
+        self.next_slice_seq = self.next_slice_seq.wrapping_add(1);
         if ev.ts > self.max_seen_slice_ts {
             self.max_seen_slice_ts = ev.ts;
         }
         self.pending_slice_events.push(ev);
-        if self.pending_slice_events.len() >= MAX_PENDING_SLICE_EVENTS {
-            let cutoff = self.max_seen_slice_ts.saturating_sub(REORDER_OVERLAP_NS);
+        if self.pending_slice_events.len() >= self.next_slice_flush_at {
+            // Retain a strict 10s reorder watermark during intermediate flushes so out-of-order
+            // per-CPU ftrace B/E pairs stay intact until finish(). Only step down to 1s under an
+            // extreme single-window burst (> 600K events).
+            let watermark = if self.pending_slice_events.len() >= EMERGENCY_PENDING_CAP {
+                EMERGENCY_WATERMARK_NS
+            } else {
+                WATERMARK_NS
+            };
+            let cutoff = self.max_seen_slice_ts.saturating_sub(watermark);
             if cutoff > MIN_VALID_TRACE_TS_NS {
                 self.replay_slice_events(Some(cutoff), MAX_INTERMEDIATE_SPAN_NS, sink)?;
             }
-            // If a dense burst kept all events within REORDER_OVERLAP_NS, drain immediately so RSS stays capped.
             if self.pending_slice_events.len() >= MAX_PENDING_SLICE_EVENTS {
-                self.replay_slice_events(None, MAX_INTERMEDIATE_SPAN_NS, sink)?;
+                self.next_slice_flush_at = self.pending_slice_events.len().saturating_add(50_000);
+            } else {
+                self.next_slice_flush_at = MAX_PENDING_SLICE_EVENTS;
             }
             sink.flush_all()?;
         }
@@ -2423,13 +2466,20 @@ impl PerfettoDecoder {
             self.max_seen_async_ts = ev.ts;
         }
         self.pending_async_events.push(ev);
-        if self.pending_async_events.len() >= MAX_PENDING_ASYNC_EVENTS {
-            let cutoff = self.max_seen_async_ts.saturating_sub(REORDER_OVERLAP_NS);
+        if self.pending_async_events.len() >= self.next_async_flush_at {
+            let watermark = if self.pending_async_events.len() >= EMERGENCY_PENDING_CAP {
+                EMERGENCY_WATERMARK_NS
+            } else {
+                WATERMARK_NS
+            };
+            let cutoff = self.max_seen_async_ts.saturating_sub(watermark);
             if cutoff > MIN_VALID_TRACE_TS_NS {
                 self.replay_async_events(Some(cutoff), MAX_INTERMEDIATE_SPAN_NS, sink)?;
             }
             if self.pending_async_events.len() >= MAX_PENDING_ASYNC_EVENTS {
-                self.replay_async_events(None, MAX_INTERMEDIATE_SPAN_NS, sink)?;
+                self.next_async_flush_at = self.pending_async_events.len().saturating_add(50_000);
+            } else {
+                self.next_async_flush_at = MAX_PENDING_ASYNC_EVENTS;
             }
             sink.flush_all()?;
         }
@@ -2445,13 +2495,20 @@ impl PerfettoDecoder {
             self.max_seen_sched_ts = ev.ts;
         }
         self.pending_sched_events.push(ev);
-        if self.pending_sched_events.len() >= MAX_PENDING_SCHED_EVENTS {
-            let cutoff = self.max_seen_sched_ts.saturating_sub(REORDER_OVERLAP_NS);
+        if self.pending_sched_events.len() >= self.next_sched_flush_at {
+            let watermark = if self.pending_sched_events.len() >= EMERGENCY_PENDING_CAP {
+                EMERGENCY_WATERMARK_NS
+            } else {
+                WATERMARK_NS
+            };
+            let cutoff = self.max_seen_sched_ts.saturating_sub(watermark);
             if cutoff > MIN_VALID_TRACE_TS_NS {
                 self.replay_sched_events(Some(cutoff), MAX_INTERMEDIATE_SPAN_NS, sink)?;
             }
             if self.pending_sched_events.len() >= MAX_PENDING_SCHED_EVENTS {
-                self.replay_sched_events(None, MAX_INTERMEDIATE_SPAN_NS, sink)?;
+                self.next_sched_flush_at = self.pending_sched_events.len().saturating_add(50_000);
+            } else {
+                self.next_sched_flush_at = MAX_PENDING_SCHED_EVENTS;
             }
             sink.flush_all()?;
         }
@@ -2468,7 +2525,7 @@ impl PerfettoDecoder {
         if events.is_empty() {
             return Ok(());
         }
-        events.sort_unstable_by_key(|e| (e.track_id, e.ts, e.kind));
+        events.sort_unstable_by_key(|e| (e.ts, e.track_id, e.seq_order));
         let mut deferred: Vec<PendingSliceEvent> = Vec::new();
         for ev in events.drain(..) {
             if let Some(cut) = cutoff_ts {
@@ -2479,35 +2536,102 @@ impl PerfettoDecoder {
             }
             match ev.kind {
                 SLICE_KIND_BEGIN => {
-                    let stack = self.slice_stacks.entry(ev.track_id).or_default();
-                    let parent_id = stack.last().map(|s| s.id);
-                    let depth = stack.len() as i32;
-                    stack.push(OpenSlice {
-                        id: ev.slice_id,
-                        track_id: ev.track_id,
-                        ts: ev.ts,
-                        depth,
-                        name_id: ev.name_id,
-                        category_id: ev.category_id,
-                        arg_set_id: if ev.arg_set_id >= 0 {
-                            Some(ev.arg_set_id)
-                        } else {
-                            None
-                        },
-                        parent_id,
-                        utid: if ev.utid >= 0 { Some(ev.utid) } else { None },
-                        upid: if ev.upid >= 0 { Some(ev.upid) } else { None },
-                        child_dur_sum: 0,
-                    });
+                    let is_guarded = ev.name_id != 0
+                        && is_guarded_ui_slice_name(sink.arena.resolve(ev.name_id));
+                    let mut stale_to_emit: Option<OpenSlice> = None;
+                    {
+                        let stack = self.slice_stacks.entry(ev.track_id).or_default();
+                        if is_guarded {
+                            // If the same guarded UI slice reopened without closing its older
+                            // instance, close the stale ancestor as incomplete (dur = 0).
+                            if let Some(pos) = stack.iter().position(|s| s.name_id == ev.name_id) {
+                                let stale = stack.remove(pos);
+                                for entry in &mut stack[pos..] {
+                                    entry.depth = entry.depth.saturating_sub(1).max(0);
+                                    if entry.parent_id == Some(stale.id) {
+                                        entry.parent_id = stale.parent_id;
+                                    }
+                                }
+                                stale_to_emit = Some(stale);
+                            }
+                        }
+                        let parent_id = stack.last().map(|s| s.id);
+                        let depth = stack.len() as i32;
+                        stack.push(OpenSlice {
+                            id: ev.slice_id,
+                            track_id: ev.track_id,
+                            ts: ev.ts,
+                            depth,
+                            name_id: ev.name_id,
+                            category_id: ev.category_id,
+                            arg_set_id: if ev.arg_set_id >= 0 {
+                                Some(ev.arg_set_id)
+                            } else {
+                                None
+                            },
+                            parent_id,
+                            utid: if ev.utid >= 0 { Some(ev.utid) } else { None },
+                            upid: if ev.upid >= 0 { Some(ev.upid) } else { None },
+                            child_dur_sum: 0,
+                        });
+                    }
+                    if let Some(stale) = stale_to_emit {
+                        sink.push_slice(SliceRecord {
+                            id: stale.id,
+                            track_id: stale.track_id,
+                            ts: stale.ts,
+                            dur: 0,
+                            depth: stale.depth,
+                            name_id: stale.name_id,
+                            category_id: stale.category_id,
+                            arg_set_id: stale.arg_set_id,
+                            parent_id: stale.parent_id,
+                            utid: stale.utid,
+                            upid: stale.upid,
+                            self_dur: 0,
+                            is_incomplete: true,
+                        })?;
+                    }
                 }
                 SLICE_KIND_END => {
-                    if let Some(open) = self
-                        .slice_stacks
-                        .get_mut(&ev.track_id)
-                        .and_then(|s| s.pop())
-                    {
+                    let popped = match self.slice_stacks.get_mut(&ev.track_id) {
+                        Some(stack) => {
+                            if let Some(top) = stack.last() {
+                                if ev.ts >= top.ts {
+                                    stack.pop()
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    };
+                    if let Some(open) = popped {
                         let raw_dur = ev.ts.saturating_sub(open.ts);
                         if raw_dur < 0 || raw_dur > max_allowed_dur {
+                            continue;
+                        }
+                        let is_phantom_ui = raw_dur > STALE_UI_SLICE_MAX_NS
+                            && is_guarded_ui_slice_name(sink.arena.resolve(open.name_id))
+                            && open.child_dur_sum.saturating_mul(2) < raw_dur;
+                        if is_phantom_ui {
+                            sink.push_slice(SliceRecord {
+                                id: open.id,
+                                track_id: open.track_id,
+                                ts: open.ts,
+                                dur: 0,
+                                depth: open.depth,
+                                name_id: open.name_id,
+                                category_id: open.category_id,
+                                arg_set_id: open.arg_set_id,
+                                parent_id: open.parent_id,
+                                utid: open.utid,
+                                upid: open.upid,
+                                self_dur: 0,
+                                is_incomplete: true,
+                            })?;
                             continue;
                         }
                         let self_dur = (raw_dur - open.child_dur_sum).max(0);
@@ -2613,26 +2737,42 @@ impl PerfettoDecoder {
                     upid: Some(ev.upid),
                     child_dur_sum: 0,
                 });
-            } else if let Some(open) = self.async_stacks.get_mut(&key).and_then(|s| s.pop()) {
-                let raw_dur = ev.ts.saturating_sub(open.ts);
-                if raw_dur < 0 || raw_dur > max_allowed_dur {
-                    continue;
+            } else {
+                let popped = match self.async_stacks.get_mut(&key) {
+                    Some(stack) => {
+                        if let Some(top) = stack.last() {
+                            if ev.ts >= top.ts {
+                                stack.pop()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                if let Some(open) = popped {
+                    let raw_dur = ev.ts.saturating_sub(open.ts);
+                    if raw_dur < 0 || raw_dur > max_allowed_dur {
+                        continue;
+                    }
+                    sink.push_slice(SliceRecord {
+                        id: open.id,
+                        track_id: open.track_id,
+                        ts: open.ts,
+                        dur: raw_dur,
+                        depth: 0,
+                        name_id: open.name_id,
+                        category_id: open.category_id,
+                        arg_set_id: None,
+                        parent_id: None,
+                        utid: open.utid,
+                        upid: open.upid,
+                        self_dur: raw_dur,
+                        is_incomplete: false,
+                    })?;
                 }
-                sink.push_slice(SliceRecord {
-                    id: open.id,
-                    track_id: open.track_id,
-                    ts: open.ts,
-                    dur: raw_dur,
-                    depth: 0,
-                    name_id: open.name_id,
-                    category_id: open.category_id,
-                    arg_set_id: None,
-                    parent_id: None,
-                    utid: open.utid,
-                    upid: open.upid,
-                    self_dur: raw_dur,
-                    is_incomplete: false,
-                })?;
             }
         }
         deferred.shrink_to(STAGING_SHRINK_CAP);
@@ -2875,6 +3015,9 @@ impl PerfettoDecoder {
         self.pending_async_events.shrink_to_fit();
         self.pending_sched_events.clear();
         self.pending_sched_events.shrink_to_fit();
+        self.next_slice_flush_at = MAX_PENDING_SLICE_EVENTS;
+        self.next_async_flush_at = MAX_PENDING_ASYNC_EVENTS;
+        self.next_sched_flush_at = MAX_PENDING_SCHED_EVENTS;
         self.active_sched.clear();
         self.active_sched.shrink_to_fit();
         self.active_state.clear();

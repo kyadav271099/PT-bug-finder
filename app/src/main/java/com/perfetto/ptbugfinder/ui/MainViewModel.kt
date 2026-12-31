@@ -464,6 +464,9 @@ class MainViewModel(
     private var lastUploadedUpid: Long? = null
     private var lastUploadedBytes: Int = 0
     private var lastUploadedIncludeFlame: Boolean = false
+    private var lastViewportKey: LastViewportKey? = null
+    private var lastFlameConfigKey: LastFlameConfigKey? = null
+    private val viewportJsonBuilder = StringBuilder(256)
     private var activeTempImportFile: File? = null
     @Volatile
     private var viewportWidthPx: Float = 1080f
@@ -534,7 +537,7 @@ class MainViewModel(
                     NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
                     NativeRendererBridge.nativeSetRenderPaused(false)
                     if (_state.value.traceHandle > 0) {
-                        resubmitCurrentViewport()
+                        refreshViewportBuffer(includeFlamegraph = false, forceReload = false)
                     }
                 }
                 AppTab.FLAMEGRAPH -> {
@@ -757,7 +760,9 @@ class MainViewModel(
                 lastUploadedUpid = null
                 lastUploadedBytes = 0
                 lastUploadedIncludeFlame = false
+                lastViewportKey = null
             }
+            lastFlameConfigKey = null
             _loadProgress.value = LoadProgressUi(
                 stageLabel = "Detecting trace format…",
                 formatLabel = "",
@@ -1195,21 +1200,38 @@ class MainViewModel(
             val t0 = (baseStart.toDouble() - halfPad).coerceAtLeast(traceStart.toDouble()).toLong()
             val t1 = (baseEnd.toDouble() + halfPad).coerceAtMost(traceEnd.toDouble()).toLong().coerceAtLeast(t0 + 1_000_000L)
 
-            val canonicalTrackHeightPx = (36f * displayDensity).toDouble()
-            val req = JSONObject()
-                .put("ts_start_ns", t0)
-                .put("ts_end_ns", t1)
-                .put("max_slices", 15000)
-                .put("include_flamegraph", spec.includeFlamegraph)
-                .put("scroll_y", liveScrollY.toDouble())
-                .put("viewport_height_px", viewportHeightPx.coerceAtLeast(240f).toDouble())
-                .put("track_height_px", canonicalTrackHeightPx)
-                .apply {
-                    if (upid != null) {
-                        put("target_upid", upid)
-                    }
-                }
-                .toString()
+            val scrollYBucket = (liveScrollY / 16f).toInt()
+            val flameMetric = if (spec.includeFlamegraph) st.flameSource else ""
+            val flameQuery = if (spec.includeFlamegraph) st.flamePivotQuery.trim() else ""
+            val newKey = LastViewportKey(
+                handle = handle,
+                includeFlame = spec.includeFlamegraph,
+                targetUpid = upid,
+                fetchStartNs = t0,
+                fetchEndNs = t1,
+                scrollYBucket = scrollYBucket,
+                flameMetric = flameMetric,
+                flameQuery = flameQuery,
+            )
+
+            if (!spec.forceReload && lastUploadedBytes > 0 && newKey == lastViewportKey) {
+                return
+            }
+
+            val canonicalTrackHeightPx = 36f * displayDensity
+            viewportJsonBuilder.setLength(0)
+            viewportJsonBuilder.append("{\"ts_start_ns\":").append(t0)
+                .append(",\"ts_end_ns\":").append(t1)
+                .append(",\"max_slices\":15000")
+                .append(",\"include_flamegraph\":").append(spec.includeFlamegraph)
+                .append(",\"scroll_y\":").append(liveScrollY)
+                .append(",\"viewport_height_px\":").append(viewportHeightPx.coerceAtLeast(240f))
+                .append(",\"track_height_px\":").append(canonicalTrackHeightPx)
+            if (upid != null) {
+                viewportJsonBuilder.append(",\"target_upid\":").append(upid)
+            }
+            viewportJsonBuilder.append('}')
+            val req = viewportJsonBuilder.toString()
 
             viewportBuffer.clear()
             var written = NativeRustBridge.nativePopulateViewportBuffer(handle, req, viewportBuffer)
@@ -1230,10 +1252,31 @@ class MainViewModel(
                     lastUploadedUpid = upid
                     lastUploadedBytes = written
                     lastUploadedIncludeFlame = spec.includeFlamegraph
+                    lastViewportKey = newKey
+                } else {
+                    lastViewportKey = null
                 }
             }
         }
     }
+
+    private data class LastViewportKey(
+        val handle: Long,
+        val includeFlame: Boolean,
+        val targetUpid: Long?,
+        val fetchStartNs: Long,
+        val fetchEndNs: Long,
+        val scrollYBucket: Int,
+        val flameMetric: String,
+        val flameQuery: String,
+    )
+
+    private data class LastFlameConfigKey(
+        val handle: Long,
+        val targetUpid: Long?,
+        val source: String,
+        val query: String,
+    )
 
     /** Called by VulkanTimelineSurfaceView only when C++20 nativeNeedsViewportRefresh() returns true. */
     fun onViewportGestureMoved() {
@@ -1577,23 +1620,35 @@ class MainViewModel(
 
     fun refreshFlamegraph() {
         val st = _state.value
-        if (st.traceHandle <= 0L || !NativeRustBridge.isLoaded) return
+        val handle = st.traceHandle
+        if (handle <= 0L || !NativeRustBridge.isLoaded) return
+        val upid = st.selectedUpid?.takeIf { it > 0L }
+        val trimmedQuery = st.flamePivotQuery.trim()
+        val flameKey = LastFlameConfigKey(
+            handle = handle,
+            targetUpid = upid,
+            source = st.flameSource,
+            query = trimmedQuery,
+        )
+        if (flameKey == lastFlameConfigKey) {
+            refreshViewportBuffer(includeFlamegraph = true, forceReload = false)
+            return
+        }
         viewModelScope.launch {
             val cfg = JSONObject()
                 .put("source", st.flameSource)
                 .put("max_depth", 64)
                 .apply {
-                    st.selectedUpid?.let { put("upid", it) }
-                    val q = st.flamePivotQuery.trim()
-                    if (q.startsWith("P:", ignoreCase = true)) {
-                        put("pivot", q.substring(2).trim())
-                    } else if (q.isNotEmpty()) {
-                        put("search", q)
+                    upid?.let { put("upid", it) }
+                    if (trimmedQuery.startsWith("P:", ignoreCase = true)) {
+                        put("pivot", trimmedQuery.substring(2).trim())
+                    } else if (trimmedQuery.isNotEmpty()) {
+                        put("search", trimmedQuery)
                     }
                 }
                 .toString()
             val raw = withContext(Dispatchers.Default) {
-                NativeRustBridge.nativeBuildFlamegraph(st.traceHandle, cfg)
+                NativeRustBridge.nativeBuildFlamegraph(handle, cfg)
             }
             val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
             if (obj.has("error")) return@launch
@@ -1608,6 +1663,7 @@ class MainViewModel(
                 }
             }
             val sorted = hotspots.sortedByDescending { it.second }.take(12)
+            lastFlameConfigKey = flameKey
             _state.update {
                 it.copy(
                     flameTotalValue = obj.optDouble("total_value"),
@@ -1616,7 +1672,7 @@ class MainViewModel(
                     flameTopHotspots = sorted,
                 )
             }
-            refreshViewportBuffer(includeFlamegraph = true)
+            refreshViewportBuffer(includeFlamegraph = true, forceReload = false)
         }
     }
 

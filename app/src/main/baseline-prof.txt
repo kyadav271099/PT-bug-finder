@@ -1,30 +1,23 @@
 # Baseline Profile for PT bug finder (com.perfetto.ptbugfinder).
 # Covers cold startup, JNI native bridge loading, ViewModel trace orchestration,
-# Vulkan SurfaceView attachment, and top-level Compose workspace navigation.
+# Vulkan SurfaceView attachment, gesture hot paths, and Compose UI lambdas.
 
-HSPLcom/perfetto/ptbugfinder/PTBugFinderApp;-><init>()V
-HSPLcom/perfetto/ptbugfinder/PTBugFinderApp;->onCreate()V
-HSPLcom/perfetto/ptbugfinder/PTBugFinderApp;->onTrimMemory(I)V
-HSPLcom/perfetto/ptbugfinder/PTBugFinderApp$Companion;->loadNativeLibrariesInOrder()V
+# Broad hot-path wildcard rules so ART AOT-compiles app & Compose UI lambdas at install time.
+HSPLcom/perfetto/ptbugfinder/PTBugFinderApp;->**(**)**
+HSPLcom/perfetto/ptbugfinder/MainActivity**;->**(**)**
+HSPLcom/perfetto/ptbugfinder/nativebridge/**;->**(**)**
+HSPLcom/perfetto/ptbugfinder/ui/**;->**(**)**
+HSPLcom/perfetto/ptbugfinder/storage/**;->**(**)**
+HSPLcom/perfetto/ptbugfinder/compat/**;->**(**)**
 
-HSPLcom/perfetto/ptbugfinder/MainActivity;-><init>()V
-HSPLcom/perfetto/ptbugfinder/MainActivity;->onCreate(Landroid/os/Bundle;)V
-HSPLcom/perfetto/ptbugfinder/MainActivity;->onNewIntent(Landroid/content/Intent;)V
-HSPLcom/perfetto/ptbugfinder/MainActivity;->handleIncomingIntent(Landroid/content/Intent;)V
+# Explicit class descriptors for fast startup class loading / pre-initialization.
+Lcom/perfetto/ptbugfinder/PTBugFinderApp;
+Lcom/perfetto/ptbugfinder/PTBugFinderApp$Companion;
+Lcom/perfetto/ptbugfinder/MainActivity;
 Lcom/perfetto/ptbugfinder/MainActivityKt;
-
-HSPLcom/perfetto/ptbugfinder/nativebridge/NativeRustBridge;-><clinit>()V
-HSPLcom/perfetto/ptbugfinder/nativebridge/NativeRustBridge;->getIsLoaded()Z
-HSPLcom/perfetto/ptbugfinder/nativebridge/NativeRendererBridge;-><clinit>()V
-HSPLcom/perfetto/ptbugfinder/nativebridge/NativeRendererBridge;->getIsLoaded()Z
+Lcom/perfetto/ptbugfinder/nativebridge/NativeRustBridge;
+Lcom/perfetto/ptbugfinder/nativebridge/NativeRendererBridge;
 Lcom/perfetto/ptbugfinder/nativebridge/AiStreamCallback;
-
-HSPLcom/perfetto/ptbugfinder/ui/MainViewModel;-><init>(Landroid/app/Application;)V
-HSPLcom/perfetto/ptbugfinder/ui/MainViewModel;->getState()Lkotlinx/coroutines/flow/StateFlow;
-HSPLcom/perfetto/ptbugfinder/ui/MainViewModel;->selectTab(Lcom/perfetto/ptbugfinder/ui/AppTab;)V
-HSPLcom/perfetto/ptbugfinder/ui/MainViewModel;->openTraceUri(Landroid/net/Uri;)V
-HSPLcom/perfetto/ptbugfinder/ui/MainViewModel;->resubmitCurrentViewport()V
-HSPLcom/perfetto/ptbugfinder/ui/MainViewModel;->refreshViewportBuffer(ZLjava/lang/Long;Ljava/lang/Long;)V
 Lcom/perfetto/ptbugfinder/ui/MainViewModel;
 Lcom/perfetto/ptbugfinder/ui/MainUiState;
 Lcom/perfetto/ptbugfinder/ui/AppTab;
@@ -33,7 +26,6 @@ Lcom/perfetto/ptbugfinder/ui/ProcessItem;
 Lcom/perfetto/ptbugfinder/ui/BugFindingUi;
 Lcom/perfetto/ptbugfinder/ui/AnalysisReportUi;
 Lcom/perfetto/ptbugfinder/ui/PerfHudUi;
-
 Lcom/perfetto/ptbugfinder/ui/components/VulkanTimelineSurfaceViewKt;
 Lcom/perfetto/ptbugfinder/ui/components/CopyExportSheetKt;
 Lcom/perfetto/ptbugfinder/ui/screens/TimelineScreenKt;
@@ -42,8 +34,5 @@ Lcom/perfetto/ptbugfinder/ui/screens/SqlPivotScreenKt;
 Lcom/perfetto/ptbugfinder/ui/screens/FlamegraphInfoScreenKt;
 Lcom/perfetto/ptbugfinder/ui/screens/AiAssistantScreenKt;
 Lcom/perfetto/ptbugfinder/ui/theme/ThemeKt;
-
-HSPLcom/perfetto/ptbugfinder/storage/SecureKeyStore;-><init>(Landroid/content/Context;)V
-HSPLcom/perfetto/ptbugfinder/storage/SecureKeyStore;->loadSetting(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
-HSPLcom/perfetto/ptbugfinder/storage/SecureKeyStore;->loadSecret(Ljava/lang/String;)Ljava/lang/String;
+Lcom/perfetto/ptbugfinder/storage/SecureKeyStore;
 Lcom/perfetto/ptbugfinder/compat/LocalNetworkPermissionHelper;

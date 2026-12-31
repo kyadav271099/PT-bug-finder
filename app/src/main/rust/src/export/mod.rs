@@ -1222,6 +1222,11 @@ fn write_app_executive_profile(
     // TOP 10 SLOWEST / MOST EXPENSIVE SLICES FOR THIS APP (always emitted, never gated by remaining deadline).
     let mut hotspots: Vec<(String, i64, i64, f64, i64, String)> = Vec::new();
     {
+        let idle_exclude = "AND s.name NOT IN ('waitForever', 'nativePollOnce', 'epoll_wait', 'Looper.loopOnce')
+                            AND s.name NOT LIKE 'waiting for GPU completion%'
+                            AND s.name NOT LIKE '%nativePollOnce%'
+                            AND s.name NOT LIKE '%epoll_wait%'
+                            AND s.name NOT LIKE '%Looper.loopOnce%'";
         let hotspot_sql = if !app_track_ids.is_empty() {
             format!(
                 "SELECT s.name, COUNT(*) AS cnt, SUM(s.dur) AS tot, AVG(s.dur) AS avg_d, MAX(s.dur) AS max_d,
@@ -1229,21 +1234,23 @@ fn write_app_executive_profile(
                  FROM slice s
                  LEFT JOIN thread t ON t.utid = s.utid
                  WHERE {track_clause} AND COALESCE(s.is_incomplete, 0) = 0 AND s.dur > 0
+                   {idle_exclude}
                  GROUP BY s.name
                  ORDER BY tot DESC
                  LIMIT 10"
             )
         } else {
-            String::from(
+            format!(
                 "SELECT s.name, COUNT(*) AS cnt, SUM(s.dur) AS tot, AVG(s.dur) AS avg_d, MAX(s.dur) AS max_d,
                         COALESCE(MAX(CASE WHEN t.is_main_thread = 1 THEN 'main' ELSE NULLIF(t.name, '') END), 'unknown')
                  FROM slice s
                  JOIN track tr ON tr.id = s.track_id
                  LEFT JOIN thread t ON t.utid = s.utid
                  WHERE tr.upid = ?1 AND COALESCE(s.is_incomplete, 0) = 0 AND s.dur > 0
+                   {idle_exclude}
                  GROUP BY s.name
                  ORDER BY tot DESC
-                 LIMIT 10",
+                 LIMIT 10"
             )
         };
         if let Ok(mut stmt) = conn.prepare(&hotspot_sql) {
@@ -1526,11 +1533,17 @@ fn write_deep_finding(
     let finding_deadline = deadline.min(Instant::now() + Duration::from_millis(PER_FINDING_BUDGET_MS));
     let within_budget = do_deep_sql && Instant::now() < finding_deadline;
 
-    // Strict finding-type dispatch prevents memory/counter findings from scanning
-    // hundreds of seconds of slices or overwriting Self-Time with unrelated frames.
-    let is_memory_finding = f.category == "Memory Leaks & GC Pressure"
-        || (f.slice_id.is_none() && f.dur_ns > 5_000_000_000);
-    let is_frame_finding = !is_memory_finding
+    // Strict finding-type dispatch:
+    // - Counter-only memory findings (`category == "Memory Leaks & GC Pressure" && slice_id.is_none()`)
+    //   emit `Self-Time: n/a (counter)` + `Memory Trajectory`.
+    // - ALL slice-backed findings (`slice_id.is_some()`, including ART GC pauses) emit real
+    //   `Self-Time`, `Call Chain`, `Thread State Breakdown`, `Slice Args`, and nearby events.
+    // - Thread-state stalls (`slice_id.is_none()` and not counter memory) emit real `Self-Time`,
+    //   `Thread State Breakdown`, and enclosing active slice (if any).
+    let is_counter_memory_finding =
+        f.category == "Memory Leaks & GC Pressure" && f.slice_id.is_none();
+    let is_thread_state_finding = f.slice_id.is_none() && !is_counter_memory_finding;
+    let is_frame_finding = !is_counter_memory_finding
         && f.category == "Frame Jank & Rendering"
         && f.slice_id.is_none()
         && f.dur_ns < 2_000_000_000;
@@ -1545,8 +1558,9 @@ fn write_deep_finding(
     let mut slice_depth: i32 = 0;
     let mut slice_ts = f.ts_ns;
     let mut slice_dur = f.dur_ns.max(0);
+    let mut enclosing_slice_label: Option<String> = None;
 
-    if within_budget && !is_memory_finding {
+    if within_budget && !is_counter_memory_finding {
         if let Some(sid) = f.slice_id {
             let row_res = if scope_upid > 0 {
                 conn.query_row(
@@ -1668,6 +1682,47 @@ fn write_deep_finding(
                     slice_depth = depth;
                 }
             }
+        } else if is_thread_state_finding && scope_upid > 0 && f.ts_ns > 0 {
+            let target_utid_opt = if f.tid > 0 {
+                conn.query_row(
+                    "SELECT utid FROM thread WHERE upid = ?1 AND tid = ?2 LIMIT 1",
+                    params![scope_upid, f.tid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+            } else {
+                None
+            }
+            .or(main_utid);
+            if let Some(t_utid) = target_utid_opt {
+                if let Ok(tr_id) = conn.query_row(
+                    "SELECT id FROM track WHERE utid = ?1 AND track_type = 'thread' LIMIT 1",
+                    params![t_utid],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    let s_lo = f.ts_ns.saturating_sub(30_000_000_000);
+                    let enc_res = conn.query_row(
+                        "SELECT name, dur FROM slice
+                         WHERE track_id = ?1 AND ts >= ?2 AND ts <= ?3
+                           AND (ts + MAX(dur, 0)) > ?3
+                           AND COALESCE(is_incomplete, 0) = 0
+                           AND name NOT LIKE '%epoll%'
+                           AND name NOT LIKE '%nativePollOnce%'
+                           AND name NOT LIKE '%waitForever%'
+                           AND name NOT LIKE '%Looper%'
+                         ORDER BY dur DESC
+                         LIMIT 1",
+                        params![tr_id, s_lo, f.ts_ns],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                    );
+                    if let Ok((ename, edur)) = enc_res {
+                        enclosing_slice_label = Some(format!(
+                            "{ename} ({:.2} ms)",
+                            edur.max(0) as f64 / 1_000_000.0
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -1685,7 +1740,7 @@ fn write_deep_finding(
         f.category,
         f.title
     ));
-    if is_memory_finding {
+    if is_counter_memory_finding {
         out.push_str(&format!(
             "   Time: {rel} (ts_ns={}) | Duration: {dur_ms:.2} ms | Self-Time: n/a (counter)\n",
             f.ts_ns
@@ -1703,8 +1758,8 @@ fn write_deep_finding(
         if is_main { "yes" } else { "no" }
     ));
 
-    // Memory / Counter findings: emit fast counter trajectory and skip slice/frame scans completely.
-    if is_memory_finding {
+    // Counter-only memory findings: emit fast counter trajectory and skip slice/frame scans completely.
+    if is_counter_memory_finding {
         if within_budget {
             write_memory_trajectory(out, conn, f, scope_upid, base_ts, finding_deadline);
         }
@@ -1712,6 +1767,10 @@ fn write_deep_finding(
         out.push_str(&format!("   Root Cause: {}\n", f.root_cause));
         out.push_str(&format!("   Concrete Code Fix: {}\n\n", f.improvement_action));
         return;
+    }
+
+    if let Some(enc) = enclosing_slice_label {
+        out.push_str(&format!("   Enclosing Active Slice: {enc}\n"));
     }
 
     // Call Chain (ROWID parent hops -> current -> up to 4 direct children via idx_slice_track_ts).
