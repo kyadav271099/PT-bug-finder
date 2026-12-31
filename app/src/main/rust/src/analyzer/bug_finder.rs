@@ -417,13 +417,44 @@ fn detect_anrs_and_main_thread_stalls(
 
     let max_dur = scope.max_valid_dur_ns;
     let min_ts = scope.trace_min_ts;
+    let kthread_exclude =
+        "AND LOWER(t.name) NOT LIKE 'rcu%' \
+         AND LOWER(t.name) NOT LIKE 'kworker/%' \
+         AND LOWER(t.name) NOT LIKE 'ksoftirqd/%' \
+         AND LOWER(t.name) NOT LIKE 'migration/%' \
+         AND LOWER(t.name) NOT LIKE 'watchdog/%' \
+         AND LOWER(t.name) NOT LIKE 'kswapd%' \
+         AND LOWER(t.name) NOT LIKE 'sugov:%' \
+         AND LOWER(t.name) NOT LIKE 'irq/%'";
     let sql = format!(
-        "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, t.name, t.tid, t.utid, p.name, t.upid, COALESCE(p.package_name, '')
+        "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, t.name, t.tid, t.utid, p.name, t.upid, COALESCE(p.package_name, ''), t.is_main_thread
          FROM thread_state ts
          JOIN thread t ON t.utid = ts.utid
          LEFT JOIN process p ON p.upid = t.upid
-         WHERE t.is_main_thread = 1 AND ts.state != 'Running'
-           AND ts.ts >= {min_ts} AND ts.dur >= 8300000 AND ts.dur <= {max_dur} {extra}
+         WHERE (t.is_main_thread = 1 OR (p.pid > 0 AND t.tid = p.pid) OR LOWER(t.name) = 'renderthread')
+           AND ts.ts >= {min_ts} AND ts.dur <= {max_dur} {kthread_exclude} {extra}
+           AND (
+             ((UPPER(ts.state) = 'D' OR ts.io_wait = 1) AND ts.dur >= 16000000)
+             OR (UPPER(ts.state) IN ('R', 'R+', 'RUNNABLE') AND ts.dur >= 16000000)
+             OR (
+               (t.is_main_thread = 1 OR (p.pid > 0 AND t.tid = p.pid))
+               AND UPPER(ts.state) IN ('S', 'SLEEPING')
+               AND ts.io_wait = 0
+               AND ts.dur >= 100000000
+               AND EXISTS (
+                 SELECT 1 FROM slice s
+                 JOIN track tr ON s.track_id = tr.id
+                 WHERE tr.utid = ts.utid
+                   AND s.dur >= 100000000
+                   AND s.ts <= ts.ts
+                   AND (s.ts + s.dur) >= (ts.ts + ts.dur)
+                   AND s.name NOT LIKE '%epoll%'
+                   AND s.name NOT LIKE '%nativePollOnce%'
+                   AND s.name NOT LIKE '%waitForever%'
+                   AND s.name NOT LIKE '%Looper%'
+               )
+             )
+           )
          ORDER BY ts.dur DESC LIMIT 60"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -438,37 +469,44 @@ fn detect_anrs_and_main_thread_stalls(
         let raw_pname: String = r.get::<_, Option<String>>(7)?.unwrap_or_default();
         let upid: Option<i64> = r.get::<_, Option<i64>>(8)?.filter(|&u| u > 0);
         let pkg_only: String = r.get::<_, Option<String>>(9)?.unwrap_or_default();
+        let is_main_flag: i32 = r.get::<_, i32>(10).unwrap_or(0);
         let pkg = if !pkg_only.is_empty() { pkg_only } else { raw_pname };
         let ms = dur as f64 / 1_000_000.0;
+        let state_up = state.trim().to_ascii_uppercase();
+        let is_io = io_wait == 1 || state_up == "D";
+        let is_runnable = state_up == "R" || state_up == "R+" || state_up == "RUNNABLE";
+        let display_thread = if is_main_flag != 0 || tname.eq_ignore_ascii_case("main") {
+            String::from("main")
+        } else {
+            tname.clone()
+        };
 
-        let severity = if dur >= 5_000_000_000 {
-            Severity::Critical
+        let severity = if is_io {
+            if dur >= 100_000_000 { Severity::Critical } else { Severity::High }
+        } else if is_runnable {
+            if dur >= 100_000_000 { Severity::High } else { Severity::Medium }
         } else if dur >= 500_000_000 {
             Severity::Critical
-        } else if dur >= 100_000_000 {
-            Severity::High
-        } else if dur >= 16_600_000 {
-            Severity::Medium
         } else {
-            Severity::Low
+            Severity::High
         };
 
-        let cause_label = if io_wait == 1 || state == "D" {
+        let cause_label = if is_io {
             "D-state Uninterruptible I/O"
-        } else if state == "R" {
+        } else if is_runnable {
             "Runnable CPU Starvation"
         } else {
-            "Sleeping / Waiting on Lock or MessageQueue"
+            "Sleeping While Blocked Inside Active Slice"
         };
 
-        let title = if dur >= 5_000_000_000 {
+        let title = if is_io {
+            format!("UI/Render I/O stall {ms:.1} ms ({cause_label})")
+        } else if is_runnable {
+            format!("CPU starvation on {display_thread}: runnable {ms:.1} ms")
+        } else if dur >= 5_000_000_000 {
             format!("ANR Risk: UI thread blocked {ms:.1} ms ({cause_label})")
-        } else if dur >= 100_000_000 {
-            format!("Visible Freeze: UI stall {ms:.1} ms ({cause_label})")
-        } else if dur >= 16_600_000 {
-            format!("60 Hz Frame Drop Risk: UI blocked {ms:.1} ms")
         } else {
-            format!("120 Hz Budget Miss: UI stalled {ms:.1} ms")
+            format!("Visible Freeze: UI blocked {ms:.1} ms inside active slice")
         };
 
         out.push(BugFinding {
@@ -478,17 +516,17 @@ fn detect_anrs_and_main_thread_stalls(
             title,
             ts_ns: ts,
             dur_ns: dur,
-            thread_name: String::from("main"),
+            thread_name: display_thread.clone(),
             tid,
             slice_id: None,
             upid,
             package_name: pkg.clone(),
-            evidence_summary: format!("Process '{pkg}' main thread ({tname}) stayed in '{state}' (io_wait={io_wait}) for {ms:.2} ms."),
+            evidence_summary: format!("Process '{pkg}' thread '{display_thread}' ({tname}) stayed in '{state}' (io_wait={io_wait}) for {ms:.2} ms."),
             root_cause: cause_label.to_string(),
             improvement_action: match cause_label {
                 "D-state Uninterruptible I/O" => "Move file, SQLite, SharedPreferences/DataStore, and asset reads off Dispatchers.Main onto Dispatchers.IO.".into(),
                 "Runnable CPU Starvation" => "Lower background thread priorities (Process.THREAD_PRIORITY_BACKGROUND) and avoid saturating cores during UI frames.".into(),
-                _ => "Inspect overlapping ART monitor locks, Binder calls, or blocking coroutines on the main thread; switch to non-blocking suspending flows.".into(),
+                _ => "Inspect the enclosing active UI/lock/binder slice at this timestamp; move blocking waits off the main thread onto suspending coroutines.".into(),
             },
         });
     }
@@ -1334,15 +1372,28 @@ fn detect_cpu_thermal_and_overhead(
         format!("AND {}", tf.replace("ts.upid", "t.upid"))
     };
 
-    // Long Runnable delays indicating CPU saturation / starvation.
+    // Long Runnable delays indicating CPU saturation / starvation (strictly exclude kernel threads for user apps).
     let max_dur = scope.max_valid_dur_ns;
     let min_ts = scope.trace_min_ts;
+    let kthread_guard = if scope.upid.is_some() {
+        "AND LOWER(t.name) NOT LIKE 'rcu%' \
+         AND LOWER(t.name) NOT LIKE 'kworker/%' \
+         AND LOWER(t.name) NOT LIKE 'ksoftirqd/%' \
+         AND LOWER(t.name) NOT LIKE 'migration/%' \
+         AND LOWER(t.name) NOT LIKE 'watchdog/%' \
+         AND LOWER(t.name) NOT LIKE 'kswapd%' \
+         AND LOWER(t.name) NOT LIKE 'sugov:%' \
+         AND LOWER(t.name) NOT LIKE 'irq/%'"
+    } else {
+        ""
+    };
     let rsql = format!(
         "SELECT ts.ts, ts.dur, t.name, t.tid, t.upid, COALESCE(NULLIF(p.package_name, ''), p.name, '')
          FROM thread_state ts
          JOIN thread t ON t.utid = ts.utid
          LEFT JOIN process p ON p.upid = t.upid
-         WHERE ts.state = 'R' AND ts.ts >= {min_ts} AND ts.dur >= 10000000 AND ts.dur <= {max_dur} {extra}
+         WHERE UPPER(ts.state) IN ('R', 'R+', 'RUNNABLE')
+           AND ts.ts >= {min_ts} AND ts.dur >= 10000000 AND ts.dur <= {max_dur} {kthread_guard} {extra}
          ORDER BY ts.dur DESC LIMIT 25"
     );
     let mut stmt = conn.prepare(&rsql)?;

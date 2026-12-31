@@ -116,15 +116,16 @@ fn get_or_build_track_order(
     let mut entries: Vec<OrderedTrackEntry> = Vec::new();
     let mut active_cpus: Vec<i32> = Vec::new();
 
-    // Group 1: CPU sched tracks (CPU 0..N).
+    // Collect CPU sched tracks (capped at 8 cores) — placed AFTER app slice tracks so slices never get pushed out.
+    let mut cpu_entries: Vec<OrderedTrackEntry> = Vec::new();
     if let Ok(mut cstmt) =
-        conn.prepare("SELECT DISTINCT cpu FROM sched WHERE cpu >= 0 ORDER BY cpu ASC LIMIT 32")
+        conn.prepare("SELECT DISTINCT cpu FROM sched WHERE cpu >= 0 ORDER BY cpu ASC LIMIT 8")
     {
         if let Ok(mut crows) = cstmt.query([]) {
             while let Ok(Some(r)) = crows.next() {
                 if let Ok(cpu) = r.get::<_, i32>(0) {
                     active_cpus.push(cpu);
-                    entries.push(OrderedTrackEntry {
+                    cpu_entries.push(OrderedTrackEntry {
                         track_id: -(1000 + cpu as i64),
                         name: format!("CPU {cpu}"),
                         kind: 2,
@@ -224,7 +225,7 @@ fn get_or_build_track_order(
         let lower = name.to_ascii_lowercase();
         let is_primary_ui = kind == 0 && (is_main != 0 || lower.contains("renderthread"));
         let (group, subrank, neg_cnt) = if kind == 1 {
-            (5u8, counter_sort_rank(&name), 0i64)
+            (7u8, counter_sort_rank(&name), 0i64)
         } else if is_primary_ui {
             let main_first = if is_main != 0 { 0u8 } else { 1u8 };
             (3u8, main_first, -cnt)
@@ -283,9 +284,18 @@ fn get_or_build_track_order(
             .then_with(|| a.3.cmp(&b.3))
             .then_with(|| a.4.track_id.cmp(&b.4.track_id))
     });
-    for (_, _, _, _, entry) in ranked {
-        entries.push(entry);
+    // Strictly order: 1) Pinned, 2) FrameTimeline, 3) main/RenderThread, 4) slice_count DESC,
+    // 5) CPU sched (8 cores), 6) State/zero-slice tracks, 7) Counter tracks LAST.
+    let mut deferred_tail: Vec<OrderedTrackEntry> = Vec::new();
+    for (group, _, _, _, entry) in ranked {
+        if group <= 4 {
+            entries.push(entry);
+        } else {
+            deferred_tail.push(entry);
+        }
     }
+    entries.extend(cpu_entries);
+    entries.extend(deferred_tail);
 
     let mut has_logcat_virtual = false;
     if entries.is_empty() {
@@ -598,13 +608,13 @@ fn push_state_row(
     states: &mut Vec<BinaryThreadState>,
 ) -> rusqlite::Result<()> {
     let st_str: String = r.get(3)?;
-    let code = match st_str.as_str() {
-        "Running" => 0,
-        "R" => 1,
-        "S" => 2,
-        "D" => 3,
-        "T" => 4,
-        "X" => 5,
+    let code = match st_str.trim().to_ascii_lowercase().as_str() {
+        "running" => 0,
+        "r" | "r+" | "runnable" => 1,
+        "s" | "sleeping" => 2,
+        "d" | "dk" | "uninterruptible" => 3,
+        "t" | "stopped" => 4,
+        "x" | "dead" => 5,
         _ => 255,
     };
     states.push(BinaryThreadState {
@@ -771,14 +781,15 @@ pub fn export_viewport_culled(
             .min(trace_hi)
             .max(clamped_start.saturating_add(1));
         let pad = req_span.saturating_mul(3) / 4;
-        (
-            clamped_start.saturating_sub(pad).max(floor),
-            clamped_end.saturating_add(pad).min(trace_hi),
-        )
+        let ws = clamped_start.saturating_sub(pad).max(floor);
+        let we = clamped_end.saturating_add(pad).min(trace_hi);
+        (ws, we.max(ws.saturating_add(1)))
     } else {
         let span = raw_end.saturating_sub(raw_start).max(1);
         let pad = span.saturating_mul(3) / 4;
-        (raw_start.saturating_sub(pad), raw_end.saturating_add(pad))
+        let ws = raw_start.saturating_sub(pad);
+        let we = raw_end.saturating_add(pad);
+        (ws, we.max(ws.saturating_add(1)))
     };
 
     let mut pool = StrPool::new();

@@ -10,7 +10,8 @@ use rusqlite::{params, Connection};
 
 use crate::models::{
     clean_proto_str, decode_jank_type_label, extract_package_from_cmdline,
-    extract_package_from_layer, is_android_package_name, is_non_animating_only, is_real_jank_type,
+    extract_package_from_layer, is_android_package_name, is_kernel_thread_name,
+    is_non_animating_only, is_real_jank_type,
     purge_allocator_pages, AndroidLogRecord, ArgRecord, BinderTxnRecord, CallstackSampleRecord,
     CounterRecord, EngineResult, FlowRecord, FrameTimelineRecord, HeapGraphObjectRecord,
     HeapGraphReferenceRecord, PackageRecord, ProcessOverviewItem, ProcessRecord,
@@ -194,12 +195,14 @@ pub fn open_export_readonly_at(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.execute_batch(
+    let cache_kb: i64 = -(4 * 1024);
+    let pragmas = format!(
         "PRAGMA query_only = ON;
-         PRAGMA cache_size = -4096;
+         PRAGMA cache_size = {cache_kb};
          PRAGMA temp_store = FILE;
-         PRAGMA busy_timeout = 3000;",
-    )?;
+         PRAGMA busy_timeout = 3000;"
+    );
+    conn.execute_batch(&pragmas)?;
     register_custom_functions(&conn, start_ts_ns, end_ts_ns)?;
     Ok(conn)
 }
@@ -621,12 +624,20 @@ pub fn list_processes_rich(
              p.is_debuggable,
              COALESCE(sc.cnt, 0) AS slice_cnt,
              COALESCE(fc.cnt, 0) AS frame_cnt,
-             COALESCE(tc.cnt, 0) AS thread_cnt
+             COALESCE(tc.cnt, 0) AS thread_cnt,
+             COALESCE(sc.min_ts, 0) AS s_min,
+             COALESCE(sc.max_ts, 0) AS s_max,
+             COALESCE(fc.min_ts, 0) AS f_min,
+             COALESCE(fc.max_ts, 0) AS f_max
          FROM process p
-         LEFT JOIN (SELECT upid, COUNT(*) AS cnt FROM slice WHERE upid IS NOT NULL GROUP BY upid) sc
-             ON sc.upid = p.upid
-         LEFT JOIN (SELECT upid, COUNT(*) AS cnt FROM frame_timeline WHERE upid IS NOT NULL GROUP BY upid) fc
-             ON fc.upid = p.upid
+         LEFT JOIN (
+             SELECT upid, COUNT(*) AS cnt, MIN(ts) AS min_ts, MAX(ts + MAX(dur, 0)) AS max_ts
+             FROM slice WHERE upid IS NOT NULL AND ts > 0 GROUP BY upid
+         ) sc ON sc.upid = p.upid
+         LEFT JOIN (
+             SELECT upid, COUNT(*) AS cnt, MIN(ts) AS min_ts, MAX(ts + MAX(dur, 0)) AS max_ts
+             FROM frame_timeline WHERE upid IS NOT NULL AND ts > 0 GROUP BY upid
+         ) fc ON fc.upid = p.upid
          LEFT JOIN (SELECT upid, COUNT(*) AS cnt FROM thread GROUP BY upid) tc
              ON tc.upid = p.upid",
     )?;
@@ -643,7 +654,19 @@ pub fn list_processes_rich(
         let slice_count: i64 = r.get(7)?;
         let frame_count: i64 = r.get(8)?;
         let thread_count: i64 = r.get(9)?;
+        let s_min: i64 = r.get(10)?;
+        let s_max: i64 = r.get(11)?;
+        let f_min: i64 = r.get(12)?;
+        let f_max: i64 = r.get(13)?;
         let bug_count = bug_counts.get(&upid).copied().unwrap_or(0);
+
+        let min_ts = match (s_min > 0, f_min > 0) {
+            (true, true) => s_min.min(f_min),
+            (true, false) => s_min,
+            (false, true) => f_min,
+            (false, false) => 0,
+        };
+        let max_ts = s_max.max(f_max);
 
         let process_name = if !raw_name.is_empty() && !raw_name.starts_with("pid_") {
             raw_name
@@ -667,6 +690,10 @@ pub fn list_processes_rich(
             frame_count,
             thread_count,
             bug_count,
+            min_ts,
+            max_ts,
+            app_min_ns: min_ts,
+            app_max_ns: max_ts,
             slice_count_snake: slice_count,
         });
     }
@@ -1176,33 +1203,43 @@ impl<'a> IngestSink<'a> {
 
     pub fn ensure_thread(&mut self, tid: i32, upid: i64, name: &str) -> i64 {
         let clean = clean_proto_str(name);
+        let is_kernel_proc = upid > 0
+            && self
+                .proc_ref(upid)
+                .map(|p| p.pid == 2 || p.ppid == 2)
+                .unwrap_or(false);
+        let safe_upid = if is_kernel_thread_name(clean) || is_kernel_proc {
+            0
+        } else {
+            upid.max(0)
+        };
         if let Some(&utid) = self.tid_to_utid.get(&tid) {
             if !clean.is_empty() {
                 self.update_thread_name(utid, clean);
             }
-            if upid > 0 {
-                let needs_relink = self
+            if safe_upid > 0 {
+                let (needs_relink, existing_is_kthread) = self
                     .threads
                     .get((utid - 1) as usize)
-                    .map(|t| t.upid == 0)
-                    .unwrap_or(false);
-                if needs_relink {
-                    let proc_pid = self.proc_ref(upid).map(|p| p.pid).unwrap_or(-1);
+                    .map(|t| (t.upid == 0, is_kernel_thread_name(&t.name)))
+                    .unwrap_or((false, false));
+                if needs_relink && !existing_is_kthread {
+                    let proc_pid = self.proc_ref(safe_upid).map(|p| p.pid).unwrap_or(-1);
                     if let Some(t) = self.threads.get_mut((utid - 1) as usize) {
-                        t.upid = upid;
+                        t.upid = safe_upid;
                         t.is_main_thread = tid > 0 && tid == proc_pid;
                         if t.is_main_thread {
                             t.name = String::from("main");
                         }
                     }
-                    self.relinked_utid_upid.insert(utid, upid);
+                    self.relinked_utid_upid.insert(utid, safe_upid);
                     // Promote any unmapped thread tracks for this utid to its real process upid.
                     for tr in &mut self.tracks {
                         if tr.utid == Some(utid) && tr.upid == Some(0) {
                             let old_key = (Some(0), Some(utid), 0u8, String::new());
                             self.track_dedup_map.remove(&old_key);
-                            tr.upid = Some(upid);
-                            let new_key = (Some(upid), Some(utid), 0u8, String::new());
+                            tr.upid = Some(safe_upid);
+                            let new_key = (Some(safe_upid), Some(utid), 0u8, String::new());
                             self.track_dedup_map.entry(new_key).or_insert(tr.id);
                         }
                     }
@@ -1213,15 +1250,15 @@ impl<'a> IngestSink<'a> {
         let utid = self.next_utid;
         self.next_utid += 1;
         self.tid_to_utid.insert(tid, utid);
-        let is_main = if upid > 0 {
-            self.proc_ref(upid).map(|p| p.pid == tid).unwrap_or(false)
+        let is_main = if safe_upid > 0 {
+            self.proc_ref(safe_upid).map(|p| p.pid == tid).unwrap_or(false)
         } else {
             false
         };
         self.threads.push(ThreadRecord {
             utid,
             tid,
-            upid: upid.max(0),
+            upid: safe_upid,
             name: if is_main {
                 String::from("main")
             } else if clean.is_empty() {
@@ -1906,7 +1943,15 @@ impl<'a> IngestSink<'a> {
             .filter(|p| p.upid > 0 && p.pid > 0)
             .map(|p| (p.upid, p.pid))
             .collect();
+        // Detach any kernel threads (e.g. rcuop/*, kworker/*) from user Android app processes.
+        let mut kernel_utids: AHashSet<i64> = AHashSet::new();
         for (idx, t) in self.threads.iter_mut().enumerate() {
+            if is_kernel_thread_name(&t.name) {
+                t.upid = 0;
+                t.is_main_thread = false;
+                kernel_utids.insert(t.utid);
+                continue;
+            }
             if !t.is_main_thread && t.upid > 0 && t.tid > 0 {
                 if proc_pids.get(&t.upid) == Some(&t.tid) {
                     t.is_main_thread = true;
@@ -1928,7 +1973,9 @@ impl<'a> IngestSink<'a> {
         for tr in &mut self.tracks {
             if tr.track_type == "thread" {
                 if let Some(utid) = tr.utid {
-                    if main_utids.contains(&utid) {
+                    if kernel_utids.contains(&utid) {
+                        tr.upid = Some(0);
+                    } else if main_utids.contains(&utid) {
                         tr.name = String::from("main");
                     } else if tr.name.is_empty()
                         || tr.name.starts_with("tid_")
@@ -1941,6 +1988,7 @@ impl<'a> IngestSink<'a> {
                 }
             }
         }
+        drop(kernel_utids);
         drop(main_utids);
         drop(renamed_threads);
         log::info!(
@@ -2232,14 +2280,17 @@ impl<'a> IngestSink<'a> {
 
         // Restore concurrent WAL read mode and release EXCLUSIVE lock for read-only workers.
         // Avoid slow full-table ANALYZE over millions of rows; use lightweight optimize + shrink_memory.
-        self.db.conn.execute_batch(
+        // Shrink post-ingest SQLite page cache to 4 MiB and reclaim allocator pages for low steady-state RSS.
+        let post_ingest_cache_kb: i64 = -(4 * 1024);
+        let post_pragmas = format!(
             "PRAGMA locking_mode = NORMAL;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA cache_size = -8192;
+             PRAGMA cache_size = {post_ingest_cache_kb};
              PRAGMA optimize;
-             PRAGMA shrink_memory;",
-        )?;
+             PRAGMA shrink_memory;"
+        );
+        self.db.conn.execute_batch(&post_pragmas)?;
         purge_allocator_pages();
         let _ = self
             .db

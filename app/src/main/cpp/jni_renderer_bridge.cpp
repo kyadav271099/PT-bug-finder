@@ -226,6 +226,22 @@ public:
         }
     }
 
+    void set_render_paused(bool paused) noexcept {
+        render_paused_.store(paused, std::memory_order_release);
+        if (paused) {
+            vsync_pending_.store(false, std::memory_order_release);
+            vsync_fired_.store(false, std::memory_order_release);
+            vsync_post_time_ns_.store(0, std::memory_order_release);
+            std::lock_guard<std::mutex> lock(state_mu_);
+            wake_locked();
+        } else {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            consecutive_acquire_timeouts_ = 0u;
+            controller_.mark_dirty();
+            wake_locked();
+        }
+    }
+
     void request_render() {
         std::lock_guard<std::mutex> lock(state_mu_);
         consecutive_acquire_timeouts_ = 0u;
@@ -340,7 +356,8 @@ private:
     }
 
     void schedule_vsync_if_needed() noexcept {
-        if (!surface_attached_.load(std::memory_order_acquire) ||
+        if (render_paused_.load(std::memory_order_acquire) ||
+            !surface_attached_.load(std::memory_order_acquire) ||
             !vk_ctx_.has_swapchain() ||
             renderer_ == nullptr) {
             return;
@@ -367,7 +384,8 @@ private:
         if (self != nullptr) {
             self->vsync_pending_.store(false, std::memory_order_release);
             self->vsync_post_time_ns_.store(0, std::memory_order_release);
-            if (self->surface_attached_.load(std::memory_order_acquire)) {
+            if (!self->render_paused_.load(std::memory_order_acquire) &&
+                self->surface_attached_.load(std::memory_order_acquire)) {
                 self->vsync_fired_.store(true, std::memory_order_release);
             }
         }
@@ -601,10 +619,11 @@ private:
                 controller_.mark_dirty();
             }
 
+            const bool paused = render_paused_.load(std::memory_order_acquire);
             const bool attached = surface_attached_.load(std::memory_order_acquire) &&
                                   vk_ctx_.has_swapchain() &&
                                   renderer_ != nullptr;
-            if (attached) {
+            if (attached && !paused) {
                 const bool need_draw = controller_.is_dirty() || controller_.has_active_animation();
                 if (need_draw) {
                     // Anti-wedge guard only if a driver/display drops a Choreographer callback.
@@ -623,13 +642,15 @@ private:
                         (void)controller_.consume_dirty();
                         const auto status = render_one_frame(now_monotonic_ns());
                         if (status == ptbf::vk::FrameRenderStatus::TimedOut) {
-                            if (surface_attached_.load(std::memory_order_acquire) &&
+                            if (!render_paused_.load(std::memory_order_acquire) &&
+                                surface_attached_.load(std::memory_order_acquire) &&
                                 consecutive_acquire_timeouts_ < kMaxConsecutiveAcquireTimeouts) {
                                 schedule_vsync_if_needed();
                                 ALooper_pollOnce(16, nullptr, nullptr, nullptr);
                                 continue;
                             }
                         } else if ((controller_.has_active_animation() || controller_.is_dirty()) &&
+                                   !render_paused_.load(std::memory_order_acquire) &&
                                    surface_attached_.load(std::memory_order_acquire)) {
                             schedule_vsync_if_needed();
                             ALooper_pollOnce(16, nullptr, nullptr, nullptr);
@@ -659,6 +680,9 @@ private:
                 vsync_fired_.store(false, std::memory_order_release);
                 vsync_post_time_ns_.store(0, std::memory_order_release);
                 last_frame_ns_ = 0;
+                if (paused && active_window_ != nullptr) {
+                    adpf_.apply_frame_rate_hint(active_window_, 0.0f, false);
+                }
             }
 
             // Event-driven sleep until next touch, data upload, surface event, or shutdown.
@@ -708,6 +732,7 @@ private:
     std::atomic<bool> thread_running_{ false };
     std::atomic<bool> stop_requested_{ false };
     std::atomic<bool> surface_attached_{ false };
+    std::atomic<bool> render_paused_{ false };
     std::atomic<bool> vsync_pending_{ false };
     std::atomic<bool> vsync_fired_{ false };
     std::atomic<std::int64_t> vsync_post_time_ns_{ 0 };
@@ -887,6 +912,16 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSetViewMod
 ) {
     try {
         get_engine().set_view_mode(static_cast<std::int32_t>(mode));
+    } catch (...) {
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSetRenderPaused(
+    JNIEnv* /*env*/, jobject /*thiz*/, jboolean paused
+) {
+    try {
+        get_engine().set_render_paused(paused == JNI_TRUE);
     } catch (...) {
     }
 }

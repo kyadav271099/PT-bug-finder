@@ -8,7 +8,7 @@
 namespace ptbf::timeline {
 
 namespace {
-constexpr std::int64_t kMinZoomSpanNs = 500LL;
+constexpr std::int64_t kMinZoomSpanNs = 100'000LL;
 constexpr std::int64_t kMinFocusBugSpanNs = 25'000'000LL;
 constexpr float kMinTrackHeightDp = 40.0f;
 constexpr float kSliceRowHeightDp = 22.0f;
@@ -84,6 +84,35 @@ inline std::string_view format_time_tick(
     return (n > 0)
         ? std::string_view(buf, static_cast<std::size_t>(std::min(n, static_cast<int>(buf_sz - 1))))
         : std::string_view{};
+}
+
+inline std::string_view format_span_compact(
+    std::int64_t span_ns, char* buf, std::size_t buf_sz
+) noexcept {
+    const double abs_ns = std::fabs(static_cast<double>(std::max<std::int64_t>(0, span_ns)));
+    int n = 0;
+    if (abs_ns < 1'000'000.0) {
+        n = std::snprintf(buf, buf_sz, "%.1fus", abs_ns * 1e-3);
+    } else if (abs_ns < 1'000'000'000.0) {
+        n = std::snprintf(buf, buf_sz, "%.2fms", abs_ns * 1e-6);
+    } else if (abs_ns < 60'000'000'000.0) {
+        n = std::snprintf(buf, buf_sz, "%.2fs", abs_ns * 1e-9);
+    } else {
+        n = std::snprintf(buf, buf_sz, "%.1fs", abs_ns * 1e-9);
+    }
+    return (n > 0)
+        ? std::string_view(buf, static_cast<std::size_t>(std::min(n, static_cast<int>(buf_sz - 1))))
+        : std::string_view{};
+}
+
+inline float measure_ascii_text(
+    const font::AtlasData& atlas, std::string_view text, float glyph_h
+) noexcept {
+    float w = 0.0f;
+    for (char ch : text) {
+        w += font::glyph_for_char(atlas, ch).advance * glyph_h;
+    }
+    return w;
 }
 
 inline bool detect_flamegraph_only_packet(const proto::ViewportHeader& hdr) noexcept {
@@ -1407,18 +1436,120 @@ void TimelineController::build_frame_geometry(
         }
     }
 
-    // Crisp Top Time Ruler (34.0f * density) with major/minor ticks & relative timestamps.
+    // Crisp Top Time Ruler (34.0f * density) with major/minor ticks, relative timestamps,
+    // and live pan/zoom/tracks HUD pill rendered purely in Vulkan (zero JNI/Compose chatter).
     out.rects.push_back(cull::GpuRectInstance{ chart_left, 0.0f, chart_w, ruler_h_, bg_ruler, 0u, 0.0f, 0.0f });
     emit_line(chart_left, ruler_h_, chart_right, ruler_h_, line_border, 0u, out.lines);
     char tick_buf[40];
     const float major_tick_h = 9.0f * density_, minor_tick_h = 4.5f * density_;
     const float ruler_lbl_h = glyph_h * 0.84f;
     const float ruler_lbl_y = std::max(2.0f * density_, (ruler_h_ - major_tick_h - ruler_lbl_h) * 0.55f);
+
+    const bool show_hud_pill = (has_any_timeline_data || has_timeline_bounds_) &&
+                               chart_w > 110.0f * density_;
+    float pill_x = chart_right;
+    float pill_y = 0.0f;
+    float pill_w = 0.0f;
+    float pill_h = 0.0f;
+    float pill_pad_x = 6.0f * density_;
+    float hud_lbl_h = glyph_h * 0.80f;
+    char hud_buf[112]{};
+    std::string_view hud_sv{};
+
+    if (show_hud_pill) {
+        const std::size_t total_tracks = std::max<std::size_t>(total_track_count_, track_layouts_.size());
+        std::size_t first_vis = 0;
+        std::size_t last_vis = 0;
+        for (const auto& lay : track_layouts_) {
+            const float sy = tracks_top + lay.y_top - scroll_y_;
+            if (sy + lay.height > tracks_top && sy < viewport_h_) {
+                const std::size_t idx1 = static_cast<std::size_t>(lay.track_index) + 1u;
+                if (first_vis == 0 || idx1 < first_vis) first_vis = idx1;
+                if (idx1 > last_vis) last_vis = idx1;
+            }
+        }
+
+        char span_buf[24]{};
+        char start_buf[32]{};
+        char end_buf[32]{};
+        const std::string_view span_sv = format_span_compact(span_ns, span_buf, sizeof(span_buf));
+        const std::string_view start_sv = format_time_tick(view_start_ns_ - trace_start_ns_, span_ns, start_buf, sizeof(start_buf));
+        const std::string_view end_sv = format_time_tick(view_end_ns_ - trace_start_ns_, span_ns, end_buf, sizeof(end_buf));
+
+        const float max_pill_w = chart_w * 0.72f;
+        const float max_text_w = std::max(0.0f, max_pill_w - pill_pad_x * 2.0f);
+
+        int hn = 0;
+        if (first_vis > 0 && total_tracks > 0) {
+            hn = std::snprintf(
+                hud_buf, sizeof(hud_buf), "Span: %.*s | %.*s..%.*s | Tracks %zu-%zu/%zu",
+                static_cast<int>(span_sv.size()), span_sv.data(),
+                static_cast<int>(start_sv.size()), start_sv.data(),
+                static_cast<int>(end_sv.size()), end_sv.data(),
+                first_vis, last_vis, total_tracks
+            );
+        } else if (total_tracks > 0) {
+            hn = std::snprintf(
+                hud_buf, sizeof(hud_buf), "Span: %.*s | %.*s..%.*s | Tracks 0/%zu",
+                static_cast<int>(span_sv.size()), span_sv.data(),
+                static_cast<int>(start_sv.size()), start_sv.data(),
+                static_cast<int>(end_sv.size()), end_sv.data(),
+                total_tracks
+            );
+        } else {
+            hn = std::snprintf(
+                hud_buf, sizeof(hud_buf), "Span: %.*s | %.*s..%.*s",
+                static_cast<int>(span_sv.size()), span_sv.data(),
+                static_cast<int>(start_sv.size()), start_sv.data(),
+                static_cast<int>(end_sv.size()), end_sv.data()
+            );
+        }
+
+        if (hn > 0) {
+            hud_sv = std::string_view(hud_buf, static_cast<std::size_t>(std::min(hn, static_cast<int>(sizeof(hud_buf) - 1))));
+            float hud_text_w = measure_ascii_text(atlas, hud_sv, hud_lbl_h);
+            if (hud_text_w > max_text_w) {
+                hn = std::snprintf(
+                    hud_buf, sizeof(hud_buf), "Span: %.*s | %.*s..%.*s",
+                    static_cast<int>(span_sv.size()), span_sv.data(),
+                    static_cast<int>(start_sv.size()), start_sv.data(),
+                    static_cast<int>(end_sv.size()), end_sv.data()
+                );
+                hud_sv = (hn > 0)
+                    ? std::string_view(hud_buf, static_cast<std::size_t>(std::min(hn, static_cast<int>(sizeof(hud_buf) - 1))))
+                    : std::string_view{};
+                hud_text_w = measure_ascii_text(atlas, hud_sv, hud_lbl_h);
+            }
+            if (hud_text_w > max_text_w) {
+                hn = std::snprintf(
+                    hud_buf, sizeof(hud_buf), "%.*s..%.*s",
+                    static_cast<int>(start_sv.size()), start_sv.data(),
+                    static_cast<int>(end_sv.size()), end_sv.data()
+                );
+                hud_sv = (hn > 0)
+                    ? std::string_view(hud_buf, static_cast<std::size_t>(std::min(hn, static_cast<int>(sizeof(hud_buf) - 1))))
+                    : std::string_view{};
+                hud_text_w = measure_ascii_text(atlas, hud_sv, hud_lbl_h);
+            }
+            if (hud_text_w > max_text_w) {
+                hud_sv = span_sv;
+                hud_text_w = measure_ascii_text(atlas, hud_sv, hud_lbl_h);
+            }
+            if (!hud_sv.empty() && hud_text_w > 0.0f) {
+                pill_w = std::min(max_pill_w, hud_text_w + pill_pad_x * 2.0f);
+                pill_h = std::min(ruler_h_ - 6.0f * density_, hud_lbl_h + 7.0f * density_);
+                pill_x = chart_right - pill_w - 4.0f * density_;
+                pill_y = std::max(2.0f * density_, (ruler_h_ - major_tick_h - pill_h) * 0.50f);
+            }
+        }
+    }
+
+    const float tick_label_limit = (pill_w > 0.0f) ? (pill_x - 4.0f * density_) : chart_right;
     for (int t = 0; t <= tick_count; ++t) {
         const float tx = chart_left + (chart_w * static_cast<float>(t)) / static_cast<float>(tick_count);
         const std::int64_t ts = view_start_ns_ + (span_ns * t) / tick_count;
         emit_line(tx, ruler_h_ - major_tick_h, tx, ruler_h_, line_tick_major, 0u, out.lines);
-        const float avail_w = std::max(0.0f, chart_right - (tx + 3.0f * density_));
+        const float avail_w = std::max(0.0f, tick_label_limit - (tx + 3.0f * density_));
         if (avail_w > ruler_lbl_h * 1.4f) {
             emit_text(atlas, format_time_tick(ts - trace_start_ns_, span_ns, tick_buf, sizeof(tick_buf)), tx + 3.0f * density_, ruler_lbl_y, std::min(88.0f * density_, avail_w), ruler_lbl_h, text_primary, out.glyphs);
         }
@@ -1431,6 +1562,19 @@ void TimelineController::build_frame_geometry(
                 }
             }
         }
+    }
+
+    if (pill_w > 0.0f && !hud_sv.empty()) {
+        const std::uint32_t pill_bg = proto::argb_to_abgr(0xDC0F172Au);
+        const std::uint32_t pill_border = proto::argb_to_abgr(0x9938BDF8u);
+        const std::uint32_t pill_text = proto::argb_to_abgr(0xFFE0F2FEu);
+        out.rects.push_back(cull::GpuRectInstance{ pill_x, pill_y, pill_w, pill_h, pill_bg, 0u, 4.0f * density_, 0.0f });
+        emit_line(pill_x, pill_y, pill_x + pill_w, pill_y, pill_border, 0u, out.lines);
+        emit_line(pill_x, pill_y + pill_h, pill_x + pill_w, pill_y + pill_h, pill_border, 0u, out.lines);
+        emit_line(pill_x, pill_y, pill_x, pill_y + pill_h, pill_border, 0u, out.lines);
+        emit_line(pill_x + pill_w, pill_y, pill_x + pill_w, pill_y + pill_h, pill_border, 0u, out.lines);
+        const float text_y = pill_y + std::max(0.0f, (pill_h - hud_lbl_h) * 0.48f);
+        emit_text(atlas, hud_sv, pill_x + pill_pad_x, text_y, std::max(0.0f, pill_w - pill_pad_x * 2.0f), hud_lbl_h, pill_text, out.glyphs);
     }
 
     if (guide_ts_ns >= 0) {

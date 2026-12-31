@@ -27,14 +27,18 @@ pub fn build_flamegraph(conn: &Connection, req: &FlamegraphRequest) -> EngineRes
         .map(|s| s.trim().trim_start_matches("P:").trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    let (unit, stacks): (&'static str, Vec<(Vec<String>, f64, f64, u64)>) = match req.source.as_str() {
-        "heap_dominator" => ("bytes", collect_heap_dominator_stacks(conn, req.upid)?),
-        "callstack" | "heapprofd" => ("bytes", collect_callstack_stacks(conn, req)?),
-        _ => ("ms", collect_slice_calltree_stacks(conn, req)?),
-    };
+    let (unit, root_label, stacks): (&'static str, &'static str, Vec<(Vec<String>, f64, f64, u64)>) =
+        match req.source.as_str() {
+            "heap_dominator" => ("bytes", "(root)", collect_heap_dominator_stacks(conn, req.upid)?),
+            "callstack" | "heapprofd" => ("bytes", "(root)", collect_callstack_stacks(conn, req)?),
+            _ => {
+                let (label, s) = collect_slice_calltree_stacks_with_fallback(conn, req)?;
+                ("ms", label, s)
+            }
+        };
 
     let mut arena: Vec<TreeNode> = vec![TreeNode {
-        name: String::from("(root)"),
+        name: String::from(root_label),
         children: AHashMap::new(),
         cumulative: 0.0,
         self_val: 0.0,
@@ -158,23 +162,51 @@ pub fn build_flamegraph(conn: &Connection, req: &FlamegraphRequest) -> EngineRes
     })
 }
 
-fn collect_slice_calltree_stacks(
+fn collect_slice_calltree_stacks_with_fallback(
     conn: &Connection,
     req: &FlamegraphRequest,
+) -> EngineResult<(&'static str, Vec<(Vec<String>, f64, f64, u64)>)> {
+    let mut stacks = query_slice_calltree_stacks(conn, req.upid, req.utid, req.ts_start, req.ts_end)?;
+    if stacks.len() > 1 {
+        return Ok(("(root)", stacks));
+    }
+    // Widen automatically to full trace bounds for the selected app if the narrow window was empty.
+    if req.upid.is_some() && (req.ts_start.is_some() || req.ts_end.is_some() || req.utid.is_some()) {
+        stacks = query_slice_calltree_stacks(conn, req.upid, None, None, None)?;
+        if stacks.len() > 1 {
+            return Ok(("(root)", stacks));
+        }
+    }
+    // Final fallback when the selected app genuinely has 0 slices: show global trace slices clearly labeled.
+    if stacks.len() <= 1 && req.upid.is_some() {
+        let global = query_slice_calltree_stacks(conn, None, None, None, None)?;
+        if !global.is_empty() {
+            return Ok(("All Trace Slices (selected app has 0 slices)", global));
+        }
+    }
+    Ok(("(root)", stacks))
+}
+
+fn query_slice_calltree_stacks(
+    conn: &Connection,
+    upid: Option<i64>,
+    utid: Option<i64>,
+    ts_start: Option<i64>,
+    ts_end: Option<i64>,
 ) -> EngineResult<Vec<(Vec<String>, f64, f64, u64)>> {
     let mut conds = vec!["s.dur > 0".to_string()];
-    if let (Some(ts0), Some(ts1)) = (req.ts_start, req.ts_end) {
+    if let (Some(ts0), Some(ts1)) = (ts_start, ts_end) {
         let max_dur = crate::db::query_max_slice_dur(conn);
         let lookback = ts0.saturating_sub(max_dur);
         conds.push(format!(
             "s.ts >= {lookback} AND s.ts <= {ts1} AND (s.ts + s.dur) >= {ts0}"
         ));
     }
-    if let Some(upid) = req.upid {
-        conds.push(format!("s.upid = {upid}"));
+    if let Some(u) = upid {
+        conds.push(format!("s.upid = {u}"));
     }
-    if let Some(utid) = req.utid {
-        conds.push(format!("s.utid = {utid}"));
+    if let Some(t) = utid {
+        conds.push(format!("s.utid = {t}"));
     }
 
     let sql = format!(

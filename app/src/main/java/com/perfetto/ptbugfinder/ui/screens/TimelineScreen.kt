@@ -69,15 +69,22 @@ import com.perfetto.ptbugfinder.ui.LoadProgressUi
 import com.perfetto.ptbugfinder.ui.MainUiState
 import com.perfetto.ptbugfinder.ui.ProcessItem
 import com.perfetto.ptbugfinder.ui.SliceDetailUi
-import com.perfetto.ptbugfinder.ui.components.VulkanTimelineSurfaceView
 import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
 import java.util.Locale
 import kotlinx.coroutines.flow.StateFlow
 
+private val FlatCardShape = RoundedCornerShape(8.dp)
+
+/**
+ * Transparent Compose overlay for the Timeline workspace.
+ *
+ * Does NOT instantiate `VulkanTimelineSurfaceView` — the single permanent Vulkan surface lives
+ * unconditionally in `MainActivity`. The top region stays completely uncovered so the native
+ * Vulkan time ruler and its 120 FPS time-window HUD pill remain unobstructed.
+ */
 @Composable
 fun TimelineScreen(
     state: MainUiState,
-    viewportHudTextFlow: StateFlow<String>,
     loadProgressFlow: StateFlow<LoadProgressUi>,
     isExpanded: Boolean,
     onOpenTrace: () -> Unit,
@@ -93,10 +100,6 @@ fun TimelineScreen(
     onTogglePinMain: () -> Unit,
     onCycleClock: () -> Unit,
     onJumpWorstJank: () -> Unit,
-    onHitTest: (Float, Float) -> Unit,
-    onSurfaceReady: () -> Unit,
-    onViewportChanged: () -> Unit,
-    onViewportSizeChanged: (Float, Float) -> Unit,
     onDismissDetails: () -> Unit,
     onSelectProcess: (Long?) -> Unit,
     onOpenAppPicker: () -> Unit,
@@ -106,55 +109,46 @@ fun TimelineScreen(
     modifier: Modifier = Modifier,
 ) {
     val hasTrace = state.summary != null
-    val androidAppCount = remember(state.processes) { state.processes.count { it.isAndroidApp } }
     val bugCount = state.report.findings.size
-    val inputLocked = state.isSearchFocused ||
-        state.showProcessPickerSheet ||
-        state.showCopyExportSheet ||
-        state.showCommandPalette
 
     BackHandler(enabled = state.detailsDrawerVisible, onBack = onDismissDetails)
 
-    Column(modifier = modifier.fillMaxSize()) {
-        // Fixed-height Target App Picker bar sits above the Vulkan Box so opening/closing
-        // slice details or overlays NEVER changes SurfaceView height.
-        if (hasTrace || state.processes.isNotEmpty()) {
-            TargetAppPickerBar(
-                selectedProcess = state.selectedProcess,
-                totalProcessCount = state.processes.size,
-                androidAppCount = androidAppCount,
-                onClick = onOpenAppPicker,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            )
-        }
-
-        // Root Box permanently mounts VulkanTimelineSurfaceView so toggling EmptyTraceHero,
-        // LoadingProgressBanner, Error banner, TrackSidebarPane, Details Drawer, Search, or Export
-        // overlays NEVER resizes or recreates the Vulkan SurfaceView.
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            VulkanTimelineSurfaceView(
+    Box(modifier = modifier.fillMaxSize()) {
+        if (!hasTrace && !state.isLoadingTrace) {
+            Surface(
+                color = MaterialTheme.colorScheme.background,
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
                 modifier = Modifier.fillMaxSize(),
-                inputLocked = inputLocked || (!hasTrace && !state.isLoadingTrace),
-                onSurfaceReady = onSurfaceReady,
-                onTapHitTest = onHitTest,
-                onViewportChanged = onViewportChanged,
-                onViewportSizeChanged = onViewportSizeChanged,
-            )
+            ) {
+                EmptyTraceHero(onOpenTrace = onOpenTrace, rustAvailable = state.rustAvailable)
+            }
+        } else {
+            val sidebarOpen = state.trackSidebarVisible && isExpanded
 
-            if (!hasTrace && !state.isLoadingTrace) {
-                Surface(
-                    color = MaterialTheme.colorScheme.background,
-                    tonalElevation = 0.dp,
-                    shadowElevation = 0.dp,
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    EmptyTraceHero(onOpenTrace = onOpenTrace, rustAvailable = state.rustAvailable)
-                }
-            } else {
-                val sidebarOpen = state.trackSidebarVisible && isExpanded
-                // Floating Compact Timeline Action Strip pinned at TopCenter inside the Box.
+            if (sidebarOpen) {
+                TrackSidebarPane(
+                    processes = state.processes,
+                    selectedUpid = state.selectedUpid,
+                    appsOnly = state.processPickerAppsOnly,
+                    onSelectProcess = onSelectProcess,
+                    onOpenAppPicker = onOpenAppPicker,
+                    onToggleAppsOnly = onToggleAppsOnly,
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .width(248.dp)
+                        .fillMaxHeight(),
+                )
+            }
+
+            // Bottom overlay stack keeps the top Vulkan time ruler & native live HUD pill 100% uncovered.
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(start = if (sidebarOpen) 248.dp else 0.dp),
+                verticalArrangement = Arrangement.Bottom,
+            ) {
                 TimelineFloatingActionStrip(
                     hasTrace = hasTrace,
                     trackGutterVisible = state.trackGutterVisible,
@@ -165,7 +159,6 @@ fun TimelineScreen(
                     clockLabel = state.timeDisplayMode.label,
                     bugCount = bugCount,
                     currentBugIndex = state.currentBugIndex,
-                    viewportHudTextFlow = viewportHudTextFlow,
                     onToggleSidebar = onToggleSidebar,
                     onZoomOut = onZoomOut,
                     onZoomIn = onZoomIn,
@@ -177,28 +170,9 @@ fun TimelineScreen(
                     onTogglePinMain = onTogglePinMain,
                     onCycleClock = onCycleClock,
                     onJumpWorstJank = onJumpWorstJank,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .padding(start = if (sidebarOpen) 248.dp else 0.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 )
 
-                if (sidebarOpen) {
-                    TrackSidebarPane(
-                        processes = state.processes,
-                        selectedUpid = state.selectedUpid,
-                        appsOnly = state.processPickerAppsOnly,
-                        onSelectProcess = onSelectProcess,
-                        onOpenAppPicker = onOpenAppPicker,
-                        onToggleAppsOnly = onToggleAppsOnly,
-                        modifier = Modifier
-                            .align(Alignment.CenterStart)
-                            .width(248.dp)
-                            .fillMaxHeight(),
-                    )
-                }
-
-                // Floating Info / Details Drawer overlay at BottomCenter (ZERO SurfaceView resize!).
                 if (state.detailsDrawerVisible) {
                     FloatingSliceDetailsDrawer(
                         slice = state.selectedSlice,
@@ -206,66 +180,66 @@ fun TimelineScreen(
                         onAskAi = onAskAiSlice,
                         onCopy = onCopySlice,
                         onDismiss = onDismissDetails,
-                        modifier = Modifier
-                            .align(if (isExpanded) Alignment.BottomEnd else Alignment.BottomCenter)
-                            .then(
-                                if (isExpanded) {
-                                    Modifier.widthIn(max = 420.dp).padding(end = 12.dp, bottom = 12.dp)
-                                } else {
-                                    Modifier.fillMaxWidth()
-                                }
-                            ),
+                        modifier = if (isExpanded) {
+                            Modifier
+                                .align(Alignment.End)
+                                .widthIn(max = 420.dp)
+                                .padding(end = 12.dp, bottom = 8.dp)
+                        } else {
+                            Modifier.fillMaxWidth()
+                        },
                     )
                 }
             }
+        }
 
-            if (state.isLoadingTrace || state.loadError != null) {
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (state.isLoadingTrace) {
-                        LoadingProgressBanner(
-                            loadProgressFlow = loadProgressFlow,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    state.loadError?.let { err ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.errorContainer,
-                            shape = MaterialTheme.shapes.small,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
-                            tonalElevation = 0.dp,
-                            shadowElevation = 0.dp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("trace_error_banner"),
+        if (state.isLoadingTrace || state.loadError != null) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (state.isLoadingTrace) {
+                    LoadingProgressBanner(
+                        loadProgressFlow = loadProgressFlow,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                state.loadError?.let { err ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = FlatCardShape,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("trace_error_banner"),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = err,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    FilledTonalButton(
-                                        onClick = onOpenTrace,
-                                        modifier = Modifier.testTag("error_open_trace_button"),
-                                    ) {
-                                        Text("Open Another Trace")
-                                    }
-                                    TextButton(
-                                        onClick = onDismissError,
-                                        modifier = Modifier.testTag("error_dismiss_button"),
-                                    ) {
-                                        Text("Dismiss")
-                                    }
+                            Text(
+                                text = err,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilledTonalButton(
+                                    onClick = onOpenTrace,
+                                    shape = FlatCardShape,
+                                    modifier = Modifier.testTag("error_open_trace_button"),
+                                ) {
+                                    Text("Open Another Trace")
+                                }
+                                TextButton(
+                                    onClick = onDismissError,
+                                    modifier = Modifier.testTag("error_dismiss_button"),
+                                ) {
+                                    Text("Dismiss")
                                 }
                             }
                         }
@@ -284,7 +258,7 @@ private fun LoadingProgressBanner(
     val progress by loadProgressFlow.collectAsStateWithLifecycle()
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = MaterialTheme.shapes.small,
+        shape = FlatCardShape,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
@@ -324,30 +298,6 @@ private fun LoadingProgressBanner(
 }
 
 @Composable
-private fun ViewportWindowBadge(
-    viewportHudTextFlow: StateFlow<String>,
-) {
-    val text by viewportHudTextFlow.collectAsStateWithLifecycle()
-    Surface(
-        shape = MaterialTheme.shapes.small,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        modifier = Modifier.testTag("viewport_window_badge"),
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            fontFamily = FontFamily.Monospace,
-            color = MaterialTheme.colorScheme.primary,
-            maxLines = 1,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-        )
-    }
-}
-
-@Composable
 private fun TimelineFloatingActionStrip(
     hasTrace: Boolean,
     trackGutterVisible: Boolean,
@@ -358,7 +308,6 @@ private fun TimelineFloatingActionStrip(
     clockLabel: String,
     bugCount: Int,
     currentBugIndex: Int,
-    viewportHudTextFlow: StateFlow<String>,
     onToggleSidebar: () -> Unit,
     onZoomOut: () -> Unit,
     onZoomIn: () -> Unit,
@@ -379,6 +328,7 @@ private fun TimelineFloatingActionStrip(
         modifier = modifier.testTag("timeline_action_strip"),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -389,14 +339,12 @@ private fun TimelineFloatingActionStrip(
             ) {
                 StripCompactButton(
                     label = "−",
-                    contentDesc = "Zoom out",
                     enabled = hasTrace,
                     onClick = onZoomOut,
                     testTag = "timeline_zoom_out_button",
                 )
                 StripCompactButton(
                     label = "+",
-                    contentDesc = "Zoom in",
                     enabled = hasTrace,
                     onClick = onZoomIn,
                     testTag = "timeline_zoom_in_button",
@@ -404,6 +352,7 @@ private fun TimelineFloatingActionStrip(
                 OutlinedButton(
                     onClick = onResetZoom,
                     enabled = hasTrace,
+                    shape = FlatCardShape,
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("reset_zoom_button"),
@@ -413,6 +362,7 @@ private fun TimelineFloatingActionStrip(
                 FilterChip(
                     selected = trackGutterVisible,
                     onClick = onToggleGutter,
+                    shape = FlatCardShape,
                     label = { Text("Labels", maxLines = 1) },
                     modifier = Modifier
                         .heightIn(min = 48.dp)
@@ -421,6 +371,7 @@ private fun TimelineFloatingActionStrip(
                 OutlinedButton(
                     onClick = onPrevBug,
                     enabled = hasTrace && bugCount > 0,
+                    shape = FlatCardShape,
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("prev_bug_button"),
@@ -430,6 +381,7 @@ private fun TimelineFloatingActionStrip(
                 OutlinedButton(
                     onClick = onNextBug,
                     enabled = hasTrace && bugCount > 0,
+                    shape = FlatCardShape,
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("next_bug_button"),
@@ -443,11 +395,11 @@ private fun TimelineFloatingActionStrip(
                     }
                     Text("Next Bug$suffix", maxLines = 1)
                 }
-                ViewportWindowBadge(viewportHudTextFlow = viewportHudTextFlow)
                 if (showSidebarToggle) {
                     FilterChip(
                         selected = sidebarVisible,
                         onClick = onToggleSidebar,
+                        shape = FlatCardShape,
                         leadingIcon = { Icon(Icons.Filled.Menu, contentDescription = null) },
                         label = { Text("Tracks", maxLines = 1) },
                         modifier = Modifier
@@ -458,6 +410,7 @@ private fun TimelineFloatingActionStrip(
                 FilterChip(
                     selected = jankOnly,
                     onClick = onToggleJankOnly,
+                    shape = FlatCardShape,
                     label = { Text("Jank Only", maxLines = 1) },
                     modifier = Modifier
                         .heightIn(min = 48.dp)
@@ -466,6 +419,7 @@ private fun TimelineFloatingActionStrip(
                 FilterChip(
                     selected = pinMain,
                     onClick = onTogglePinMain,
+                    shape = FlatCardShape,
                     label = { Text("Pin Main", maxLines = 1) },
                     modifier = Modifier
                         .heightIn(min = 48.dp)
@@ -474,6 +428,7 @@ private fun TimelineFloatingActionStrip(
                 FilterChip(
                     selected = false,
                     onClick = onCycleClock,
+                    shape = FlatCardShape,
                     label = { Text(clockLabel, maxLines = 1) },
                     modifier = Modifier
                         .heightIn(min = 48.dp)
@@ -482,6 +437,7 @@ private fun TimelineFloatingActionStrip(
                 FilledTonalButton(
                     onClick = onJumpWorstJank,
                     enabled = hasTrace,
+                    shape = FlatCardShape,
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("jump_worst_jank_button"),
@@ -491,7 +447,6 @@ private fun TimelineFloatingActionStrip(
                     Text("Worst Jank", maxLines = 1)
                 }
             }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
     }
 }
@@ -499,14 +454,13 @@ private fun TimelineFloatingActionStrip(
 @Composable
 private fun StripCompactButton(
     label: String,
-    contentDesc: String,
     enabled: Boolean,
     onClick: () -> Unit,
     testTag: String,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        shape = MaterialTheme.shapes.small,
+        shape = FlatCardShape,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
@@ -529,8 +483,7 @@ private fun StripCompactButton(
 
 /**
  * Opaque floating bottom Info/Details Drawer overlay.
- * Placed inside the Timeline `Box` so opening, collapsing, expanding, or closing it causes
- * ZERO `SurfaceView` resizes and ZERO Vulkan swapchain recreations.
+ * Zero elevation and consistent `RoundedCornerShape(8.dp)` avoid Adreno HWUI shader misses.
  */
 @Composable
 private fun FloatingSliceDetailsDrawer(
@@ -546,18 +499,12 @@ private fun FloatingSliceDetailsDrawer(
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+        shape = FlatCardShape,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
         modifier = modifier
-            .then(
-                if (expanded) {
-                    Modifier.heightIn(max = 320.dp)
-                } else {
-                    Modifier
-                }
-            )
+            .then(if (expanded) Modifier.heightIn(max = 320.dp) else Modifier)
             .clickable(
                 interactionSource = consumeClick,
                 indication = null,
@@ -566,7 +513,6 @@ private fun FloatingSliceDetailsDrawer(
             .testTag("details_drawer_panel"),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Drawer Header: Collapse/Expand toggle, one-tap Copy Slice for AI, Ask AI, and 48 dp Close (X).
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -700,7 +646,7 @@ fun TargetAppPickerBar(
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = MaterialTheme.shapes.small,
+        shape = FlatCardShape,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -811,7 +757,7 @@ fun AndroidAppPickerSheet(
     ) {
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainer,
-            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+            shape = FlatCardShape,
             tonalElevation = 0.dp,
             shadowElevation = 0.dp,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -833,17 +779,6 @@ fun AndroidAppPickerSheet(
                     .padding(top = 12.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .width(36.dp)
-                        .height(4.dp)
-                        .background(
-                            color = MaterialTheme.colorScheme.outline,
-                            shape = RoundedCornerShape(2.dp),
-                        ),
-                )
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -867,6 +802,7 @@ fun AndroidAppPickerSheet(
                     placeholder = { Text("Search package, process, PID, UID…", maxLines = 1) },
                     leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                     singleLine = true,
+                    shape = FlatCardShape,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("app_picker_search_input"),
@@ -881,12 +817,14 @@ fun AndroidAppPickerSheet(
                     FilterChip(
                         selected = appsOnly,
                         onClick = { onToggleAppsOnly(true) },
+                        shape = FlatCardShape,
                         label = { Text("Android Apps Only ($androidAppCount)") },
                         modifier = Modifier.testTag("filter_android_apps_only"),
                     )
                     FilterChip(
                         selected = !appsOnly,
                         onClick = { onToggleAppsOnly(false) },
+                        shape = FlatCardShape,
                         label = { Text("All Processes (${processes.size})") },
                         modifier = Modifier.testTag("filter_all_processes"),
                     )
@@ -904,7 +842,7 @@ fun AndroidAppPickerSheet(
                         val isSelected = selectedUpid == null
                         Surface(
                             color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-                            shape = MaterialTheme.shapes.small,
+                            shape = FlatCardShape,
                             tonalElevation = 0.dp,
                             shadowElevation = 0.dp,
                             modifier = Modifier
@@ -947,7 +885,7 @@ fun AndroidAppPickerSheet(
                         item(key = "empty_filter_msg", contentType = "empty") {
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                shape = MaterialTheme.shapes.small,
+                                shape = FlatCardShape,
                                 tonalElevation = 0.dp,
                                 shadowElevation = 0.dp,
                                 modifier = Modifier.fillMaxWidth(),
@@ -966,7 +904,10 @@ fun AndroidAppPickerSheet(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     if (appsOnly) {
-                                        OutlinedButton(onClick = { onToggleAppsOnly(false) }) {
+                                        OutlinedButton(
+                                            onClick = { onToggleAppsOnly(false) },
+                                            shape = FlatCardShape,
+                                        ) {
                                             Text("Show All Processes")
                                         }
                                     }
@@ -1004,7 +945,7 @@ private fun ProcessPickerRow(
 ) {
     Surface(
         color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = MaterialTheme.shapes.small,
+        shape = FlatCardShape,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
         modifier = Modifier
@@ -1084,7 +1025,7 @@ private fun FlatBadge(
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
-        shape = MaterialTheme.shapes.small,
+        shape = FlatCardShape,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
     ) {
@@ -1111,7 +1052,9 @@ private fun EmptyTraceHero(
     ) {
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            shape = FlatCardShape,
             elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
@@ -1138,6 +1081,7 @@ private fun EmptyTraceHero(
                 Spacer(Modifier.height(4.dp))
                 Button(
                     onClick = onOpenTrace,
+                    shape = FlatCardShape,
                     modifier = Modifier.testTag("empty_open_trace_button"),
                 ) {
                     Icon(Icons.Filled.PlayArrow, contentDescription = null)
@@ -1191,12 +1135,14 @@ private fun TrackSidebarPane(
                 FilterChip(
                     selected = appsOnly,
                     onClick = { onToggleAppsOnly(true) },
+                    shape = FlatCardShape,
                     label = { Text("Apps", maxLines = 1) },
                     modifier = Modifier.weight(1f),
                 )
                 FilterChip(
                     selected = !appsOnly,
                     onClick = { onToggleAppsOnly(false) },
+                    shape = FlatCardShape,
                     label = { Text("All", maxLines = 1) },
                     modifier = Modifier.weight(1f),
                 )
@@ -1206,6 +1152,7 @@ private fun TrackSidebarPane(
                     FilterChip(
                         selected = selectedUpid == null,
                         onClick = { onSelectProcess(null) },
+                        shape = FlatCardShape,
                         label = { Text("All processes") },
                         modifier = Modifier.fillMaxWidth().testTag("proc_all_chip"),
                     )
@@ -1218,6 +1165,7 @@ private fun TrackSidebarPane(
                     FilterChip(
                         selected = selectedUpid == proc.upid,
                         onClick = { onSelectProcess(proc.upid) },
+                        shape = FlatCardShape,
                         label = {
                             Column {
                                 Text(

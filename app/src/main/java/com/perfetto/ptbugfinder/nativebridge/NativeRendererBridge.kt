@@ -51,8 +51,15 @@ object NativeRendererBridge {
     external fun nativeSetViewMode(mode: Int)
 
     /**
+     * Pauses/resumes `AChoreographer` vsync rendering cleanly on the single permanent `SurfaceView`
+     * without destroying the Vulkan swapchain. Matches C++20 `nativeSetRenderPaused(jboolean)` 1:1.
+     */
+    @Keep
+    external fun nativeSetRenderPaused(paused: Boolean)
+
+    /**
      * Locks/unlocks touch pan, pinch-zoom, fling inertia, and area selection while typing in
-     * the Timeline search bar or a modal picker sheet. Matches C++20 `nativeSetInputLocked`.
+     * the Timeline search bar, browsing a modal sheet, or viewing non-canvas tabs.
      */
     external fun nativeSetInputLocked(locked: Boolean)
 

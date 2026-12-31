@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
@@ -92,14 +93,18 @@ import com.perfetto.ptbugfinder.ui.MainViewModel
 import com.perfetto.ptbugfinder.ui.PendingExportRequest
 import com.perfetto.ptbugfinder.ui.SearchHitUi
 import com.perfetto.ptbugfinder.ui.components.CopyExportBottomSheet
+import com.perfetto.ptbugfinder.ui.components.VulkanTimelineSurfaceView
 import com.perfetto.ptbugfinder.ui.screens.AiAssistantScreen
 import com.perfetto.ptbugfinder.ui.screens.AndroidAppPickerSheet
 import com.perfetto.ptbugfinder.ui.screens.BugFinderScreen
 import com.perfetto.ptbugfinder.ui.screens.FlamegraphInfoScreen
 import com.perfetto.ptbugfinder.ui.screens.SqlPivotScreen
+import com.perfetto.ptbugfinder.ui.screens.TargetAppPickerBar
 import com.perfetto.ptbugfinder.ui.screens.TimelineScreen
 import com.perfetto.ptbugfinder.ui.theme.PTBugFinderTheme
 import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
+
+private val FlatOverlayShape = RoundedCornerShape(8.dp)
 
 class MainActivity : ComponentActivity() {
 
@@ -130,6 +135,29 @@ class MainActivity : ComponentActivity() {
                 PTBugFinderWorkspace(viewModel = viewModel)
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val tab = viewModel.state.value.activeTab
+        if (NativeRendererBridge.isLoaded) {
+            val isCanvasTab = tab == AppTab.TIMELINE || tab == AppTab.FLAMEGRAPH
+            NativeRendererBridge.nativeSetViewMode(
+                if (tab == AppTab.FLAMEGRAPH) {
+                    NativeRendererBridge.VIEW_MODE_FLAMEGRAPH
+                } else {
+                    NativeRendererBridge.VIEW_MODE_TIMELINE
+                },
+            )
+            NativeRendererBridge.nativeSetRenderPaused(!isCanvasTab)
+        }
+    }
+
+    override fun onPause() {
+        if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeSetRenderPaused(true)
+        }
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -172,10 +200,32 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
     val focusManager = LocalFocusManager.current
     // Zero-overhead sw>=600dp check avoids WindowExtensionsImpl / UiContextUtils warnings on Android 17.
     val isExpanded = LocalConfiguration.current.screenWidthDp >= 600
+    val hasTrace = state.summary != null
+    val androidAppCount = remember(state.processes) { state.processes.count { it.isAndroidApp } }
+    val isCanvasTab = state.activeTab == AppTab.TIMELINE || state.activeTab == AppTab.FLAMEGRAPH
 
     DisposableEffect(viewModel) {
         onDispose {
             viewModel.setSearchFocused(false)
+        }
+    }
+
+    // Keep the single permanent Vulkan SurfaceView's mode and vsync pause flag strictly synced to activeTab.
+    LaunchedEffect(state.activeTab) {
+        if (NativeRendererBridge.isLoaded) {
+            when (state.activeTab) {
+                AppTab.TIMELINE -> {
+                    NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
+                    NativeRendererBridge.nativeSetRenderPaused(false)
+                }
+                AppTab.FLAMEGRAPH -> {
+                    NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_FLAMEGRAPH)
+                    NativeRendererBridge.nativeSetRenderPaused(false)
+                }
+                AppTab.BUG_FINDER, AppTab.SQL_PIVOT, AppTab.AI_ASSISTANT -> {
+                    NativeRendererBridge.nativeSetRenderPaused(true)
+                }
+            }
         }
     }
 
@@ -291,70 +341,130 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
         }
     }
 
+    val opaqueCoverInteraction = remember { MutableInteractionSource() }
+
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = {
-            SnackbarHost(
-                hostState = snackbarHost,
-                modifier = if (isExpanded) Modifier.navigationBarsPadding() else Modifier,
-            ) { data ->
-                Snackbar(
-                    snackbarData = data,
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                    actionColor = MaterialTheme.colorScheme.primary,
-                )
-            }
-        },
-        topBar = {
-            WorkspaceOmnibox(
-                state = state,
-                onOpenTrace = openTracePicker,
-                onSearchChange = viewModel::searchTrace,
-                onSearchFocusChanged = viewModel::setSearchFocused,
-                onClearSearch = dismissSearch,
-                onOpenAppPicker = {
-                    focusManager.clearFocus(force = true)
-                    viewModel.setSearchFocused(false)
-                    viewModel.setShowProcessPickerSheet(true)
-                },
-                onOpenCommands = {
-                    focusManager.clearFocus(force = true)
-                    viewModel.setSearchFocused(false)
-                    viewModel.setShowCommandPalette(true)
-                },
-                onOpenExport = {
-                    focusManager.clearFocus(force = true)
-                    viewModel.setSearchFocused(false)
-                    viewModel.setShowCopyExportSheet(true)
-                },
-            )
-        },
-        bottomBar = {
-            if (!isExpanded) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    tonalElevation = 0.dp,
-                    shadowElevation = 0.dp,
-                    modifier = Modifier.fillMaxWidth(),
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            snackbarHost = {
+                SnackbarHost(
+                    hostState = snackbarHost,
+                    modifier = if (isExpanded) Modifier.navigationBarsPadding() else Modifier,
+                ) { data ->
+                    Snackbar(
+                        snackbarData = data,
+                        shape = FlatOverlayShape,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        actionColor = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            },
+            topBar = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceContainer),
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.surfaceContainer)
-                            .navigationBarsPadding(),
-                    ) {
+                    WorkspaceOmnibox(
+                        state = state,
+                        onOpenTrace = openTracePicker,
+                        onSearchChange = viewModel::searchTrace,
+                        onSearchFocusChanged = viewModel::setSearchFocused,
+                        onClearSearch = dismissSearch,
+                        onOpenAppPicker = {
+                            focusManager.clearFocus(force = true)
+                            viewModel.setSearchFocused(false)
+                            viewModel.setShowProcessPickerSheet(true)
+                        },
+                        onOpenCommands = {
+                            focusManager.clearFocus(force = true)
+                            viewModel.setSearchFocused(false)
+                            viewModel.setShowCommandPalette(true)
+                        },
+                        onOpenExport = {
+                            focusManager.clearFocus(force = true)
+                            viewModel.setSearchFocused(false)
+                            viewModel.setShowCopyExportSheet(true)
+                        },
+                    )
+                    // Keep TargetAppPickerBar pinned in the top bar whenever a trace is loaded so
+                    // switching tabs never resizes or recreates the permanent Vulkan SurfaceView.
+                    if (hasTrace || state.processes.isNotEmpty()) {
+                        TargetAppPickerBar(
+                            selectedProcess = state.selectedProcess,
+                            totalProcessCount = state.processes.size,
+                            androidAppCount = androidAppCount,
+                            onClick = {
+                                focusManager.clearFocus(force = true)
+                                viewModel.setSearchFocused(false)
+                                viewModel.setShowProcessPickerSheet(true)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        NavigationBar(
+                    }
+                }
+            },
+            bottomBar = {
+                if (!isExpanded) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.surfaceContainer)
+                                .navigationBarsPadding(),
+                        ) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            NavigationBar(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                tonalElevation = 0.dp,
+                                windowInsets = WindowInsets(0, 0, 0, 0),
+                            ) {
+                                AppTab.entries.forEach { tab ->
+                                    NavigationBarItem(
+                                        selected = state.activeTab == tab,
+                                        onClick = {
+                                            focusManager.clearFocus(force = true)
+                                            viewModel.selectTab(tab)
+                                        },
+                                        icon = { TabIcon(tab) },
+                                        label = { Text(tab.label, maxLines = 1) },
+                                        modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}"),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                Row(modifier = Modifier.fillMaxSize()) {
+                    if (isExpanded) {
+                        NavigationRail(
                             containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                            tonalElevation = 0.dp,
                             windowInsets = WindowInsets(0, 0, 0, 0),
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .background(MaterialTheme.colorScheme.surfaceContainer)
+                                .navigationBarsPadding(),
                         ) {
                             AppTab.entries.forEach { tab ->
-                                NavigationBarItem(
+                                NavigationRailItem(
                                     selected = state.activeTab == tab,
                                     onClick = {
                                         focusManager.clearFocus(force = true)
@@ -362,218 +472,240 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                                     },
                                     icon = { TabIcon(tab) },
                                     label = { Text(tab.label, maxLines = 1) },
-                                    modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}"),
+                                    modifier = Modifier.testTag("rail_tab_${tab.name.lowercase()}"),
                                 )
                             }
                         }
+                        VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     }
-                }
-            }
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            Row(modifier = Modifier.fillMaxSize()) {
-                if (isExpanded) {
-                    NavigationRail(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                        windowInsets = WindowInsets(0, 0, 0, 0),
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .background(MaterialTheme.colorScheme.surfaceContainer)
-                            .navigationBarsPadding(),
-                    ) {
-                        AppTab.entries.forEach { tab ->
-                            NavigationRailItem(
-                                selected = state.activeTab == tab,
-                                onClick = {
-                                    focusManager.clearFocus(force = true)
-                                    viewModel.selectTab(tab)
-                                },
-                                icon = { TabIcon(tab) },
-                                label = { Text(tab.label, maxLines = 1) },
-                                modifier = Modifier.testTag("rail_tab_${tab.name.lowercase()}"),
-                            )
-                        }
-                    }
-                    VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                }
 
-                // Keep TimelineScreen in one stable Row slot across trace load & overlay toggles on
-                // sw>=600dp tablets/foldables/App Bubbles so Vulkan SurfaceView is never recreated.
-                when (state.activeTab) {
-                    AppTab.TIMELINE -> {
-                        val showDetailPane = isExpanded && state.summary != null
-                        TimelineScreen(
-                            state = state,
-                            viewportHudTextFlow = viewModel.viewportHudText,
-                            loadProgressFlow = viewModel.loadProgress,
-                            isExpanded = isExpanded,
-                            onOpenTrace = openTracePicker,
-                            onDismissError = viewModel::clearLoadError,
-                            onToggleSidebar = viewModel::toggleTrackSidebar,
-                            onToggleGutter = viewModel::toggleTrackGutter,
-                            onZoomIn = viewModel::zoomIn,
-                            onZoomOut = viewModel::zoomOut,
-                            onResetZoom = viewModel::resetZoomFitAll,
-                            onPrevBug = viewModel::jumpPrevBug,
-                            onNextBug = viewModel::jumpNextBug,
-                            onToggleJankOnly = viewModel::toggleJankOnly,
-                            onTogglePinMain = viewModel::togglePinMainThreads,
-                            onCycleClock = viewModel::cycleTimeDisplayMode,
-                            onJumpWorstJank = viewModel::jumpToWorstJank,
-                            onHitTest = viewModel::onVulkanHitTest,
+                    val showDetailPane = isExpanded && state.activeTab == AppTab.TIMELINE && hasTrace
+                    val surfaceInputLocked = !isCanvasTab ||
+                        state.isSearchFocused ||
+                        state.showProcessPickerSheet ||
+                        state.showCopyExportSheet ||
+                        state.showCommandPalette ||
+                        (!hasTrace && !state.isLoadingTrace)
+
+                    // Single permanent VulkanTimelineSurfaceView container — NEVER inside an `if`,
+                    // NEVER `View.GONE`, NEVER destroyed or recreated across tab switches.
+                    Box(
+                        modifier = Modifier
+                            .weight(if (showDetailPane) 1.4f else 1f)
+                            .fillMaxHeight(),
+                    ) {
+                        VulkanTimelineSurfaceView(
+                            modifier = Modifier.fillMaxSize(),
+                            inputLocked = surfaceInputLocked,
                             onSurfaceReady = viewModel::resubmitCurrentViewport,
+                            onTapHitTest = { x, y ->
+                                if (state.activeTab == AppTab.TIMELINE) {
+                                    viewModel.onVulkanHitTest(x, y)
+                                }
+                            },
                             onViewportChanged = viewModel::onViewportGestureMoved,
                             onViewportSizeChanged = viewModel::updateViewportSizePx,
-                            onDismissDetails = viewModel::dismissDetailsDrawer,
-                            onSelectProcess = viewModel::selectTargetProcess,
-                            onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
-                            onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
-                            onAskAiSlice = { s ->
-                                viewModel.startAiAnalysis(
-                                    mode = "explain_slice",
-                                    sliceId = s.id,
-                                    customQuestion = "Explain slice ${s.name} (${s.durMs} ms) and give concrete fixes.",
-                                )
-                            },
-                            onCopySlice = viewModel::copySliceContext,
-                            modifier = Modifier
-                                .weight(if (showDetailPane) 1.4f else 1f)
-                                .fillMaxHeight(),
                         )
-                        if (showDetailPane) {
-                            VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            BugFinderScreen(
+
+                        when (state.activeTab) {
+                            AppTab.TIMELINE -> TimelineScreen(
                                 state = state,
-                                onRescan = viewModel::runBugScan,
+                                loadProgressFlow = viewModel.loadProgress,
+                                isExpanded = isExpanded,
+                                onOpenTrace = openTracePicker,
+                                onDismissError = viewModel::clearLoadError,
+                                onToggleSidebar = viewModel::toggleTrackSidebar,
+                                onToggleGutter = viewModel::toggleTrackGutter,
+                                onZoomIn = viewModel::zoomIn,
+                                onZoomOut = viewModel::zoomOut,
+                                onResetZoom = viewModel::resetZoomFitAll,
+                                onPrevBug = viewModel::jumpPrevBug,
+                                onNextBug = viewModel::jumpNextBug,
+                                onToggleJankOnly = viewModel::toggleJankOnly,
+                                onTogglePinMain = viewModel::togglePinMainThreads,
+                                onCycleClock = viewModel::cycleTimeDisplayMode,
+                                onJumpWorstJank = viewModel::jumpToWorstJank,
+                                onDismissDetails = viewModel::dismissDetailsDrawer,
+                                onSelectProcess = viewModel::selectTargetProcess,
                                 onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
-                                onCopySelectedAppTxt = {
-                                    viewModel.copyReport(
-                                        context = uiContext,
-                                        format = ExportFormatSpec.SELECTED_APP_BUGS_TXT.wireName,
-                                        targetUpid = state.selectedUpid,
-                                    )
-                                },
-                                onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
-                                onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
-                                onShareBugsTxt = {
-                                    val spec = if (state.selectedUpid != null) {
-                                        ExportFormatSpec.SELECTED_APP_BUGS_TXT
-                                    } else {
-                                        ExportFormatSpec.ALL_APPS_BUGS_TXT
-                                    }
-                                    viewModel.shareExport(uiContext, spec, "bugs")
-                                },
-                                onSeverityFilter = viewModel::setSeverityFilter,
-                                onCategoryFilter = viewModel::setCategoryFilter,
-                                onJumpToBug = { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) },
-                                onCopyBug = viewModel::copyBugFinding,
-                                onAiDeepFix = { b ->
+                                onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
+                                onAskAiSlice = { s ->
                                     viewModel.startAiAnalysis(
-                                        mode = "full_audit",
-                                        sliceId = b.sliceId,
-                                        customQuestion = "Deep-fix bug: [${b.severity}] ${b.title}. Root cause: ${b.rootCause}",
+                                        mode = "explain_slice",
+                                        sliceId = s.id,
+                                        customQuestion = "Explain slice ${s.name} (${s.durMs} ms) and give concrete fixes.",
                                     )
                                 },
-                                modifier = Modifier.weight(1f).fillMaxHeight(),
+                                onCopySlice = viewModel::copySliceContext,
+                                modifier = Modifier.fillMaxSize(),
                             )
+
+                            AppTab.FLAMEGRAPH -> FlamegraphInfoScreen(
+                                state = state,
+                                onSelectSource = viewModel::setFlameSource,
+                                onPivotQueryChange = viewModel::setFlamePivotQuery,
+                                onApplyPivot = viewModel::refreshFlamegraph,
+                                onFilterFocusChanged = viewModel::setSearchFocused,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+
+                            AppTab.BUG_FINDER -> Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.background)
+                                    .clickable(
+                                        interactionSource = opaqueCoverInteraction,
+                                        indication = null,
+                                        onClick = {},
+                                    ),
+                            ) {
+                                BugFinderScreen(
+                                    state = state,
+                                    onRescan = viewModel::runBugScan,
+                                    onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
+                                    onCopySelectedAppTxt = {
+                                        viewModel.copyReport(
+                                            context = uiContext,
+                                            format = ExportFormatSpec.SELECTED_APP_BUGS_TXT.wireName,
+                                            targetUpid = state.selectedUpid,
+                                        )
+                                    },
+                                    onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
+                                    onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
+                                    onShareBugsTxt = {
+                                        val spec = if (state.selectedUpid != null) {
+                                            ExportFormatSpec.SELECTED_APP_BUGS_TXT
+                                        } else {
+                                            ExportFormatSpec.ALL_APPS_BUGS_TXT
+                                        }
+                                        viewModel.shareExport(uiContext, spec, "bugs")
+                                    },
+                                    onSeverityFilter = viewModel::setSeverityFilter,
+                                    onCategoryFilter = viewModel::setCategoryFilter,
+                                    onJumpToBug = { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) },
+                                    onCopyBug = viewModel::copyBugFinding,
+                                    onAiDeepFix = { b ->
+                                        viewModel.startAiAnalysis(
+                                            mode = "full_audit",
+                                            sliceId = b.sliceId,
+                                            customQuestion = "Deep-fix bug: [${b.severity}] ${b.title}. Root cause: ${b.rootCause}",
+                                        )
+                                    },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+
+                            AppTab.SQL_PIVOT -> Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.background)
+                                    .clickable(
+                                        interactionSource = opaqueCoverInteraction,
+                                        indication = null,
+                                        onClick = {},
+                                    ),
+                            ) {
+                                SqlPivotScreen(
+                                    state = state,
+                                    onSqlChanged = viewModel::setSqlText,
+                                    onRunSql = { viewModel.runSql() },
+                                    onRunPreset = viewModel::runSqlPreset,
+                                    onNlToSql = { q -> viewModel.startAiAnalysis(mode = "natural_language_to_sql", customQuestion = q) },
+                                    onPivotGroupChange = viewModel::setPivotGroupBy,
+                                    onPivotSortChange = viewModel::setPivotSortBy,
+                                    onRunPivot = viewModel::runPivot,
+                                    onCopyCsv = { ds -> viewModel.copyGeneratedPayload(uiContext, ExportFormatSpec.CSV, ds) },
+                                    onExport = triggerSave,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+
+                            AppTab.AI_ASSISTANT -> Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.background)
+                                    .clickable(
+                                        interactionSource = opaqueCoverInteraction,
+                                        indication = null,
+                                        onClick = {},
+                                    ),
+                            ) {
+                                AiAssistantScreen(
+                                    state = state,
+                                    onSelectProvider = viewModel::selectAiProvider,
+                                    onUpdateConfig = viewModel::updateProviderConfig,
+                                    onDiscoverModels = viewModel::discoverModels,
+                                    onModelSearchChange = viewModel::setModelSearchFilter,
+                                    onSelectBudget = viewModel::setTokenBudget,
+                                    onQuestionChange = viewModel::setAiQuestion,
+                                    onRunFullAudit = { viewModel.startAiAnalysis(mode = "full_audit") },
+                                    onRunSecondOpinion = { viewModel.startAiAnalysis(mode = "second_opinion", useSecondOpinion = true) },
+                                    onCancel = viewModel::cancelAiAnalysis,
+                                    onCopyResponse = { viewModel.copyRawText("AI fix", state.aiResponseText) },
+                                    onExportReport = { spec -> triggerSave(spec, "bugs") },
+                                    onRequestLocalNetworkPermission = {
+                                        localNetLauncher.launch(LocalNetworkPermissionHelper.PERMISSION_ACCESS_LOCAL_NETWORK)
+                                    },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
                         }
                     }
-                    AppTab.BUG_FINDER -> BugFinderScreen(
-                        state = state,
-                        onRescan = viewModel::runBugScan,
-                        onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
-                        onCopySelectedAppTxt = {
-                            viewModel.copyReport(
-                                context = uiContext,
-                                format = ExportFormatSpec.SELECTED_APP_BUGS_TXT.wireName,
-                                targetUpid = state.selectedUpid,
-                            )
-                        },
-                        onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
-                        onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
-                        onShareBugsTxt = {
-                            val spec = if (state.selectedUpid != null) {
-                                ExportFormatSpec.SELECTED_APP_BUGS_TXT
-                            } else {
-                                ExportFormatSpec.ALL_APPS_BUGS_TXT
-                            }
-                            viewModel.shareExport(uiContext, spec, "bugs")
-                        },
-                        onSeverityFilter = viewModel::setSeverityFilter,
-                        onCategoryFilter = viewModel::setCategoryFilter,
-                        onJumpToBug = { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) },
-                        onCopyBug = viewModel::copyBugFinding,
-                        onAiDeepFix = { b ->
-                            viewModel.startAiAnalysis(
-                                mode = "full_audit",
-                                sliceId = b.sliceId,
-                                customQuestion = "Deep-fix bug: [${b.severity}] ${b.title}. Root cause: ${b.rootCause}",
-                            )
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                    AppTab.SQL_PIVOT -> SqlPivotScreen(
-                        state = state,
-                        onSqlChanged = viewModel::setSqlText,
-                        onRunSql = { viewModel.runSql() },
-                        onRunPreset = viewModel::runSqlPreset,
-                        onNlToSql = { q -> viewModel.startAiAnalysis(mode = "natural_language_to_sql", customQuestion = q) },
-                        onPivotGroupChange = viewModel::setPivotGroupBy,
-                        onPivotSortChange = viewModel::setPivotSortBy,
-                        onRunPivot = viewModel::runPivot,
-                        onCopyCsv = { ds -> viewModel.copyGeneratedPayload(uiContext, ExportFormatSpec.CSV, ds) },
-                        onExport = triggerSave,
-                        modifier = Modifier.weight(1f),
-                    )
-                    AppTab.FLAMEGRAPH -> FlamegraphInfoScreen(
-                        state = state,
-                        onSelectSource = viewModel::setFlameSource,
-                        onPivotQueryChange = viewModel::setFlamePivotQuery,
-                        onApplyPivot = viewModel::refreshFlamegraph,
-                        onSurfaceReady = viewModel::resubmitCurrentViewport,
-                        modifier = Modifier.weight(1f),
-                    )
-                    AppTab.AI_ASSISTANT -> AiAssistantScreen(
-                        state = state,
-                        onSelectProvider = viewModel::selectAiProvider,
-                        onUpdateConfig = viewModel::updateProviderConfig,
-                        onDiscoverModels = viewModel::discoverModels,
-                        onModelSearchChange = viewModel::setModelSearchFilter,
-                        onSelectBudget = viewModel::setTokenBudget,
-                        onQuestionChange = viewModel::setAiQuestion,
-                        onRunFullAudit = { viewModel.startAiAnalysis(mode = "full_audit") },
-                        onRunSecondOpinion = { viewModel.startAiAnalysis(mode = "second_opinion", useSecondOpinion = true) },
-                        onCancel = viewModel::cancelAiAnalysis,
-                        onCopyResponse = { viewModel.copyRawText("AI fix", state.aiResponseText) },
-                        onExportReport = { spec -> triggerSave(spec, "bugs") },
-                        onRequestLocalNetworkPermission = {
-                            localNetLauncher.launch(LocalNetworkPermissionHelper.PERMISSION_ACCESS_LOCAL_NETWORK)
-                        },
-                        modifier = Modifier.weight(1f),
+
+                    if (showDetailPane) {
+                        VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        BugFinderScreen(
+                            state = state,
+                            onRescan = viewModel::runBugScan,
+                            onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
+                            onCopySelectedAppTxt = {
+                                viewModel.copyReport(
+                                    context = uiContext,
+                                    format = ExportFormatSpec.SELECTED_APP_BUGS_TXT.wireName,
+                                    targetUpid = state.selectedUpid,
+                                )
+                            },
+                            onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
+                            onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
+                            onShareBugsTxt = {
+                                val spec = if (state.selectedUpid != null) {
+                                    ExportFormatSpec.SELECTED_APP_BUGS_TXT
+                                } else {
+                                    ExportFormatSpec.ALL_APPS_BUGS_TXT
+                                }
+                                viewModel.shareExport(uiContext, spec, "bugs")
+                            },
+                            onSeverityFilter = viewModel::setSeverityFilter,
+                            onCategoryFilter = viewModel::setCategoryFilter,
+                            onJumpToBug = { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) },
+                            onCopyBug = viewModel::copyBugFinding,
+                            onAiDeepFix = { b ->
+                                viewModel.startAiAnalysis(
+                                    mode = "full_audit",
+                                    sliceId = b.sliceId,
+                                    customQuestion = "Deep-fix bug: [${b.severity}] ${b.title}. Root cause: ${b.rootCause}",
+                                )
+                            },
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                        )
+                    }
+                }
+
+                // Docked search dropdown overlay: imePadding() applies ONLY here so neither the top bar
+                // nor the permanent Vulkan SurfaceView shifts, resizes, or zooms when the keyboard opens.
+                if (state.searchResults.isNotEmpty()) {
+                    SearchResultsOverlay(
+                        results = state.searchResults,
+                        onSelectHit = selectSearchHit,
+                        onDismiss = dismissSearch,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .imePadding(),
                     )
                 }
             }
-
-            // Docked search dropdown overlay: imePadding() applies ONLY here so neither the top bar
-            // nor the Vulkan SurfaceView shifts, resizes, or zooms when the keyboard opens.
-            if (state.searchResults.isNotEmpty()) {
-                SearchResultsOverlay(
-                    results = state.searchResults,
-                    onSelectHit = selectSearchHit,
-                    onDismiss = dismissSearch,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .imePadding(),
-                )
-            }
         }
-    }
 
         // Flat in-window overlays stay strictly inside MainActivity's window (zero new VRI windows,
         // zero BLASTBufferQueue allocs, zero Adreno HWUI shader compilation stalls).
@@ -668,7 +800,7 @@ private fun WorkspaceOmnibox(
                 // Fixed-height non-zooming search input so typing never expands or distorts the top bar.
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = MaterialTheme.shapes.small,
+                    shape = FlatOverlayShape,
                     border = BorderStroke(
                         width = 1.dp,
                         color = if (state.isSearchFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
@@ -766,6 +898,7 @@ private fun SearchResultsOverlay(
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = FlatOverlayShape,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -854,7 +987,7 @@ private fun CommandPaletteDialog(
     ) {
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainer,
-            shape = MaterialTheme.shapes.large,
+            shape = FlatOverlayShape,
             tonalElevation = 0.dp,
             shadowElevation = 0.dp,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),

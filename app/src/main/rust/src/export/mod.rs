@@ -1135,10 +1135,12 @@ fn write_app_executive_profile(
         if let Ok(mut stmt) = conn.prepare(
             "SELECT ts.state, ts.io_wait, SUM(ts.dur)
              FROM thread_state ts
-             JOIN thread t ON t.utid = ts.utid
-             WHERE t.upid = ?1 AND t.is_main_thread = 1 AND ts.dur > 0
+             JOIN thread t ON ts.utid = t.utid
+             WHERE t.upid = ?1
+               AND (t.is_main_thread = 1 OR t.tid = (SELECT pid FROM process WHERE upid = ?1))
+               AND ts.dur > 0
              GROUP BY ts.state, ts.io_wait
-             LIMIT 32",
+             LIMIT 64",
         ) {
             if let Ok(mut rows) = stmt.query(params![upid]) {
                 while let Ok(Some(r)) = rows.next() {
@@ -1147,14 +1149,20 @@ fn write_app_executive_profile(
                         r.get::<_, i32>(1),
                         r.get::<_, i64>(2),
                     ) {
-                        if st == "Running" {
-                            main_run_ns = main_run_ns.saturating_add(sum_d);
-                        } else if st == "R" || st == "R+" {
-                            main_runnable_ns = main_runnable_ns.saturating_add(sum_d);
-                        } else if st == "D" || io_w != 0 {
-                            main_io_ns = main_io_ns.saturating_add(sum_d);
-                        } else {
-                            main_sleep_ns = main_sleep_ns.saturating_add(sum_d);
+                        match st.trim().to_ascii_lowercase().as_str() {
+                            "running" => main_run_ns = main_run_ns.saturating_add(sum_d),
+                            "r" | "r+" | "runnable" => {
+                                main_runnable_ns = main_runnable_ns.saturating_add(sum_d);
+                            }
+                            "d" | "dk" | "uninterruptible" | "uninterruptible_sleep" => {
+                                main_io_ns = main_io_ns.saturating_add(sum_d);
+                            }
+                            _ if io_w != 0 => {
+                                main_io_ns = main_io_ns.saturating_add(sum_d);
+                            }
+                            _ => {
+                                main_sleep_ns = main_sleep_ns.saturating_add(sum_d);
+                            }
                         }
                     }
                 }
@@ -1560,14 +1568,14 @@ fn write_deep_finding(
                         r.get::<_, String>(4),
                     ) {
                         let ov = ts.saturating_add(d).min(end_ts).saturating_sub(ts.max(slice_ts)).max(0);
-                        if st == "Running" {
-                            run_ns = run_ns.saturating_add(ov);
-                        } else if st == "R" || st == "R+" {
-                            runnable_ns = runnable_ns.saturating_add(ov);
-                        } else if st == "D" || io_w != 0 {
-                            d_ns = d_ns.saturating_add(ov);
-                        } else {
-                            sleep_ns = sleep_ns.saturating_add(ov);
+                        match st.trim().to_ascii_lowercase().as_str() {
+                            "running" => run_ns = run_ns.saturating_add(ov),
+                            "r" | "r+" | "runnable" => runnable_ns = runnable_ns.saturating_add(ov),
+                            "d" | "dk" | "uninterruptible" | "uninterruptible_sleep" => {
+                                d_ns = d_ns.saturating_add(ov);
+                            }
+                            _ if io_w != 0 => d_ns = d_ns.saturating_add(ov),
+                            _ => sleep_ns = sleep_ns.saturating_add(ov),
                         }
                         if !bf.is_empty() && ov > 0 {
                             *blocked_fns.entry(bf).or_insert(0) += ov;

@@ -23,6 +23,7 @@ import com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge
 import com.perfetto.ptbugfinder.nativebridge.NativeRustBridge
 import com.perfetto.ptbugfinder.storage.SecureKeyStore
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -110,6 +111,10 @@ data class ProcessItem(
     val frameCount: Long = 0L,
     val threadCount: Long = 0L,
     val bugCount: Int = 0,
+    val minTsNs: Long = 0L,
+    val maxTsNs: Long = 0L,
+    val appMinNs: Long = 0L,
+    val appMaxNs: Long = 0L,
 ) {
     /** Full Android package name first, falling back to displayLabel, processName, or PID. */
     val primaryLabel: String
@@ -120,6 +125,12 @@ data class ProcessItem(
     /** Optional processName hint when distinct from primaryLabel. */
     val secondaryProcessHint: String?
         get() = processName.takeIf { it.isNotBlank() && it != primaryLabel }
+
+    val effectiveMinNs: Long
+        get() = if (appMinNs > 0L && appMaxNs > appMinNs) appMinNs else minTsNs
+
+    val effectiveMaxNs: Long
+        get() = if (appMinNs > 0L && appMaxNs > appMinNs) appMaxNs else maxTsNs
 }
 
 @Immutable
@@ -433,10 +444,7 @@ class MainViewModel(
     private val _state = MutableStateFlow(MainUiState())
     val state: StateFlow<MainUiState> = _state.asStateFlow()
 
-    // Fast-changing leaf flows isolated from MainUiState so loading/panning never recomposes screens.
-    private val _viewportHudText = MutableStateFlow("— window")
-    val viewportHudText: StateFlow<String> = _viewportHudText.asStateFlow()
-
+    // Load progress leaf flow isolated from MainUiState so trace loading never recomposes screens.
     private val _loadProgress = MutableStateFlow(LoadProgressUi())
     val loadProgress: StateFlow<LoadProgressUi> = _loadProgress.asStateFlow()
 
@@ -462,7 +470,6 @@ class MainViewModel(
     private var viewportHeightPx: Float = 1800f
 
     private var loadPollJob: Job? = null
-    private var perfPollJob: Job? = null
     private var viewportPumpJob: Job? = null
     private var bugScanJob: Job? = null
     private val aiBuffer = StringBuilder()
@@ -487,13 +494,11 @@ class MainViewModel(
             )
         }
         startViewportPump()
-        startPerfHudPolling()
     }
 
     override fun onCleared() {
         super.onCleared()
         loadPollJob?.cancel()
-        perfPollJob?.cancel()
         viewportPumpJob?.cancel()
         viewportSignalChannel.close()
         bugScanJob?.cancel()
@@ -521,16 +526,24 @@ class MainViewModel(
         }
         updateTimelineInputLocked()
         if (NativeRendererBridge.isLoaded) {
-            val mode = if (tab == AppTab.FLAMEGRAPH) {
-                NativeRendererBridge.VIEW_MODE_FLAMEGRAPH
-            } else {
-                NativeRendererBridge.VIEW_MODE_TIMELINE
-            }
-            NativeRendererBridge.nativeSetViewMode(mode)
-            if (tab == AppTab.FLAMEGRAPH && _state.value.traceHandle > 0) {
-                refreshFlamegraph()
-            } else if (tab == AppTab.TIMELINE && _state.value.traceHandle > 0) {
-                resubmitCurrentViewport()
+            when (tab) {
+                AppTab.TIMELINE -> {
+                    NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
+                    NativeRendererBridge.nativeSetRenderPaused(false)
+                    if (_state.value.traceHandle > 0) {
+                        resubmitCurrentViewport()
+                    }
+                }
+                AppTab.FLAMEGRAPH -> {
+                    NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_FLAMEGRAPH)
+                    NativeRendererBridge.nativeSetRenderPaused(false)
+                    if (_state.value.traceHandle > 0) {
+                        refreshFlamegraph()
+                    }
+                }
+                AppTab.BUG_FINDER, AppTab.SQL_PIVOT, AppTab.AI_ASSISTANT -> {
+                    NativeRendererBridge.nativeSetRenderPaused(true)
+                }
             }
         }
     }
@@ -638,12 +651,42 @@ class MainViewModel(
 
     fun selectTargetProcess(upid: Long?) {
         val normalized = upid?.takeIf { it > 0L }
-        _state.update { it.copy(selectedUpid = normalized, showProcessPickerSheet = false, processPickerQuery = "") }
+        val targetProc = normalized?.let { id -> _state.value.processes.firstOrNull { it.upid == id } }
+        _state.update {
+            it.copy(
+                selectedUpid = normalized,
+                showProcessPickerSheet = false,
+                processPickerQuery = "",
+                selectedSlice = null,
+                areaSummaryText = null,
+                detailsDrawerVisible = false,
+            )
+        }
         updateTimelineInputLocked()
         if (_state.value.traceHandle > 0) {
+            val summary = _state.value.summary
+            val traceMin = summary?.startTsNs ?: 0L
+            val traceMax = (summary?.endTsNs ?: 0L).coerceAtLeast(traceMin + 1_000_000L)
+            val procMin = targetProc?.effectiveMinNs ?: 0L
+            val procMax = targetProc?.effectiveMaxNs ?: 0L
+            val hasProcBounds = procMin > 0L && procMax > procMin
+            val focusStart = if (hasProcBounds) procMin else traceMin
+            val focusEnd = if (hasProcBounds) {
+                procMax.coerceAtLeast(focusStart + 1_000_000L)
+            } else {
+                traceMax
+            }
+
+            if (NativeRendererBridge.isLoaded) {
+                // Reset scrollY = 0f and immediately frame the selected app's active window.
+                NativeRendererBridge.nativeResetViewport()
+                NativeRendererBridge.nativeFocusRange(focusStart, focusEnd, -1L)
+            }
             runBugScan()
             refreshViewportBuffer(
                 includeFlamegraph = _state.value.activeTab == AppTab.FLAMEGRAPH,
+                overrideStartNs = focusStart,
+                overrideEndNs = focusEnd,
                 forceReload = true,
             )
         }
@@ -677,6 +720,10 @@ class MainViewModel(
                 currentBugIndex = -1,
                 activeTab = AppTab.TIMELINE,
             )
+        }
+        if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
+            NativeRendererBridge.nativeSetRenderPaused(false)
         }
 
         viewModelScope.launch {
@@ -751,32 +798,24 @@ class MainViewModel(
         }
 
         if (pfd != null) {
-            var detached = false
             val fdHandle = try {
                 val detachedFd = pfd.detachFd()
-                detached = true
-                pfd = null
                 NativeRustBridge.nativeOpenTraceFd(detachedFd, displayName)
             } catch (e: Exception) {
                 lastError = "Trace FD ingestion failed: ${e.message ?: e::class.java.simpleName}"
                 -1L
             } finally {
-                val leftover = pfd
-                pfd = null
-                if (!detached && leftover != null) {
-                    runCatching { leftover.close() }
-                }
+                // Safe whether detachFd() succeeded or threw: guarantees CloseGuard release.
+                runCatching { pfd.close() }
             }
             if (fdHandle > 0L) {
                 cleanupTempImportFile()
                 return fdHandle to null
             }
-            if (lastError == null) {
-                lastError = "Native FD open returned code $fdHandle"
-            }
+            return fdHandle to (lastError ?: "Native FD open returned code $fdHandle")
         }
 
-        // Virtual provider fallback: stream content URI into an app-private cache temp file.
+        // Virtual provider fallback strictly when openFileDescriptor returned null.
         val importsDir = File(cacheDir, "imports").apply { mkdirs() }
         val safeName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80).ifEmpty { "trace.bin" }
         val tempFile = File(importsDir, "import_${System.currentTimeMillis()}_$safeName")
@@ -993,6 +1032,10 @@ class MainViewModel(
                     } else {
                         p.optInt("bug_count", 0)
                     }
+                    val minTs = p.optLong("min_ts", p.optLong("minTs", 0L))
+                    val maxTs = p.optLong("max_ts", p.optLong("maxTs", 0L))
+                    val appMinNs = p.optLong("appMinNs", p.optLong("app_min_ns", minTs))
+                    val appMaxNs = p.optLong("appMaxNs", p.optLong("app_max_ns", maxTs))
                     add(
                         ProcessItem(
                             upid = p.optLong("upid"),
@@ -1007,6 +1050,10 @@ class MainViewModel(
                             frameCount = frameCount,
                             threadCount = threadCount,
                             bugCount = bugCount,
+                            minTsNs = minTs,
+                            maxTsNs = maxTs,
+                            appMinNs = appMinNs,
+                            appMaxNs = appMaxNs,
                         )
                     )
                 }
@@ -1045,10 +1092,16 @@ class MainViewModel(
             )
         }
 
-        val minNs = summary?.startTsNs ?: fallbackMinNs
-        val maxNs = (summary?.endTsNs ?: fallbackMaxNs).coerceAtLeast(minNs + 1_000_000L)
+        val traceMin = summary?.startTsNs ?: fallbackMinNs
+        val traceMax = (summary?.endTsNs ?: fallbackMaxNs).coerceAtLeast(traceMin + 1_000_000L)
+        val appMin = bestAndroidApp?.effectiveMinNs ?: 0L
+        val appMax = bestAndroidApp?.effectiveMaxNs ?: 0L
+        val minNs = if (appMin > 0L && appMax > appMin) appMin else traceMin
+        val maxNs = if (appMin > 0L && appMax > appMin) appMax.coerceAtLeast(minNs + 1_000_000L) else traceMax
         if (NativeRendererBridge.isLoaded) {
             NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
+            NativeRendererBridge.nativeSetRenderPaused(false)
+            NativeRendererBridge.nativeResetViewport()
             NativeRendererBridge.nativeFocusRange(minNs, maxNs, -1L)
         }
 
@@ -1245,14 +1298,12 @@ class MainViewModel(
     fun zoomIn() {
         if (!NativeRendererBridge.isLoaded || _state.value.summary == null) return
         NativeRendererBridge.nativeZoomByFactor(1.6f)
-        updateViewportHudNow()
         onViewportGestureMoved()
     }
 
     fun zoomOut() {
         if (!NativeRendererBridge.isLoaded || _state.value.summary == null) return
         NativeRendererBridge.nativeZoomByFactor(0.625f)
-        updateViewportHudNow()
         onViewportGestureMoved()
     }
 
@@ -1262,9 +1313,9 @@ class MainViewModel(
         val maxNs = summary.endTsNs.coerceAtLeast(minNs + 1_000_000L)
         if (NativeRendererBridge.isLoaded) {
             NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
+            NativeRendererBridge.nativeSetRenderPaused(false)
             NativeRendererBridge.nativeResetViewport()
         }
-        _viewportHudText.value = "${formatSpanCompact(maxNs - minNs)} window"
         refreshViewportBuffer(
             includeFlamegraph = false,
             overrideStartNs = minNs,
@@ -1388,9 +1439,9 @@ class MainViewModel(
         }
         if (NativeRendererBridge.isLoaded) {
             NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
+            NativeRendererBridge.nativeSetRenderPaused(false)
             NativeRendererBridge.nativeFocusBug(tsNs, durNs.coerceAtLeast(1_000_000L), -1L)
         }
-        updateViewportHudNow()
         refreshViewportBuffer(includeFlamegraph = false, overrideStartNs = t0, overrideEndNs = t1)
         if (sliceId != null && sliceId > 0L) {
             loadSliceDetails(sliceId)
@@ -1664,6 +1715,9 @@ class MainViewModel(
         }
         if (mode != "natural_language_to_sql") {
             _state.update { it.copy(activeTab = AppTab.AI_ASSISTANT) }
+            if (NativeRendererBridge.isLoaded) {
+                NativeRendererBridge.nativeSetRenderPaused(true)
+            }
         }
         aiBuffer.clear()
         val req = JSONObject()
@@ -1962,8 +2016,10 @@ class MainViewModel(
                             ?: contentResolver.openOutputStream(uri, "w")
                             ?: throw IOException("Storage provider refused write stream for $uri")
                         val copiedBytes = outStream.use { out ->
-                            val copied = tmpFile.inputStream().buffered(65536).use { input ->
-                                input.copyTo(out, 65536)
+                            val copied = FileInputStream(tmpFile).use { fis ->
+                                fis.buffered(65536).use { input ->
+                                    input.copyTo(out, 65536)
+                                }
                             }
                             out.flush()
                             copied
@@ -2175,73 +2231,6 @@ class MainViewModel(
             findings = findings,
             improvements = improvements,
         )
-    }
-
-    private fun updateViewportHudNow() {
-        if (!NativeRendererBridge.isLoaded) return
-        val range = NativeRendererBridge.nativeGetViewRange()
-        if (range != null && range.size >= 2 && range[1] > range[0]) {
-            val label = "${formatSpanCompact(range[1] - range[0])} window"
-            if (_viewportHudText.value != label) {
-                _viewportHudText.value = label
-            }
-        }
-    }
-
-    private fun formatSpanCompact(spanNs: Long): String {
-        val ns = spanNs.coerceAtLeast(1L).toDouble()
-        return when {
-            ns >= 60_000_000_000.0 -> String.format(Locale.US, "%.1fm", ns / 60_000_000_000.0)
-            ns >= 1_000_000_000.0 -> String.format(Locale.US, "%.2fs", ns / 1_000_000_000.0)
-            ns >= 1_000_000.0 -> String.format(Locale.US, "%.1fms", ns / 1_000_000.0)
-            ns >= 1_000.0 -> String.format(Locale.US, "%.0fµs", ns / 1_000.0)
-            else -> "${spanNs}ns"
-        }
-    }
-
-    private fun startPerfHudPolling() {
-        perfPollJob = viewModelScope.launch(Dispatchers.Default) {
-            var tick = 0
-            while (true) {
-                if (NativeRendererBridge.isLoaded) {
-                    val st = _state.value
-                    if (st.activeTab == AppTab.TIMELINE && st.traceHandle > 0L) {
-                        updateViewportHudNow()
-                        if (NativeRendererBridge.nativeNeedsViewportRefresh()) {
-                            viewportSignalChannel.trySend(
-                                ViewportRequestSpec(
-                                    includeFlamegraph = false,
-                                    forceReload = false,
-                                )
-                            )
-                        }
-                    }
-                    if (tick % 2 == 0) {
-                        val arr = NativeRendererBridge.nativeGetPerfStats()
-                        if (arr != null && arr.size >= 12) {
-                            val maj = arr[8].toInt()
-                            val min = arr[9].toInt()
-                            val nextHud = PerfHudUi(
-                                fps = arr[0],
-                                cpuMs = arr[1],
-                                gpuMs = arr[2],
-                                thermalHeadroom = arr[3],
-                                targetHz = arr[4],
-                                drawCalls = arr[5].toInt(),
-                                visibleRects = arr[6].toInt(),
-                                coalescedSlices = arr[7].toInt(),
-                                vkVersion = if (maj > 0) "$maj.$min" else "—",
-                                hostImageCopy = arr[10] > 0.5f,
-                                thermallyThrottled = arr[11] > 0.5f,
-                            )
-                            _state.update { if (it.perfHud == nextHud) it else it.copy(perfHud = nextHud) }
-                        }
-                    }
-                }
-                tick++
-                delay(250L)
-            }
-        }
     }
 
     private fun resolveDisplayNameOnIo(uri: Uri): String? {

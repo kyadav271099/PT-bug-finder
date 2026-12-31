@@ -23,9 +23,13 @@
 # Preserve C++20 Vulkan renderer JNI bridge exact FQCN and native signatures.
 -keep class com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge {
     native <methods>;
+    public final native void nativeSetViewMode(int);
+    public final native void nativeSetRenderPaused(boolean);
 }
 -keepclassmembers,includedescriptorclasses class com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge {
     native <methods>;
+    public final native void nativeSetViewMode(int);
+    public final native void nativeSetRenderPaused(boolean);
 }
 
 # Preserve native-invoked AI SSE streaming callback interface exact FQCN and method descriptors.

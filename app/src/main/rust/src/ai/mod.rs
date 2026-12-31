@@ -1,7 +1,7 @@
 pub mod context_builder;
 pub mod providers;
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -30,7 +30,10 @@ fn runtime() -> EngineResult<&'static Runtime> {
     let opt = TOKIO_RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("ptbf-ai")
+            .thread_name_fn(|| {
+                static NEXT_TOKIO_ID: AtomicUsize = AtomicUsize::new(1);
+                format!("ptbf-tokio-{}", NEXT_TOKIO_ID.fetch_add(1, Ordering::Relaxed))
+            })
             .enable_all()
             .build()
             .ok()

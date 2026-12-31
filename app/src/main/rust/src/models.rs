@@ -620,11 +620,47 @@ pub struct ProcessOverviewItem {
     pub frame_count: i64,
     pub thread_count: i64,
     pub bug_count: usize,
+    pub min_ts: i64,
+    pub max_ts: i64,
+    #[serde(rename = "appMinNs")]
+    pub app_min_ns: i64,
+    #[serde(rename = "appMaxNs")]
+    pub app_max_ns: i64,
     // Backward-compatible aliases consumed by existing thin Kotlin shell.
     #[serde(rename = "name")]
     pub name: String,
     #[serde(rename = "slice_count")]
     pub slice_count_snake: i64,
+}
+
+/// Returns true for Linux kernel thread names that must never be attributed to user Android apps.
+#[inline]
+pub fn is_kernel_thread_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const KERNEL_PREFIXES: &[&str] = &[
+        "kworker/",
+        "rcu",
+        "ksoftirqd/",
+        "migration/",
+        "watchdog/",
+        "kswapd",
+        "sugov:",
+        "irq/",
+        "cpuhp/",
+        "khungtaskd",
+        "kcompactd",
+        "kthreadd",
+        "oom_reaper",
+        "kblockd",
+        "dmcrypt_",
+        "f2fs_ckpt",
+        "jbd2/",
+    ];
+    KERNEL_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

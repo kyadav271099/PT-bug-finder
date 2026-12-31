@@ -10,7 +10,8 @@ use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 
 use crate::db::IngestSink;
 use crate::models::{
-    clean_proto_str, decode_jank_type_label, is_non_animating_only, is_real_jank_type,
+    clean_proto_str, decode_jank_type_label, is_kernel_thread_name, is_non_animating_only,
+    is_real_jank_type,
     AndroidLogRecord, ArgRecord, BinderTxnRecord, CallstackSampleRecord, CounterRecord,
     EngineError, EngineResult, FlowRecord, FrameTimelineRecord, HeapGraphObjectRecord,
     HeapGraphReferenceRecord, PackageRecord, ParseProgress, SchedRecord, SliceRecord,
@@ -681,7 +682,10 @@ impl PerfettoDecoder {
                         }
                     }
                     if tid > 0 {
-                        let utid = if tgid > 0 {
+                        let is_kthread = tgid == 2 || is_kernel_thread_name(&name);
+                        let utid = if is_kthread {
+                            sink.ensure_thread(tid, 0, &name)
+                        } else if tgid > 0 {
                             let upid = sink.ensure_process_comm(tgid, "");
                             sink.ensure_thread(tid, upid, &name)
                         } else {
@@ -907,7 +911,10 @@ impl PerfettoDecoder {
         };
         let utid = match (thread_tid, upid) {
             (Some(tid), Some(u)) if tid > 0 => {
-                let t = sink.ensure_thread(tid, u, &thread_name);
+                let is_kthread =
+                    proc_pid.or(thread_pid) == Some(2) || is_kernel_thread_name(&thread_name);
+                let target_upid = if is_kthread { 0 } else { u };
+                let t = sink.ensure_thread(tid, target_upid, &thread_name);
                 if !thread_name.is_empty() {
                     sink.update_thread_name_prio(t, &thread_name, THREAD_NAME_PRIO_TRACK_DESC);
                 }
