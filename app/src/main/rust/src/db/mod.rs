@@ -172,6 +172,27 @@ pub fn open_readonly_at(
     Ok(conn)
 }
 
+/// Opens a lightweight read-only SQLite connection dedicated to exports/copy so exports
+/// NEVER block `onTrimMemory`, viewport queries, or UI interactions.
+pub fn open_export_readonly_at(
+    db_path: &Path,
+    start_ts_ns: i64,
+    end_ts_ns: i64,
+) -> EngineResult<Connection> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.execute_batch(
+        "PRAGMA query_only = ON;
+         PRAGMA cache_size = -4096;
+         PRAGMA temp_store = FILE;
+         PRAGMA busy_timeout = 3000;",
+    )?;
+    register_custom_functions(&conn, start_ts_ns, end_ts_ns)?;
+    Ok(conn)
+}
+
 fn init_schema(conn: &Connection) -> EngineResult<()> {
     conn.execute_batch(
         "
@@ -355,24 +376,16 @@ fn init_schema(conn: &Connection) -> EngineResult<()> {
 }
 
 fn create_secondary_indexes(conn: &Connection) -> EngineResult<()> {
+    // Lean 6-index set covering viewport, bug scanner, and sub-200ms export queries
+    // without triggering Scudo size-class-64 spikes or long post-parse indexing stalls.
     conn.execute_batch(
         "
-        CREATE INDEX IF NOT EXISTS idx_process_app ON process(is_android_app DESC, pid ASC);
-        CREATE INDEX IF NOT EXISTS idx_thread_upid ON thread(upid);
-        CREATE INDEX IF NOT EXISTS idx_track_upid_kind ON track(upid, track_type, id);
         CREATE INDEX IF NOT EXISTS idx_slice_track_ts ON slice(track_id, ts, dur);
         CREATE INDEX IF NOT EXISTS idx_sched_cpu_ts ON sched(cpu, ts, dur);
-        CREATE INDEX IF NOT EXISTS idx_sched_utid_ts ON sched(utid, ts);
-        CREATE INDEX IF NOT EXISTS idx_tstate_utid_ts ON thread_state(utid, ts);
+        CREATE INDEX IF NOT EXISTS idx_state_utid_ts ON thread_state(utid, ts);
         CREATE INDEX IF NOT EXISTS idx_counter_track_ts ON counter(track_id, ts);
-        CREATE INDEX IF NOT EXISTS idx_args_set_key ON args(arg_set_id, key);
-        CREATE INDEX IF NOT EXISTS idx_logs_ts ON android_logs(ts);
-        CREATE INDEX IF NOT EXISTS idx_logs_upid_prio ON android_logs(upid, prio);
-        CREATE INDEX IF NOT EXISTS idx_frame_ts_upid ON frame_timeline(ts, upid);
-        CREATE INDEX IF NOT EXISTS idx_frame_upid ON frame_timeline(upid);
-        CREATE INDEX IF NOT EXISTS idx_binder_client_ts ON binder_txns(client_utid, ts);
-        CREATE INDEX IF NOT EXISTS idx_heap_obj_upid ON heap_graph_object(upid, graph_object_id);
-        CREATE INDEX IF NOT EXISTS idx_heap_ref_owner ON heap_graph_reference(upid, owner_object_id);
+        CREATE INDEX IF NOT EXISTS idx_frame_upid_ts ON frame_timeline(upid, ts);
+        CREATE INDEX IF NOT EXISTS idx_args_set_id ON args(arg_set_id, key);
         ",
     )?;
     Ok(())
@@ -1994,24 +2007,9 @@ impl<'a> IngestSink<'a> {
             tx.commit()?;
         }
 
-        // Release interning, counter coalescing & dedup maps before building indexes to keep RSS low.
-        self.arena.clear_and_shrink();
-        self.track_dedup_map.clear();
-        self.track_dedup_map.shrink_to_fit();
-        self.track_idx_by_id.clear();
-        self.track_idx_by_id.shrink_to_fit();
-        self.uid_to_package.clear();
-        self.uid_to_package.shrink_to_fit();
-        self.last_counter_by_track.clear();
-        self.last_counter_by_track.shrink_to_fit();
-
-        // Build lean covering B-Tree indexes ONCE at end of ingest (zero R-Tree overhead!).
-        create_secondary_indexes(&self.db.conn)?;
-
-        // Back-patch early-flushed slices on relinked thread tracks using `idx_slice_track_ts`.
-        if !self.relinked_utid_upid.is_empty() {
-            let relink_tracks: Vec<(i64, i64)> = self
-                .tracks
+        // Capture relinked thread tracks and sampled timestamp anchor BEFORE releasing all ingest staging.
+        let relink_tracks: Vec<(i64, i64)> = if !self.relinked_utid_upid.is_empty() {
+            self.tracks
                 .iter()
                 .filter_map(|tr| {
                     let utid = tr.utid?;
@@ -2022,52 +2020,15 @@ impl<'a> IngestSink<'a> {
                         None
                     }
                 })
-                .collect();
-            if !relink_tracks.is_empty() {
-                let tx = self.db.conn.transaction()?;
-                {
-                    let mut stmt = tx.prepare(
-                        "UPDATE slice SET upid = ?1 WHERE track_id = ?2 AND upid = 0",
-                    )?;
-                    for (new_upid, tid) in relink_tracks {
-                        let _ = stmt.execute(params![new_upid, tid]);
-                    }
-                }
-                tx.commit()?;
-            }
-            self.relinked_utid_upid.clear();
-            self.relinked_utid_upid.shrink_to_fit();
-        }
-
-        if skipped_orphans > 0 {
-            log::info!("Skipped {skipped_orphans} zero-event orphan processes during insert");
-        }
-
-        // Compute cluster-anchored bounds eliminating stray low/epoch outliers.
+                .collect()
+        } else {
+            Vec::new()
+        };
         let sampled_anchor = self.compute_sampled_anchor_max();
-        let (tbl_min, tbl_max) = compute_cluster_anchored_bounds(&self.db.conn, sampled_anchor);
-        let mut start_ts = tbl_min;
-        let mut end_ts = tbl_max;
-        if start_ts == 0 && end_ts == 0 {
-            if self.min_ts != i64::MAX && self.max_ts != i64::MIN && self.max_ts >= self.min_ts {
-                start_ts = self.min_ts;
-                end_ts = self.max_ts;
-            }
-        }
-        if end_ts < start_ts {
-            end_ts = start_ts;
-        }
-        let max_slice_dur = self
-            .max_slice_dur
-            .clamp(1_000_000, MAX_SLICE_LOOKBACK_CAP_NS);
-        let dur_sec = (end_ts - start_ts).max(0) as f64 / 1_000_000_000.0;
-        log::info!(
-            "bounds={start_ts}..{end_ts} (dur={dur_sec:.2}s) max_slice_dur={max_slice_dur}ns counters_coalesced={}",
-            self.counters_coalesced
-        );
 
-        // Explicitly release ALL ingest staging Vecs, interners & AHashMaps before metadata commit.
-        self.arena = StringArena::default();
+        // Explicitly drop/shrink ALL ingest staging Vecs, string interning arena, and lookup maps
+        // and purge allocator pages BEFORE running CREATE INDEX to avoid Scudo size-class-64 spikes.
+        self.arena.clear_and_shrink();
         self.pid_to_upid.clear();
         self.pid_to_upid.shrink_to_fit();
         self.tid_to_utid.clear();
@@ -2078,6 +2039,8 @@ impl<'a> IngestSink<'a> {
         self.track_dedup_map.shrink_to_fit();
         self.track_idx_by_id.clear();
         self.track_idx_by_id.shrink_to_fit();
+        self.relinked_utid_upid.clear();
+        self.relinked_utid_upid.shrink_to_fit();
         self.last_counter_by_track.clear();
         self.last_counter_by_track.shrink_to_fit();
         self.active_upids.clear();
@@ -2116,6 +2079,51 @@ impl<'a> IngestSink<'a> {
         self.samples.shrink_to_fit();
         self.sched_slice_ts_samples.clear();
         self.sched_slice_ts_samples.shrink_to_fit();
+        let _ = self.db.conn.execute_batch("PRAGMA shrink_memory;");
+        release_allocator_memory();
+
+        // Build lean covering B-Tree indexes ONCE at end of ingest (zero R-Tree overhead!).
+        create_secondary_indexes(&self.db.conn)?;
+
+        // Back-patch early-flushed slices on relinked thread tracks using `idx_slice_track_ts`.
+        if !relink_tracks.is_empty() {
+            let tx = self.db.conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "UPDATE slice SET upid = ?1 WHERE track_id = ?2 AND upid = 0",
+                )?;
+                for (new_upid, tid) in relink_tracks {
+                    let _ = stmt.execute(params![new_upid, tid]);
+                }
+            }
+            tx.commit()?;
+        }
+
+        if skipped_orphans > 0 {
+            log::info!("Skipped {skipped_orphans} zero-event orphan processes during insert");
+        }
+
+        // Compute cluster-anchored bounds eliminating stray low/epoch outliers.
+        let (tbl_min, tbl_max) = compute_cluster_anchored_bounds(&self.db.conn, sampled_anchor);
+        let mut start_ts = tbl_min;
+        let mut end_ts = tbl_max;
+        if start_ts == 0 && end_ts == 0 {
+            if self.min_ts != i64::MAX && self.max_ts != i64::MIN && self.max_ts >= self.min_ts {
+                start_ts = self.min_ts;
+                end_ts = self.max_ts;
+            }
+        }
+        if end_ts < start_ts {
+            end_ts = start_ts;
+        }
+        let max_slice_dur = self
+            .max_slice_dur
+            .clamp(1_000_000, MAX_SLICE_LOOKBACK_CAP_NS);
+        let dur_sec = (end_ts - start_ts).max(0) as f64 / 1_000_000_000.0;
+        log::info!(
+            "bounds={start_ts}..{end_ts} (dur={dur_sec:.2}s) max_slice_dur={max_slice_dur}ns counters_coalesced={}",
+            self.counters_coalesced
+        );
 
         {
             let tx = self.db.conn.transaction()?;

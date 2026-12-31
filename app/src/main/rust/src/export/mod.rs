@@ -2,12 +2,13 @@
 //! for AI Fix Prompts, Markdown Engineering Reports, standalone interactive HTML reports,
 //! structured JSON bundles, RFC-4180 CSV exports, and trimmed ±2s Bug Context Packs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::os::unix::io::FromRawFd;
-
 use std::path::Path;
+use std::time::{Duration, Instant};
+
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +16,10 @@ use crate::db::query_max_slice_dur;
 use crate::models::{AnalysisReport, EngineError, EngineResult, PivotRequest, TraceSummary};
 use crate::query::{compute_pivot, run_sql};
 
-pub const CLIPBOARD_MAX_BYTES: usize = 380_000;
+pub const CLIPBOARD_MAX_BYTES: usize = 350_000;
+const ENRICHMENT_BUDGET_MS: u64 = 250;
+const MAX_ENRICHED_FINDINGS: usize = 25;
+const THREAD_STATE_LOOKBACK_NS: i64 = 2_000_000_000;
 pub const CLIPBOARD_TRUNCATION_FOOTER: &str =
     "\n[Truncated for Android clipboard limit — use Save (.txt) for full unlimited report]";
 
@@ -51,9 +55,14 @@ impl ExportFormat {
     }
 }
 
+fn default_export_format() -> ExportFormat {
+    ExportFormat::SelectedAppBugsTxt
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportOptions {
+    #[serde(default = "default_export_format")]
     pub format: ExportFormat,
     #[serde(default)]
     pub dataset: String, // "bugs" | "sql" | "pivot" | "jank_frames" | "logcat"
@@ -173,6 +182,8 @@ fn write_and_sync_file(
     opts: &ExportOptions,
     finding_count: usize,
     dest_label: &str,
+    dest_path_check: Option<&str>,
+    elapsed_ms: u128,
 ) -> EngineResult<ExportResult> {
     let bytes = payload.as_bytes();
     if bytes.is_empty() {
@@ -186,11 +197,21 @@ fn write_and_sync_file(
         .map_err(|e| EngineError::Io(e.into_error()))?;
     inner.sync_all()?;
 
+    let mut bytes_written = bytes.len() as u64;
+    if let Some(p) = dest_path_check {
+        let disk_len = std::fs::metadata(p)?.len();
+        if disk_len == 0 {
+            return Err(EngineError::Internal(format!(
+                "Export file '{p}' flushed as 0 bytes"
+            )));
+        }
+        bytes_written = disk_len;
+    }
+
     let format_name = opts.format.wire_name();
-    let target_upid = opts.target_upid.unwrap_or(0);
-    let bytes_written = bytes.len() as u64;
+    let target_upid = opts.target_upid.filter(|&u| u > 0);
     log::info!(
-        "Exported format={format_name} target_upid={target_upid} bytes={bytes_written} findings={finding_count} -> {dest_label}"
+        "Exported OK: format={format_name} target_upid={target_upid:?} bytes={bytes_written} findings={finding_count} ms={elapsed_ms} path={dest_label}"
     );
     Ok(ExportResult {
         ok: true,
@@ -209,6 +230,7 @@ pub fn export_to_path(
     opts: &ExportOptions,
     dest_path: &str,
 ) -> EngineResult<ExportResult> {
+    let started = Instant::now();
     let trimmed = dest_path.trim();
     if trimmed.is_empty() {
         return Err(EngineError::Internal("Destination export path is empty".into()));
@@ -219,9 +241,20 @@ pub fn export_to_path(
         }
     }
     let payload = render_untruncated_payload(conn, summary, report, opts)?;
+    if payload.is_empty() {
+        return Err(EngineError::Internal("Export generated 0 bytes".into()));
+    }
     let finding_count = count_scoped_findings(report, opts);
     let file = File::create(trimmed)?;
-    write_and_sync_file(file, &payload, opts, finding_count, trimmed)
+    write_and_sync_file(
+        file,
+        &payload,
+        opts,
+        finding_count,
+        trimmed,
+        Some(trimmed),
+        started.elapsed().as_millis(),
+    )
 }
 
 /// Streams full, untruncated formatted export output directly to a detached Android SAF file descriptor (`out_fd`).
@@ -232,14 +265,27 @@ pub fn export_to_fd(
     opts: &ExportOptions,
     out_fd: i32,
 ) -> EngineResult<ExportResult> {
+    let started = Instant::now();
     if out_fd < 0 {
         return Err(EngineError::InvalidFd(out_fd));
     }
     let payload = render_untruncated_payload(conn, summary, report, opts)?;
+    if payload.is_empty() {
+        return Err(EngineError::Internal("Export generated 0 bytes".into()));
+    }
     let finding_count = count_scoped_findings(report, opts);
     // SAFETY: Caller detached `out_fd` ownership from Android ParcelFileDescriptor.
     let file = unsafe { File::from_raw_fd(out_fd) };
-    write_and_sync_file(file, &payload, opts, finding_count, &format!("fd:{out_fd}"))
+    let fd_label = format!("fd:{out_fd}");
+    write_and_sync_file(
+        file,
+        &payload,
+        opts,
+        finding_count,
+        &fd_label,
+        None,
+        started.elapsed().as_millis(),
+    )
 }
 
 fn render_ai_prompt(
@@ -788,6 +834,140 @@ fn severity_breakdown(items: &[&crate::models::BugFinding]) -> (usize, usize, us
     (c, h, m, l)
 }
 
+fn load_thread_meta_for_upid(
+    conn: &Connection,
+    upid: i64,
+) -> HashMap<i32, (String, bool)> {
+    let mut map = HashMap::new();
+    if upid <= 0 {
+        return map;
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT tid, COALESCE(name, ''), is_main_thread FROM thread WHERE upid = ?1 LIMIT 512",
+    ) {
+        if let Ok(mut rows) = stmt.query(params![upid]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(tid), Ok(name), Ok(is_main)) = (
+                    r.get::<_, i32>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, i32>(2),
+                ) {
+                    if tid > 0 {
+                        map.insert(tid, (name, is_main != 0));
+                    }
+                }
+            }
+        };
+    }
+    map
+}
+
+fn query_app_thread_track_ids(conn: &Connection, upid: i64) -> Vec<i64> {
+    let mut ids = Vec::new();
+    if upid <= 0 {
+        return ids;
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id FROM track WHERE upid = ?1 AND track_type = 'thread' LIMIT 64",
+    ) {
+        if let Ok(mut rows) = stmt.query(params![upid]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(id) = r.get::<_, i64>(0) {
+                    ids.push(id);
+                }
+            }
+        };
+    }
+    ids
+}
+
+fn query_counter_stats_for_name(conn: &Connection, upid: i64, name: &str) -> (f64, f64, f64) {
+    if upid <= 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let track_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM track WHERE upid = ?1 AND name = ?2 LIMIT 1",
+            params![upid, name],
+            |r| r.get(0),
+        )
+        .ok();
+    let Some(tid) = track_id else {
+        return (0.0, 0.0, 0.0);
+    };
+    let first_val: f64 = conn
+        .query_row(
+            "SELECT value FROM counter WHERE track_id = ?1 ORDER BY ts ASC LIMIT 1",
+            params![tid],
+            |r| r.get(0),
+        )
+        .unwrap_or(0.0);
+    let peak_val: f64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(value), 0) FROM counter WHERE track_id = ?1",
+            params![tid],
+            |r| r.get(0),
+        )
+        .unwrap_or(0.0);
+    let last_val: f64 = conn
+        .query_row(
+            "SELECT value FROM counter WHERE track_id = ?1 ORDER BY ts DESC LIMIT 1",
+            params![tid],
+            |r| r.get(0),
+        )
+        .unwrap_or(0.0);
+    (first_val, peak_val, last_val)
+}
+
+fn select_top_enriched_indices(
+    items: &[&crate::models::BugFinding],
+    max_count: usize,
+) -> HashSet<usize> {
+    let mut ranked: Vec<(usize, crate::models::Severity, i64)> = items
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (i, f.severity, f.dur_ns.max(0)))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+    ranked.into_iter().take(max_count).map(|(i, _, _)| i).collect()
+}
+
+/// Automatically picks the top active Android app `upid` when `target_upid` is absent or `<= 0`.
+fn resolve_auto_target_upid(
+    conn: &Connection,
+    proc_meta: &HashMap<i64, ProcessExportMeta>,
+    report: &AnalysisReport,
+) -> Option<i64> {
+    let mut finding_counts: HashMap<i64, usize> = HashMap::new();
+    for f in &report.findings {
+        if let Some(u) = f.upid.filter(|&u| u > 0) {
+            if proc_meta.get(&u).map(|m| m.is_app).unwrap_or(false) {
+                *finding_counts.entry(u).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut app_upids: Vec<i64> = proc_meta
+        .iter()
+        .filter_map(|(&u, m)| if u > 0 && m.is_app { Some(u) } else { None })
+        .collect();
+    if app_upids.is_empty() {
+        if let Ok(u) = conn.query_row(
+            "SELECT upid FROM process WHERE is_android_app = 1 AND upid > 0 ORDER BY upid ASC LIMIT 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        ) {
+            return Some(u);
+        }
+        return None;
+    }
+    app_upids.sort_by(|a, b| {
+        let fa = finding_counts.get(a).copied().unwrap_or(0);
+        let fb = finding_counts.get(b).copied().unwrap_or(0);
+        fb.cmp(&fa).then_with(|| a.cmp(b))
+    });
+    app_upids.into_iter().next()
+}
+
 fn write_app_executive_profile(
     out: &mut String,
     conn: &Connection,
@@ -797,7 +977,10 @@ fn write_app_executive_profile(
     dur_s: f64,
     score: u8,
     items: &[&crate::models::BugFinding],
-) {
+    app_track_ids: &[i64],
+    deadline: Instant,
+) -> HashMap<String, (i64, i64, f64, i64)> {
+    let mut hotspot_map: HashMap<String, (i64, i64, f64, i64)> = HashMap::new();
     let (crit, high, med, low) = severity_breakdown(items);
     let pkg_label = meta
         .map(|m| {
@@ -840,17 +1023,17 @@ fn write_app_executive_profile(
 
     if upid <= 0 {
         out.push('\n');
-        return;
+        return hotspot_map;
     }
 
-    // Frame Stats (strictly upid = ?1).
+    // Frame Stats (strictly upid = ?1, uses idx_frame_upid_ts).
     let (total_frames, janky_frames, worst_frame_ns): (i64, i64, i64) = conn
         .query_row(
             "SELECT COUNT(*),
                     SUM(CASE WHEN is_jank = 1 OR jank_type > 1 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667 THEN 1 ELSE 0 END),
                     COALESCE(MAX(dur), 0)
              FROM frame_timeline
-             WHERE upid = ?1 AND upid > 0 AND is_expected = 0",
+             WHERE upid = ?1 AND is_expected = 0",
             params![upid],
             |r| {
                 Ok((
@@ -869,7 +1052,7 @@ fn write_app_executive_profile(
     let mut top_janks: Vec<String> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT jank_label, COUNT(*) AS c FROM frame_timeline
-         WHERE upid = ?1 AND upid > 0 AND is_expected = 0 AND jank_label != '' AND jank_label != 'None'
+         WHERE upid = ?1 AND is_expected = 0 AND jank_label != '' AND jank_label != 'None'
          GROUP BY jank_label ORDER BY c DESC LIMIT 3",
     ) {
         if let Ok(mut rows) = stmt.query(params![upid]) {
@@ -890,63 +1073,38 @@ fn write_app_executive_profile(
         worst_frame_ns as f64 / 1_000_000.0
     ));
 
-    // Memory Stats (strictly upid = ?1).
-    let (rss_start, rss_peak, rss_end): (f64, f64, f64) = {
-        let first_val: f64 = conn
-            .query_row(
-                "SELECT c.value FROM counter c JOIN track tr ON tr.id = c.track_id
-                 WHERE tr.upid = ?1 AND tr.upid > 0 AND tr.name = 'mem.rss'
-                 ORDER BY c.ts ASC LIMIT 1",
-                params![upid],
-                |r| r.get(0),
-            )
-            .unwrap_or(0.0);
-        let peak_val: f64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(c.value), 0) FROM counter c JOIN track tr ON tr.id = c.track_id
-                 WHERE tr.upid = ?1 AND tr.upid > 0 AND tr.name = 'mem.rss'",
-                params![upid],
-                |r| r.get(0),
-            )
-            .unwrap_or(0.0);
-        let last_val: f64 = conn
-            .query_row(
-                "SELECT c.value FROM counter c JOIN track tr ON tr.id = c.track_id
-                 WHERE tr.upid = ?1 AND tr.upid > 0 AND tr.name = 'mem.rss'
-                 ORDER BY c.ts DESC LIMIT 1",
-                params![upid],
-                |r| r.get(0),
-            )
-            .unwrap_or(0.0);
-        (first_val, peak_val, last_val)
+    // Memory Stats (indexed track lookup -> idx_counter_track_ts seek).
+    let (rss_start, rss_peak, rss_end) = query_counter_stats_for_name(conn, upid, "mem.rss");
+    let (anon_start, _, anon_end) = query_counter_stats_for_name(conn, upid, "mem.rss.anon");
+
+    let track_clause = if !app_track_ids.is_empty() {
+        let joined = app_track_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("s.track_id IN ({joined}) AND s.upid = ?1")
+    } else {
+        String::from("s.upid = ?1")
     };
-    let anon_start: f64 = conn
-        .query_row(
-            "SELECT c.value FROM counter c JOIN track tr ON tr.id = c.track_id
-             WHERE tr.upid = ?1 AND tr.upid > 0 AND tr.name = 'mem.rss.anon'
-             ORDER BY c.ts ASC LIMIT 1",
-            params![upid],
-            |r| r.get(0),
-        )
-        .unwrap_or(0.0);
-    let anon_end: f64 = conn
-        .query_row(
-            "SELECT c.value FROM counter c JOIN track tr ON tr.id = c.track_id
-             WHERE tr.upid = ?1 AND tr.upid > 0 AND tr.name = 'mem.rss.anon'
-             ORDER BY c.ts DESC LIMIT 1",
-            params![upid],
-            |r| r.get(0),
-        )
-        .unwrap_or(0.0);
-    let (gc_cnt, gc_max_ns): (i64, i64) = conn
-        .query_row(
-            "SELECT COUNT(*), COALESCE(MAX(dur), 0) FROM slice
-             WHERE upid = ?1 AND upid > 0 AND COALESCE(is_incomplete, 0) = 0
-               AND (name LIKE '%GC%' OR name LIKE '%concurrent copying%' OR name LIKE '%CollectorTransition%' OR name LIKE '%gc_pause%')",
-            params![upid],
-            |r| Ok((r.get::<_, i64>(0).unwrap_or(0), r.get::<_, i64>(1).unwrap_or(0))),
-        )
-        .unwrap_or((0, 0));
+
+    let (gc_cnt, gc_max_ns): (i64, i64) = if Instant::now() < deadline {
+        let gc_sql = format!(
+            "SELECT COUNT(*), COALESCE(MAX(s.dur), 0) FROM (
+                 SELECT s.dur, s.name FROM slice s
+                 WHERE {track_clause} AND COALESCE(s.is_incomplete, 0) = 0
+                 ORDER BY s.dur DESC LIMIT 2000
+             ) s
+             WHERE s.name LIKE '%GC%' OR s.name LIKE '%concurrent copying%'
+                OR s.name LIKE '%CollectorTransition%' OR s.name LIKE '%gc_pause%'"
+        );
+        conn.query_row(&gc_sql, params![upid], |r| {
+            Ok((r.get::<_, i64>(0).unwrap_or(0), r.get::<_, i64>(1).unwrap_or(0)))
+        })
+        .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
     let mb = 1024.0 * 1024.0;
     out.push_str(&format!(
         "Memory: RSS Start={:.1} MB / Peak={:.1} MB / End={:.1} MB | Net Anon Delta={:+.1} MB | GC Pauses={gc_cnt} (Max={:.2} ms)\n",
@@ -960,7 +1118,7 @@ fn write_app_executive_profile(
     // CPU & Thread Stats (strictly upid = ?1).
     let active_threads: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM thread WHERE upid = ?1 AND upid > 0",
+            "SELECT COUNT(*) FROM thread WHERE upid = ?1",
             params![upid],
             |r| r.get(0),
         )
@@ -969,44 +1127,50 @@ fn write_app_executive_profile(
     let mut main_runnable_ns = 0i64;
     let mut main_sleep_ns = 0i64;
     let mut main_io_ns = 0i64;
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT ts.state, ts.io_wait, SUM(ts.dur)
-         FROM thread_state ts
-         JOIN thread t ON t.utid = ts.utid
-         WHERE t.upid = ?1 AND t.upid > 0 AND t.is_main_thread = 1 AND ts.dur > 0
-         GROUP BY ts.state, ts.io_wait",
-    ) {
-        if let Ok(mut rows) = stmt.query(params![upid]) {
-            while let Ok(Some(r)) = rows.next() {
-                if let (Ok(st), Ok(io_w), Ok(sum_d)) = (
-                    r.get::<_, String>(0),
-                    r.get::<_, i32>(1),
-                    r.get::<_, i64>(2),
-                ) {
-                    if st == "Running" {
-                        main_run_ns = main_run_ns.saturating_add(sum_d);
-                    } else if st == "R" || st == "R+" {
-                        main_runnable_ns = main_runnable_ns.saturating_add(sum_d);
-                    } else if st == "D" || io_w != 0 {
-                        main_io_ns = main_io_ns.saturating_add(sum_d);
-                    } else {
-                        main_sleep_ns = main_sleep_ns.saturating_add(sum_d);
+    if Instant::now() < deadline {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT ts.state, ts.io_wait, SUM(ts.dur)
+             FROM thread_state ts
+             JOIN thread t ON t.utid = ts.utid
+             WHERE t.upid = ?1 AND t.is_main_thread = 1 AND ts.dur > 0
+             GROUP BY ts.state, ts.io_wait
+             LIMIT 32",
+        ) {
+            if let Ok(mut rows) = stmt.query(params![upid]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let (Ok(st), Ok(io_w), Ok(sum_d)) = (
+                        r.get::<_, String>(0),
+                        r.get::<_, i32>(1),
+                        r.get::<_, i64>(2),
+                    ) {
+                        if st == "Running" {
+                            main_run_ns = main_run_ns.saturating_add(sum_d);
+                        } else if st == "R" || st == "R+" {
+                            main_runnable_ns = main_runnable_ns.saturating_add(sum_d);
+                        } else if st == "D" || io_w != 0 {
+                            main_io_ns = main_io_ns.saturating_add(sum_d);
+                        } else {
+                            main_sleep_ns = main_sleep_ns.saturating_add(sum_d);
+                        }
                     }
                 }
-            }
-        };
+            };
+        }
     }
-    let (sync_binder_cnt, sync_binder_max_ns): (i64, i64) = conn
-        .query_row(
+    let (sync_binder_cnt, sync_binder_max_ns): (i64, i64) = if Instant::now() < deadline {
+        conn.query_row(
             "SELECT COUNT(*), COALESCE(MAX(b.dur), 0)
              FROM binder_txns b
              JOIN thread t ON t.utid = b.client_utid
-             WHERE b.client_upid = ?1 AND b.client_upid > 0 AND b.is_reply = 0
+             WHERE b.client_upid = ?1 AND b.is_reply = 0
                AND (b.flags & 1) = 0 AND t.is_main_thread = 1",
             params![upid],
             |r| Ok((r.get::<_, i64>(0).unwrap_or(0), r.get::<_, i64>(1).unwrap_or(0))),
         )
-        .unwrap_or((0, 0));
+        .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
     out.push_str(&format!(
         "CPU & Threads: Active Threads={active_threads} | Main Running={:.1} ms / Runnable={:.1} ms / Sleeping={:.1} ms / IO-Wait={:.1} ms\n",
         main_run_ns as f64 / 1_000_000.0,
@@ -1019,32 +1183,36 @@ fn write_app_executive_profile(
         sync_binder_max_ns as f64 / 1_000_000.0
     ));
 
-    // TOP 10 SLOWEST / MOST EXPENSIVE SLICES FOR THIS APP (strictly upid = ?1).
+    // TOP 10 SLOWEST / MOST EXPENSIVE SLICES FOR THIS APP (indexed by track_id when available).
     let mut hotspots: Vec<(String, i64, i64, f64, i64, String)> = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT s.name, COUNT(*) AS cnt, SUM(s.dur) AS tot, AVG(s.dur) AS avg_d, MAX(s.dur) AS max_d,
-                COALESCE(MAX(NULLIF(t.name, '')), 'unknown')
-         FROM slice s
-         LEFT JOIN thread t ON t.utid = s.utid
-         WHERE s.upid = ?1 AND s.upid > 0 AND COALESCE(s.is_incomplete, 0) = 0 AND s.dur > 0
-         GROUP BY s.name
-         ORDER BY tot DESC
-         LIMIT 10",
-    ) {
-        if let Ok(mut rows) = stmt.query(params![upid]) {
-            while let Ok(Some(r)) = rows.next() {
-                if let (Ok(name), Ok(cnt), Ok(tot), Ok(avg_d), Ok(max_d), Ok(tname)) = (
-                    r.get::<_, String>(0),
-                    r.get::<_, i64>(1),
-                    r.get::<_, i64>(2),
-                    r.get::<_, f64>(3),
-                    r.get::<_, i64>(4),
-                    r.get::<_, String>(5),
-                ) {
-                    hotspots.push((name, cnt, tot, avg_d, max_d, tname));
+    if Instant::now() < deadline {
+        let hotspot_sql = format!(
+            "SELECT s.name, COUNT(*) AS cnt, SUM(s.dur) AS tot, AVG(s.dur) AS avg_d, MAX(s.dur) AS max_d,
+                    COALESCE(MAX(NULLIF(t.name, '')), 'unknown')
+             FROM slice s
+             LEFT JOIN thread t ON t.utid = s.utid
+             WHERE {track_clause} AND COALESCE(s.is_incomplete, 0) = 0 AND s.dur > 0
+             GROUP BY s.name
+             ORDER BY tot DESC
+             LIMIT 10"
+        );
+        if let Ok(mut stmt) = conn.prepare(&hotspot_sql) {
+            if let Ok(mut rows) = stmt.query(params![upid]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let (Ok(name), Ok(cnt), Ok(tot), Ok(avg_d), Ok(max_d), Ok(tname)) = (
+                        r.get::<_, String>(0),
+                        r.get::<_, i64>(1),
+                        r.get::<_, i64>(2),
+                        r.get::<_, f64>(3),
+                        r.get::<_, i64>(4),
+                        r.get::<_, String>(5),
+                    ) {
+                        hotspot_map.insert(name.clone(), (cnt, tot, avg_d, max_d));
+                        hotspots.push((name, cnt, tot, avg_d, max_d, tname));
+                    }
                 }
-            }
-        };
+            };
+        }
     }
     if !hotspots.is_empty() {
         out.push_str("\nTOP 10 SLOWEST / MOST EXPENSIVE SLICES\n");
@@ -1062,6 +1230,7 @@ fn write_app_executive_profile(
         }
     }
     out.push('\n');
+    hotspot_map
 }
 
 fn write_prioritized_checklist(
@@ -1072,7 +1241,7 @@ fn write_prioritized_checklist(
     if improvements.is_empty() {
         return;
     }
-    let mut worst_by_cat: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut worst_by_cat: HashMap<String, i64> = HashMap::new();
     for f in items {
         let e = worst_by_cat.entry(f.category.clone()).or_insert(0);
         if f.dur_ns > *e {
@@ -1101,29 +1270,24 @@ fn write_prioritized_checklist(
     out.push('\n');
 }
 
-fn resolve_real_thread_info(
-    conn: &Connection,
-    upid: i64,
+fn resolve_real_thread_info_cached(
+    thread_meta: &HashMap<i32, (String, bool)>,
     tid: i32,
     fallback_name: &str,
 ) -> (String, bool) {
-    if upid > 0 && tid > 0 {
-        if let Ok((tname, is_main)) = conn.query_row(
-            "SELECT COALESCE(name, ''), is_main_thread FROM thread WHERE upid = ?1 AND tid = ?2 LIMIT 1",
-            params![upid, tid],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)? != 0)),
-        ) {
+    if tid > 0 {
+        if let Some((tname, is_main)) = thread_meta.get(&tid) {
             if !tname.is_empty() && !tname.starts_with("tid_") {
-                return (tname, is_main);
+                return (tname.clone(), *is_main);
             }
-            if is_main {
+            if *is_main {
                 return (String::from("main"), true);
             }
             if !fallback_name.is_empty() && !fallback_name.starts_with("tid_") {
                 return (fallback_name.to_string(), false);
             }
             if !tname.is_empty() {
-                return (tname, false);
+                return (tname.clone(), false);
             }
         }
     }
@@ -1136,6 +1300,7 @@ fn resolve_real_thread_info(
     (clean, is_main)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_deep_finding(
     out: &mut String,
     conn: &Connection,
@@ -1143,9 +1308,15 @@ fn write_deep_finding(
     f: &crate::models::BugFinding,
     scope_upid: i64,
     base_ts: i64,
+    do_deep_sql: bool,
+    deadline: Instant,
+    thread_meta: &HashMap<i32, (String, bool)>,
+    app_track_ids: &[i64],
+    hotspot_map: &HashMap<String, (i64, i64, f64, i64)>,
 ) {
     let rel = fmt_rel_time(f.ts_ns, base_ts);
     let dur_ms = f.dur_ns.max(0) as f64 / 1_000_000.0;
+    let within_budget = do_deep_sql && Instant::now() < deadline;
 
     let mut self_dur_ns = f.dur_ns.max(0);
     let mut slice_name = String::new();
@@ -1156,57 +1327,59 @@ fn write_deep_finding(
     let mut slice_ts = f.ts_ns;
     let mut slice_dur = f.dur_ns.max(0);
 
-    if let Some(sid) = f.slice_id {
-        let row_res = if scope_upid > 0 {
-            conn.query_row(
-                "SELECT name, ts, dur, self_dur, track_id, parent_id, arg_set_id, utid
-                 FROM slice WHERE id = ?1 AND upid = ?2",
-                params![sid, scope_upid],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, Option<i64>>(5)?,
-                        r.get::<_, Option<i64>>(6)?,
-                        r.get::<_, Option<i64>>(7)?,
-                    ))
-                },
-            )
-        } else {
-            conn.query_row(
-                "SELECT name, ts, dur, self_dur, track_id, parent_id, arg_set_id, utid
-                 FROM slice WHERE id = ?1",
-                params![sid],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, Option<i64>>(5)?,
-                        r.get::<_, Option<i64>>(6)?,
-                        r.get::<_, Option<i64>>(7)?,
-                    ))
-                },
-            )
-        };
-        if let Ok((nm, ts, d, sd, trid, pid_opt, asid, utid)) = row_res {
-            slice_name = nm;
-            slice_ts = ts;
-            slice_dur = d.max(0);
-            self_dur_ns = sd.max(0);
-            slice_track_id = Some(trid);
-            slice_parent_id = pid_opt;
-            slice_arg_set_id = asid;
-            slice_utid = utid;
+    if within_budget {
+        if let Some(sid) = f.slice_id {
+            let row_res = if scope_upid > 0 {
+                conn.query_row(
+                    "SELECT name, ts, dur, self_dur, track_id, parent_id, arg_set_id, utid
+                     FROM slice WHERE id = ?1 AND upid = ?2",
+                    params![sid, scope_upid],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, Option<i64>>(5)?,
+                            r.get::<_, Option<i64>>(6)?,
+                            r.get::<_, Option<i64>>(7)?,
+                        ))
+                    },
+                )
+            } else {
+                conn.query_row(
+                    "SELECT name, ts, dur, self_dur, track_id, parent_id, arg_set_id, utid
+                     FROM slice WHERE id = ?1",
+                    params![sid],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, Option<i64>>(5)?,
+                            r.get::<_, Option<i64>>(6)?,
+                            r.get::<_, Option<i64>>(7)?,
+                        ))
+                    },
+                )
+            };
+            if let Ok((nm, ts, d, sd, trid, pid_opt, asid, utid)) = row_res {
+                slice_name = nm;
+                slice_ts = ts;
+                slice_dur = d.max(0);
+                self_dur_ns = sd.max(0);
+                slice_track_id = Some(trid);
+                slice_parent_id = pid_opt;
+                slice_arg_set_id = asid;
+                slice_utid = utid;
+            }
         }
     }
 
-    let (real_tname, is_main) = resolve_real_thread_info(conn, scope_upid, f.tid, &f.thread_name);
+    let (real_tname, is_main) = resolve_real_thread_info_cached(thread_meta, f.tid, &f.thread_name);
     let sid_label = f
         .slice_id
         .map(|s| s.to_string())
@@ -1232,7 +1405,8 @@ fn write_deep_finding(
     ));
 
     // Call Chain (parents -> current -> top direct children inside [ts, ts+dur] on same track).
-    if let (Some(sid), Some(trid)) = (f.slice_id, slice_track_id) {
+    if within_budget {
+        if let (Some(sid), Some(trid)) = (f.slice_id, slice_track_id) {
         let mut parents: Vec<String> = Vec::new();
         let mut cur_parent = slice_parent_id;
         for _ in 0..6 {
@@ -1313,48 +1487,52 @@ fn write_deep_finding(
             }
             out.push_str(&format!("   Call Chain: {chain}\n"));
         }
+        }
     }
 
-    // Thread State Breakdown during [ts, ts+dur] strictly matching same app upid.
-    let target_utid = slice_utid.or_else(|| {
-        if scope_upid > 0 && f.tid > 0 {
-            conn.query_row(
-                "SELECT utid FROM thread WHERE upid = ?1 AND tid = ?2 LIMIT 1",
-                params![scope_upid, f.tid],
-                |r| r.get::<_, i64>(0),
-            )
-            .ok()
-        } else {
-            None
-        }
-    });
-    if let (Some(utid), true) = (target_utid, slice_ts > 0 && slice_dur > 0) {
-        let end_ts = slice_ts.saturating_add(slice_dur);
-        let mut run_ns = 0i64;
-        let mut runnable_ns = 0i64;
-        let mut sleep_ns = 0i64;
-        let mut d_ns = 0i64;
-        let mut blocked_fns: std::collections::HashMap<String, i64> =
-            std::collections::HashMap::new();
-        let st_sql = if scope_upid > 0 {
-            "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, COALESCE(ts.blocked_function, '')
-             FROM thread_state ts
-             JOIN thread t ON t.utid = ts.utid
-             WHERE ts.utid = ?1 AND t.upid = ?4 AND ts.dur > 0
-               AND (ts.ts + ts.dur) >= ?2 AND ts.ts <= ?3"
-        } else {
-            "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, COALESCE(ts.blocked_function, '')
-             FROM thread_state ts
-             WHERE ts.utid = ?1 AND ts.dur > 0
-               AND (ts.ts + ts.dur) >= ?2 AND ts.ts <= ?3"
-        };
-        if let Ok(mut stmt) = conn.prepare(st_sql) {
-            let qres = if scope_upid > 0 {
-                stmt.query(params![utid, slice_ts, end_ts, scope_upid])
+    // Thread State Breakdown during [ts, ts+dur] strictly matching same app upid (sargable idx_state_utid_ts seek).
+    if within_budget && Instant::now() < deadline {
+        let target_utid = slice_utid.or_else(|| {
+            if scope_upid > 0 && f.tid > 0 {
+                conn.query_row(
+                    "SELECT utid FROM thread WHERE upid = ?1 AND tid = ?2 LIMIT 1",
+                    params![scope_upid, f.tid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
             } else {
-                stmt.query(params![utid, slice_ts, end_ts])
+                None
+            }
+        });
+        if let (Some(utid), true) = (target_utid, slice_ts > 0 && slice_dur > 0) {
+            let end_ts = slice_ts.saturating_add(slice_dur);
+            let lookback = slice_ts.saturating_sub(THREAD_STATE_LOOKBACK_NS);
+            let mut run_ns = 0i64;
+            let mut runnable_ns = 0i64;
+            let mut sleep_ns = 0i64;
+            let mut d_ns = 0i64;
+            let mut blocked_fns: HashMap<String, i64> = HashMap::new();
+            let st_sql = if scope_upid > 0 {
+                "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, COALESCE(ts.blocked_function, '')
+                 FROM thread_state ts
+                 JOIN thread t ON t.utid = ts.utid
+                 WHERE ts.utid = ?1 AND t.upid = ?4 AND ts.dur > 0
+                   AND ts.ts >= ?5 AND ts.ts <= ?3 AND (ts.ts + ts.dur) >= ?2
+                 LIMIT 256"
+            } else {
+                "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, COALESCE(ts.blocked_function, '')
+                 FROM thread_state ts
+                 WHERE ts.utid = ?1 AND ts.dur > 0
+                   AND ts.ts >= ?4 AND ts.ts <= ?3 AND (ts.ts + ts.dur) >= ?2
+                 LIMIT 256"
             };
-            if let Ok(mut rows) = qres {
+            if let Ok(mut stmt) = conn.prepare(st_sql) {
+                let qres = if scope_upid > 0 {
+                    stmt.query(params![utid, slice_ts, end_ts, scope_upid, lookback])
+                } else {
+                    stmt.query(params![utid, slice_ts, end_ts, lookback])
+                };
+                if let Ok(mut rows) = qres {
                 while let Ok(Some(r)) = rows.next() {
                     if let (Ok(ts), Ok(d), Ok(st), Ok(io_w), Ok(bf)) = (
                         r.get::<_, i64>(0),
@@ -1402,30 +1580,33 @@ fn write_deep_finding(
                 d_ns as f64 / 1_000_000.0
             ));
         }
+        }
     }
 
-    // Slice Args (when present).
-    if let Some(asid) = slice_arg_set_id {
-        let mut arg_pairs: Vec<String> = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT key, COALESCE(string_value, CAST(int_value AS TEXT), CAST(real_value AS TEXT), '')
-             FROM args WHERE arg_set_id = ?1 LIMIT 12",
-        ) {
-            if let Ok(mut rows) = stmt.query(params![asid]) {
-                while let Ok(Some(r)) = rows.next() {
-                    if let (Ok(k), Ok(v)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
-                        arg_pairs.push(format!("{k}={v}"));
+    // Slice Args (when present, uses idx_args_set_id).
+    if within_budget && Instant::now() < deadline {
+        if let Some(asid) = slice_arg_set_id {
+            let mut arg_pairs: Vec<String> = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT key, COALESCE(string_value, CAST(int_value AS TEXT), CAST(real_value AS TEXT), '')
+                 FROM args WHERE arg_set_id = ?1 LIMIT 12",
+            ) {
+                if let Ok(mut rows) = stmt.query(params![asid]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let (Ok(k), Ok(v)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
+                            arg_pairs.push(format!("{k}={v}"));
+                        }
                     }
-                }
-            };
-        }
-        if !arg_pairs.is_empty() {
-            out.push_str(&format!("   Slice Args: {}\n", arg_pairs.join("; ")));
+                };
+            }
+            if !arg_pairs.is_empty() {
+                out.push_str(&format!("   Slice Args: {}\n", arg_pairs.join("; ")));
+            }
         }
     }
 
-    // Correlated Nearby Events (±50ms, STRICTLY SAME APP ONLY).
-    if scope_upid > 0 && f.ts_ns > 0 {
+    // Correlated Nearby Events (±50ms, STRICTLY SAME APP ONLY, deadline-guarded).
+    if within_budget && scope_upid > 0 && f.ts_ns > 0 && Instant::now() < deadline {
         let pad: i64 = 50_000_000;
         let w0 = f.ts_ns.saturating_sub(pad);
         let w1 = f.ts_ns.saturating_add(f.dur_ns.max(0)).saturating_add(pad);
@@ -1480,56 +1661,66 @@ fn write_deep_finding(
                 }
             };
         }
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT ts, dur, name FROM slice
-             WHERE upid = ?1 AND upid > 0 AND COALESCE(is_incomplete, 0) = 0
-               AND (name LIKE '%GC%' OR name LIKE '%concurrent copying%' OR name LIKE '%CollectorTransition%')
-               AND ts >= ?2 AND ts <= ?3
-             ORDER BY dur DESC LIMIT 3",
-        ) {
-            if let Ok(mut rows) = stmt.query(params![scope_upid, w0, w1]) {
-                while let Ok(Some(r)) = rows.next() {
-                    if let (Ok(ts), Ok(d), Ok(nm)) = (
-                        r.get::<_, i64>(0),
-                        r.get::<_, i64>(1),
-                        r.get::<_, String>(2),
-                    ) {
-                        nearby.push(format!(
-                            "GC({} {:.1}ms {})",
-                            fmt_rel_time(ts, base_ts),
-                            d as f64 / 1_000_000.0,
-                            nm.chars().take(40).collect::<String>()
-                        ));
+        if !app_track_ids.is_empty() && Instant::now() < deadline {
+            let joined = app_track_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let gc_sql = format!(
+                "SELECT ts, dur, name FROM slice
+                 WHERE track_id IN ({joined}) AND upid = ?1 AND COALESCE(is_incomplete, 0) = 0
+                   AND ts >= ?2 AND ts <= ?3
+                   AND (name LIKE '%GC%' OR name LIKE '%concurrent copying%' OR name LIKE '%CollectorTransition%')
+                 ORDER BY dur DESC LIMIT 3"
+            );
+            if let Ok(mut stmt) = conn.prepare(&gc_sql) {
+                if let Ok(mut rows) = stmt.query(params![scope_upid, w0, w1]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let (Ok(ts), Ok(d), Ok(nm)) = (
+                            r.get::<_, i64>(0),
+                            r.get::<_, i64>(1),
+                            r.get::<_, String>(2),
+                        ) {
+                            nearby.push(format!(
+                                "GC({} {:.1}ms {})",
+                                fmt_rel_time(ts, base_ts),
+                                d as f64 / 1_000_000.0,
+                                nm.chars().take(40).collect::<String>()
+                            ));
+                        }
                     }
-                }
-            };
+                };
+            }
         }
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT ts, prio, tag, msg FROM android_logs
-             WHERE upid = ?1 AND upid > 0 AND prio >= 5 AND ts >= ?2 AND ts <= ?3
-             ORDER BY ts ASC LIMIT 4",
-        ) {
-            if let Ok(mut rows) = stmt.query(params![scope_upid, w0, w1]) {
-                while let Ok(Some(r)) = rows.next() {
-                    if let (Ok(ts), Ok(prio), Ok(tag), Ok(msg)) = (
-                        r.get::<_, i64>(0),
-                        r.get::<_, i32>(1),
-                        r.get::<_, String>(2),
-                        r.get::<_, String>(3),
-                    ) {
-                        let lvl = match prio {
-                            7 => "A",
-                            6 => "E",
-                            _ => "W",
-                        };
-                        nearby.push(format!(
-                            "LOG({} {lvl}/{tag}: {})",
-                            fmt_rel_time(ts, base_ts),
-                            msg.chars().take(80).collect::<String>()
-                        ));
+        if Instant::now() < deadline {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT ts, prio, tag, msg FROM android_logs
+                 WHERE upid = ?1 AND prio >= 5 AND ts >= ?2 AND ts <= ?3
+                 ORDER BY ts ASC LIMIT 4",
+            ) {
+                if let Ok(mut rows) = stmt.query(params![scope_upid, w0, w1]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let (Ok(ts), Ok(prio), Ok(tag), Ok(msg)) = (
+                            r.get::<_, i64>(0),
+                            r.get::<_, i32>(1),
+                            r.get::<_, String>(2),
+                            r.get::<_, String>(3),
+                        ) {
+                            let lvl = match prio {
+                                7 => "A",
+                                6 => "E",
+                                _ => "W",
+                            };
+                            nearby.push(format!(
+                                "LOG({} {lvl}/{tag}: {})",
+                                fmt_rel_time(ts, base_ts),
+                                msg.chars().take(80).collect::<String>()
+                            ));
+                        }
                     }
-                }
-            };
+                };
+            }
         }
         if !nearby.is_empty() {
             out.push_str(&format!(
@@ -1539,43 +1730,15 @@ fn write_deep_finding(
         }
     }
 
-    // Recurrence stats (strictly same app + slice name).
-    if scope_upid > 0 && !slice_name.is_empty() {
-        if let Ok((cnt, tot, avg_d, max_d)) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(dur), 0), COALESCE(AVG(dur), 0), COALESCE(MAX(dur), 0)
-             FROM slice
-             WHERE upid = ?1 AND upid > 0 AND name = ?2 AND COALESCE(is_incomplete, 0) = 0",
-            params![scope_upid, slice_name],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, f64>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            },
-        ) {
-            let mut worst_ts: Vec<String> = Vec::new();
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT ts FROM slice
-                 WHERE upid = ?1 AND upid > 0 AND name = ?2 AND COALESCE(is_incomplete, 0) = 0
-                 ORDER BY dur DESC LIMIT 4",
-            ) {
-                if let Ok(mut rows) = stmt.query(params![scope_upid, slice_name]) {
-                    while let Ok(Some(r)) = rows.next() {
-                        if let Ok(ts) = r.get::<_, i64>(0) {
-                            worst_ts.push(fmt_rel_time(ts, base_ts));
-                        }
-                    }
-                };
-            }
+    // Recurrence stats reused in O(1) from the executive-profile hotspot pass (ZERO extra full slice scans!).
+    if !slice_name.is_empty() {
+        if let Some(&(cnt, tot, avg_d, max_d)) = hotspot_map.get(&slice_name) {
             if cnt > 1 {
                 out.push_str(&format!(
-                    "   Recurrence: count={cnt} | total={:.2} ms | avg={:.2} ms | max={:.2} ms | worst_at=[{}]\n",
+                    "   Recurrence: count={cnt} | total={:.2} ms | avg={:.2} ms | max={:.2} ms\n",
                     tot as f64 / 1_000_000.0,
                     avg_d / 1_000_000.0,
                     max_d as f64 / 1_000_000.0,
-                    worst_ts.join(", ")
                 ));
             }
         }
@@ -1676,13 +1839,18 @@ fn render_all_apps_bugs_txt(
     ));
     out.push_str("============================================================\n\n");
 
+    let deadline = Instant::now() + Duration::from_millis(ENRICHMENT_BUDGET_MS);
+    let mut enriched_total = 0usize;
     let write_group = |buf: &mut String,
                        score: u8,
                        label: &str,
                        upid: i64,
-                       items: &[&crate::models::BugFinding]| {
+                       items: &[&crate::models::BugFinding],
+                       enriched_so_far: &mut usize| {
         let meta = proc_meta.get(&upid);
         let pid = meta.map(|m| m.pid).unwrap_or(0);
+        let thread_meta = load_thread_meta_for_upid(conn, upid);
+        let app_track_ids = query_app_thread_track_ids(conn, upid);
         buf.push_str("############################################################\n");
         if pid > 0 {
             buf.push_str(&format!("APP: {label} (PID {pid})\n"));
@@ -1690,12 +1858,38 @@ fn render_all_apps_bugs_txt(
             buf.push_str(&format!("APP: {label}\n"));
         }
         buf.push_str("############################################################\n\n");
-        write_app_executive_profile(buf, conn, meta, upid, trace_name, dur_s, score, items);
+        let hotspot_map = write_app_executive_profile(
+            buf,
+            conn,
+            meta,
+            upid,
+            trace_name,
+            dur_s,
+            score,
+            items,
+            &app_track_ids,
+            deadline,
+        );
         write_prioritized_checklist(buf, items);
         buf.push_str("DEEP DETAILED FINDINGS\n");
         buf.push_str("------------------------------------------------------------\n");
+        let remaining_enrich = MAX_ENRICHED_FINDINGS.saturating_sub(*enriched_so_far);
+        let enrich_set = select_top_enriched_indices(items, remaining_enrich);
+        *enriched_so_far = enriched_so_far.saturating_add(enrich_set.len());
         for (i, f) in items.iter().enumerate() {
-            write_deep_finding(buf, conn, i, f, upid, base_ts);
+            write_deep_finding(
+                buf,
+                conn,
+                i,
+                f,
+                upid,
+                base_ts,
+                enrich_set.contains(&i),
+                deadline,
+                &thread_meta,
+                &app_track_ids,
+                &hotspot_map,
+            );
         }
     };
 
@@ -1703,11 +1897,11 @@ fn render_all_apps_bugs_txt(
         out.push_str("No app-attributed bugs were detected in this trace.\n");
     } else {
         for ((score, label, upid), items) in &groups_app {
-            write_group(&mut out, *score, label, *upid, items);
+            write_group(&mut out, *score, label, *upid, items, &mut enriched_total);
         }
         if use_sys {
             for ((score, label, upid), items) in &groups_sys {
-                write_group(&mut out, *score, label, *upid, items);
+                write_group(&mut out, *score, label, *upid, items, &mut enriched_total);
             }
         }
     }
@@ -1722,13 +1916,24 @@ fn render_selected_app_bugs_txt(
     report: &AnalysisReport,
     opts: &ExportOptions,
 ) -> String {
+    let deadline = Instant::now() + Duration::from_millis(ENRICHMENT_BUDGET_MS);
     let proc_meta = load_process_export_meta(conn);
     let trace_name = opts.trace_name.as_deref().unwrap_or("trace.perfetto-trace");
     let base_ts = summary.map(|s| s.start_ts_ns).unwrap_or(0);
     let dur_s = summary.map(|s| s.duration_ms / 1000.0).unwrap_or(0.0);
 
-    let target = opts.target_upid.or(report.target_upid).filter(|&u| u > 0);
-    let target_meta = target.and_then(|u| proc_meta.get(&u));
+    let explicit_target = opts.target_upid.or(report.target_upid).filter(|&u| u > 0);
+    let (target_upid, auto_selected) = match explicit_target {
+        Some(u) => (u, false),
+        None => match resolve_auto_target_upid(conn, &proc_meta, report) {
+            Some(u) => (u, true),
+            None => {
+                // No Android app exists in this trace — delegate cleanly instead of returning empty text.
+                return render_all_apps_bugs_txt(conn, summary, report, opts);
+            }
+        },
+    };
+    let target_meta = proc_meta.get(&target_upid);
     let app_label = match target_meta {
         Some(m) => {
             if !m.pkg.is_empty() {
@@ -1737,25 +1942,24 @@ fn render_selected_app_bugs_txt(
                 m.disp.clone()
             }
         }
-        None => String::from("Selected App"),
+        None => format!("upid_{target_upid}"),
     };
 
     // Double-assert strict isolation: NEVER include upid=0, None, or another app.
-    let filtered: Vec<&crate::models::BugFinding> = match target {
-        Some(u) => report
-            .findings
-            .iter()
-            .filter(|f| f.upid == Some(u))
-            .collect(),
-        None => report.findings.iter().collect(),
-    };
+    let filtered: Vec<&crate::models::BugFinding> = report
+        .findings
+        .iter()
+        .filter(|f| f.upid == Some(target_upid))
+        .collect();
 
     let (crit, high, med, low) = severity_breakdown(&filtered);
     let app_score = if filtered.is_empty() {
         100
     } else {
-        target
-            .and_then(|u| report.app_health_scores.iter().find(|h| h.upid == u))
+        report
+            .app_health_scores
+            .iter()
+            .find(|h| h.upid == target_upid)
             .map(|h| h.health_score)
             .unwrap_or_else(|| {
                 crate::analyzer::bug_finder::compute_health_score(crit, high, med, low)
@@ -1766,28 +1970,39 @@ fn render_selected_app_bugs_txt(
     out.push_str("============================================================\n");
     out.push_str("PT BUG FINDER — SELECTED APP DEEP DIAGNOSTIC REPORT\n");
     out.push_str("============================================================\n");
-    if filtered.is_empty() && target.is_some() {
+    if auto_selected {
+        out.push_str(&format!(
+            "Target App: {app_label} (upid={target_upid}, auto-selected top active Android app)\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "Target App: {app_label} (upid={target_upid}, strictly isolated)\n"
+        ));
+    }
+    if filtered.is_empty() {
         out.push_str(&format!(
             "0 bugs detected for {app_label} (Health: 100/100)\n"
         ));
     }
     out.push_str("============================================================\n\n");
 
-    write_app_executive_profile(
+    let thread_meta = load_thread_meta_for_upid(conn, target_upid);
+    let app_track_ids = query_app_thread_track_ids(conn, target_upid);
+    let hotspot_map = write_app_executive_profile(
         &mut out,
         conn,
         target_meta,
-        target.unwrap_or(0),
+        target_upid,
         trace_name,
         dur_s,
         app_score,
         &filtered,
+        &app_track_ids,
+        deadline,
     );
 
     if filtered.is_empty() {
-        if let Some(u) = target {
-            write_same_app_error_logs(&mut out, conn, u, base_ts);
-        }
+        write_same_app_error_logs(&mut out, conn, target_upid, base_ts);
         return out;
     }
 
@@ -1795,50 +2010,24 @@ fn render_selected_app_bugs_txt(
 
     out.push_str("DEEP DETAILED FINDINGS\n");
     out.push_str("------------------------------------------------------------\n");
-    let scope_upid = target.unwrap_or(0);
+    let enrich_set = select_top_enriched_indices(&filtered, MAX_ENRICHED_FINDINGS);
     for (i, f) in filtered.iter().enumerate() {
-        write_deep_finding(&mut out, conn, i, f, scope_upid, base_ts);
+        write_deep_finding(
+            &mut out,
+            conn,
+            i,
+            f,
+            target_upid,
+            base_ts,
+            enrich_set.contains(&i),
+            deadline,
+            &thread_meta,
+            &app_track_ids,
+            &hotspot_map,
+        );
     }
 
-    if let Some(u) = target {
-        write_same_app_error_logs(&mut out, conn, u, base_ts);
-    } else {
-        let mut err_logs = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT ts, prio, tag, msg FROM android_logs
-             WHERE prio >= 5 ORDER BY ts ASC LIMIT 40",
-        ) {
-            if let Ok(mut rows) = stmt.query([]) {
-                while let Ok(Some(r)) = rows.next() {
-                    if let (Ok(ts), Ok(prio), Ok(tag), Ok(msg)) = (
-                        r.get::<_, i64>(0),
-                        r.get::<_, i32>(1),
-                        r.get::<_, String>(2),
-                        r.get::<_, String>(3),
-                    ) {
-                        err_logs.push((ts, prio, tag, msg));
-                    }
-                }
-            };
-        }
-        if !err_logs.is_empty() {
-            out.push_str("CORRELATED LOGCAT WARNINGS & ERRORS (prio >= 5)\n");
-            out.push_str("------------------------------------------------------------\n");
-            for (ts, prio, tag, msg) in err_logs {
-                let level = match prio {
-                    7 => "A",
-                    6 => "E",
-                    5 => "W",
-                    _ => "I",
-                };
-                out.push_str(&format!(
-                    "{} {level}/{tag}: {}\n",
-                    fmt_rel_time(ts, base_ts),
-                    msg.chars().take(240).collect::<String>()
-                ));
-            }
-        }
-    }
+    write_same_app_error_logs(&mut out, conn, target_upid, base_ts);
     out
 }
 
@@ -1905,4 +2094,193 @@ fn escape_html(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{open_export_readonly_at, TraceDatabase};
+    use crate::models::{BugFinding, RuntimeMemoryBudget, Severity};
+
+    fn build_two_app_test_db(tmp_dir: &Path) -> (std::path::PathBuf, TraceSummary, AnalysisReport) {
+        let budget = RuntimeMemoryBudget::detect();
+        let db = TraceDatabase::create_or_reset(tmp_dir, budget)
+            .expect("create synthetic test db");
+        let db_path = db.db_path.clone();
+
+        db.conn
+            .execute_batch(
+                "INSERT INTO process(upid, pid, ppid, uid, name, cmdline, package_name, is_android_app, is_debuggable) VALUES
+                    (1, 1001, 1, 10101, 'com.alpha.app', 'com.alpha.app', 'com.alpha.app', 1, 1),
+                    (2, 2002, 1, 10202, 'com.beta.app',  'com.beta.app',  'com.beta.app',  1, 0);
+                 INSERT INTO thread(utid, tid, upid, name, is_main_thread) VALUES
+                    (1, 1001, 1, 'main', 1),
+                    (2, 2002, 2, 'main', 1);
+                 INSERT INTO track(id, name, track_type, upid, utid, parent_id, unit) VALUES
+                    (10, 'main', 'thread', 1, 1, NULL, ''),
+                    (11, 'mem.rss', 'counter', 1, NULL, NULL, 'bytes'),
+                    (20, 'main', 'thread', 2, 2, NULL, ''),
+                    (21, 'mem.rss', 'counter', 2, NULL, NULL, 'bytes');
+                 INSERT INTO slice(id, track_id, ts, dur, depth, name, category, arg_set_id, parent_id, utid, upid, self_dur, is_incomplete) VALUES
+                    (100, 10, 1000000000, 120000000, 0, 'Choreographer#doFrame', 'gfx', NULL, NULL, 1, 1, 20000000, 0),
+                    (101, 10, 1010000000, 100000000, 1, 'AlphaHeavyInflate', 'view', 1, 100, 1, 1, 100000000, 0),
+                    (200, 20, 1000000000, 150000000, 0, 'BetaSecretWork', 'gfx', NULL, NULL, 2, 2, 150000000, 0);
+                 INSERT INTO args(arg_set_id, key, value_type, int_value, real_value, string_value) VALUES
+                    (1, 'layout', 'string', NULL, NULL, 'alpha_main.xml');
+                 INSERT INTO thread_state(ts, dur, utid, cpu, state, io_wait, blocked_function, waker_utid) VALUES
+                    (1010000000, 80000000, 1, 0, 'Running', 0, '', NULL),
+                    (1090000000, 20000000, 1, 0, 'R', 0, '', NULL);
+                 INSERT INTO counter(ts, track_id, value, arg_set_id) VALUES
+                    (1000000000, 11, 125829120.0, NULL),
+                    (1200000000, 11, 157286400.0, NULL),
+                    (1000000000, 21, 999999999.0, NULL);
+                 INSERT INTO frame_timeline(ts, dur, upid, pid, layer_name, display_frame_token, surface_frame_token, is_expected, is_display_frame, present_type, jank_type, jank_label, on_time_finish, gpu_composition, is_jank) VALUES
+                    (1000000000, 42000000, 1, 1001, 'com.alpha.app/MainActivity', 1, 1, 0, 0, 'LATE', 64, 'AppDeadlineMissed', 0, 0, 1),
+                    (1000000000, 55000000, 2, 2002, 'com.beta.app/SecretActivity', 2, 2, 0, 0, 'LATE', 64, 'BetaJankLeak', 0, 0, 1);
+                 INSERT INTO android_logs(ts, upid, utid, pid, tid, prio, tag, msg) VALUES
+                    (1020000000, 1, 1, 1001, 1001, 6, 'AlphaTag', 'Alpha frame deadline missed'),
+                    (1020000000, 2, 2, 2002, 2002, 6, 'BetaTag', 'BetaSecretCrashMessage');
+                 CREATE INDEX IF NOT EXISTS idx_slice_track_ts ON slice(track_id, ts, dur);
+                 CREATE INDEX IF NOT EXISTS idx_state_utid_ts ON thread_state(utid, ts);
+                 CREATE INDEX IF NOT EXISTS idx_counter_track_ts ON counter(track_id, ts);
+                 CREATE INDEX IF NOT EXISTS idx_frame_upid_ts ON frame_timeline(upid, ts);
+                 CREATE INDEX IF NOT EXISTS idx_args_set_id ON args(arg_set_id, key);
+                 PRAGMA locking_mode = NORMAL;
+                 PRAGMA journal_mode = WAL;",
+            )
+            .expect("populate synthetic db");
+        drop(db);
+
+        let summary = TraceSummary {
+            format: String::from("perfetto_pb"),
+            file_size_bytes: 1024,
+            start_ts_ns: 1_000_000_000,
+            end_ts_ns: 2_000_000_000,
+            duration_ms: 1000.0,
+            process_count: 2,
+            thread_count: 2,
+            track_count: 4,
+            slice_count: 3,
+            sched_count: 0,
+            counter_count: 3,
+            log_count: 2,
+            frame_count: 2,
+            binder_count: 0,
+            heap_object_count: 0,
+            callstack_sample_count: 0,
+            packets_lost: 0,
+        };
+
+        let report = AnalysisReport {
+            health_score: 64,
+            target_upid: None,
+            total_findings: 2,
+            critical_count: 0,
+            high_count: 2,
+            medium_count: 0,
+            low_count: 0,
+            findings: vec![
+                BugFinding {
+                    id: String::from("ALPHA-1"),
+                    severity: Severity::High,
+                    category: String::from("Main Thread Stall"),
+                    title: String::from("AlphaHeavyInflate blocked main thread"),
+                    ts_ns: 1_010_000_000,
+                    dur_ns: 100_000_000,
+                    thread_name: String::from("main"),
+                    tid: 1001,
+                    slice_id: Some(101),
+                    upid: Some(1),
+                    package_name: String::from("com.alpha.app"),
+                    evidence_summary: String::from("Inflated alpha_main.xml on UI thread"),
+                    root_cause: String::from("Deep synchronous XML inflation"),
+                    improvement_action: String::from("Flatten hierarchy or use Compose"),
+                },
+                BugFinding {
+                    id: String::from("BETA-1"),
+                    severity: Severity::High,
+                    category: String::from("Main Thread Stall"),
+                    title: String::from("BetaSecretWork stalled beta UI"),
+                    ts_ns: 1_000_000_000,
+                    dur_ns: 150_000_000,
+                    thread_name: String::from("main"),
+                    tid: 2002,
+                    slice_id: Some(200),
+                    upid: Some(2),
+                    package_name: String::from("com.beta.app"),
+                    evidence_summary: String::from("BetaSecretEvidence"),
+                    root_cause: String::from("BetaSecretCause"),
+                    improvement_action: String::from("BetaSecretFix"),
+                },
+            ],
+            top_improvements: Vec::new(),
+            app_health_scores: Vec::new(),
+        };
+
+        (db_path, summary, report)
+    }
+
+    #[test]
+    fn selected_app_export_strictly_isolates_app_a_under_200ms() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ptbf_export_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let (db_path, summary, report) = build_two_app_test_db(&tmp_dir);
+        let ro_conn = open_export_readonly_at(&db_path, summary.start_ts_ns, summary.end_ts_ns)
+            .expect("open readonly export conn");
+
+        let out_file = tmp_dir.join("alpha_export.txt");
+        let opts: ExportOptions = serde_json::from_str(
+            r#"{"format":"selected_app_bugs_txt","targetUpid":1,"traceName":"synthetic.pftrace"}"#,
+        )
+        .expect("parse camelCase export opts");
+
+        let started = Instant::now();
+        let res = export_to_path(
+            &ro_conn,
+            Some(&summary),
+            &report,
+            &opts,
+            out_file.to_str().unwrap_or(""),
+        )
+        .expect("export_to_path succeeds");
+        let elapsed = started.elapsed();
+
+        assert!(res.ok, "export result ok must be true");
+        assert!(res.bytes_written > 400, "expected > 400 bytes, got {}", res.bytes_written);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "expected < 200ms export, took {elapsed:?}"
+        );
+
+        let content = std::fs::read_to_string(&out_file).expect("read exported file");
+        assert!(content.contains("com.alpha.app"));
+        assert!(content.contains("APP EXECUTIVE PROFILE"));
+        assert!(content.contains("Call Chain:"));
+        assert!(content.contains("AlphaHeavyInflate"));
+
+        // Strict single-app isolation: ZERO strings belonging to App B.
+        assert!(!content.contains("com.beta.app"));
+        assert!(!content.contains("BetaSecretWork"));
+        assert!(!content.contains("BetaSecretCrashMessage"));
+        assert!(!content.contains("BetaJankLeak"));
+        assert!(!content.contains("BETA-1"));
+
+        // Auto-resolution test when targetUpid is omitted/null.
+        let auto_opts: ExportOptions =
+            serde_json::from_str(r#"{"format":"selected_app_bugs_txt"}"#)
+                .expect("parse export opts without targetUpid");
+        let auto_payload = generate_copy_payload(&ro_conn, Some(&summary), &report, &auto_opts)
+            .expect("auto-resolved copy payload succeeds");
+        assert!(auto_payload.len() > 400);
+        assert!(auto_payload.contains("auto-selected top active Android app"));
+
+        drop(ro_conn);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

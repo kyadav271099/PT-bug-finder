@@ -3,12 +3,15 @@ package com.perfetto.ptbugfinder.ui
 import android.app.Activity
 import android.app.Application
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.os.TransactionTooLargeException
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
@@ -331,13 +334,21 @@ data class MainUiState(
     val aiError: String? = null,
     val needsLocalNetworkPermission: Boolean = false,
     val statusMessage: String? = null,
-    val pendingSaveFormat: ExportFormatSpec? = null,
-    val pendingExportDataset: String = "bugs",
+    val isExporting: Boolean = false,
+    val pendingExportRequest: PendingExportRequest? = null,
     val perfHud: PerfHudUi = PerfHudUi(),
 ) {
     val selectedProcess: ProcessItem?
         get() = selectedUpid?.let { id -> processes.firstOrNull { it.upid == id } }
 }
+
+@Immutable
+data class PendingExportRequest(
+    val format: ExportFormatSpec,
+    val targetUpid: Long,
+    val filename: String,
+    val dataset: String = "bugs",
+)
 
 val BUILTIN_AI_PROVIDERS: List<AiProviderPreset> = listOf(
     AiProviderPreset(
@@ -455,6 +466,8 @@ class MainViewModel(
     private var viewportPumpJob: Job? = null
     private var bugScanJob: Job? = null
     private val aiBuffer = StringBuilder()
+    @Volatile
+    private var pendingExportBackup: PendingExportRequest? = null
 
     init {
         val pageBytes = if (NativeRendererBridge.isLoaded) {
@@ -565,8 +578,35 @@ class MainViewModel(
     fun setAiQuestion(q: String) = _state.update { it.copy(aiQuestion = q) }
     fun setModelSearchFilter(f: String) = _state.update { it.copy(modelSearchFilter = f) }
     fun clearLocalNetworkBanner() = _state.update { it.copy(needsLocalNetworkPermission = false) }
-    fun setPendingSaveFormat(spec: ExportFormatSpec?, dataset: String = "bugs") {
-        _state.update { it.copy(pendingSaveFormat = spec, pendingExportDataset = dataset) }
+    fun setPendingExportRequest(request: PendingExportRequest) {
+        Log.i(
+            UI_LOG_TAG,
+            "PendingExportRequest saved: format=${request.format.wireName} targetUpid=${request.targetUpid} file=${request.filename} dataset=${request.dataset}",
+        )
+        pendingExportBackup = request
+        _state.update { it.copy(pendingExportRequest = request) }
+    }
+
+    fun consumePendingExport(): PendingExportRequest {
+        val current = _state.value.pendingExportRequest ?: pendingExportBackup
+        pendingExportBackup = null
+        _state.update { it.copy(pendingExportRequest = null) }
+        if (current != null) {
+            return current
+        }
+        val fallbackUpid = _state.value.selectedUpid ?: -1L
+        val fallbackSpec = ExportFormatSpec.SELECTED_APP_BUGS_TXT
+        val fallback = PendingExportRequest(
+            format = fallbackSpec,
+            targetUpid = fallbackUpid,
+            filename = suggestedExportFileName(fallbackSpec),
+            dataset = "bugs",
+        )
+        Log.w(
+            UI_LOG_TAG,
+            "consumePendingExport() was null after SAF return; defaulting to ${fallback.format.wireName} targetUpid=${fallback.targetUpid}",
+        )
+        return fallback
     }
 
     fun setSearchFocused(focused: Boolean) {
@@ -713,10 +753,9 @@ class MainViewModel(
         if (pfd != null) {
             var detached = false
             val fdHandle = try {
-                val localPfd = pfd
-                pfd = null
-                val detachedFd = localPfd.detachFd()
+                val detachedFd = pfd.detachFd()
                 detached = true
+                pfd = null
                 NativeRustBridge.nativeOpenTraceFd(detachedFd, displayName)
             } catch (e: Exception) {
                 lastError = "Trace FD ingestion failed: ${e.message ?: e::class.java.simpleName}"
@@ -1744,25 +1783,116 @@ class MainViewModel(
         copyRawText("slice context", text)
     }
 
-    fun copyGeneratedPayload(format: ExportFormatSpec, dataset: String = "bugs") {
+    fun copyReport(
+        context: Context,
+        format: String = ExportFormatSpec.SELECTED_APP_BUGS_TXT.wireName,
+        targetUpid: Long? = _state.value.selectedUpid,
+        dataset: String = "bugs",
+    ) {
         val st = _state.value
-        if (st.traceHandle <= 0L || !NativeRustBridge.isLoaded) {
-            postStatus("Open a trace first")
+        val handle = st.traceHandle
+        val effectiveUpid = targetUpid?.takeIf { it > 0L } ?: -1L
+        Log.i(
+            UI_LOG_TAG,
+            "copyReport invoked: handle=$handle format=$format targetUpid=$effectiveUpid dataset=$dataset",
+        )
+        if (handle <= 0L || !NativeRustBridge.isLoaded) {
+            val msg = if (!NativeRustBridge.isLoaded) {
+                "Rust engine not loaded"
+            } else {
+                "Open a trace first"
+            }
+            Log.e(UI_LOG_TAG, "copyReport aborted: $msg (handle=$handle)")
+            postStatus(msg)
             return
         }
+        val spec = ExportFormatSpec.entries.firstOrNull { it.wireName == format }
+            ?: ExportFormatSpec.SELECTED_APP_BUGS_TXT
+        val opts = buildExportOptionsJson(
+            spec = spec,
+            dataset = dataset,
+            forClipboard = true,
+            targetUpidOverride = effectiveUpid,
+        )
+        _state.update { it.copy(isExporting = true) }
         viewModelScope.launch {
-            val opts = buildExportOptionsJson(format, dataset, forClipboard = true)
-            val payload = withContext(Dispatchers.IO) {
-                runCatching {
-                    NativeRustBridge.nativeGenerateCopyPayload(st.traceHandle, opts)
-                }.getOrDefault("")
+            try {
+                val raw = withContext(Dispatchers.IO) {
+                    try {
+                        NativeRustBridge.nativeGenerateCopyPayload(handle, opts)
+                    } catch (t: Throwable) {
+                        Log.e(UI_LOG_TAG, "nativeGenerateCopyPayload threw exception", t)
+                        null
+                    }
+                }
+                if (raw.isNullOrBlank()) {
+                    val errMsg = "Copy failed: native engine returned empty response"
+                    Log.e(UI_LOG_TAG, errMsg)
+                    postStatus(errMsg)
+                    return@launch
+                }
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                if (obj == null) {
+                    val errMsg = "Copy failed: invalid JSON response (${raw.take(120)})"
+                    Log.e(UI_LOG_TAG, errMsg)
+                    postStatus(errMsg)
+                    return@launch
+                }
+                val ok = obj.optBoolean("ok", false)
+                val text = obj.optString("text", "")
+                val bytes = obj.optLong("bytes", text.toByteArray(Charsets.UTF_8).size.toLong())
+                val findingCount = obj.optInt("findingCount", 0)
+                val truncated = obj.optBoolean("truncated", false)
+                val appLabel = obj.optString("appLabel", "").ifBlank {
+                    st.selectedProcess?.primaryLabel ?: "All Apps"
+                }
+                val err = obj.optString("error").takeIf { it.isNotBlank() && it != "null" }
+                Log.i(
+                    UI_LOG_TAG,
+                    "nativeGenerateCopyPayload -> ok=$ok bytes=$bytes findings=$findingCount truncated=$truncated app=$appLabel err=$err",
+                )
+                if (!ok || text.isBlank()) {
+                    val msg = err ?: "Generated report was empty for ${spec.label}"
+                    Log.e(UI_LOG_TAG, "copyReport failed: $msg")
+                    postStatus("Copy failed: $msg")
+                    return@launch
+                }
+                withContext(Dispatchers.Main) {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    if (cm == null) {
+                        Log.e(UI_LOG_TAG, "ClipboardManager unavailable")
+                        postStatus("Could not access clipboard")
+                        return@withContext
+                    }
+                    try {
+                        cm.setPrimaryClip(ClipData.newPlainText("PT Bug Finder Report", text))
+                        val truncSuffix = if (truncated) " · truncated" else ""
+                        postStatus("Copied ${formatBytes(bytes)} ($findingCount bugs — $appLabel$truncSuffix)")
+                    } catch (t: TransactionTooLargeException) {
+                        Log.e(UI_LOG_TAG, "Clipboard TransactionTooLargeException (${formatBytes(bytes)})", t)
+                        postStatus("Report too large for clipboard (${formatBytes(bytes)}) — use Save App Bugs (.txt)")
+                    } catch (t: Throwable) {
+                        Log.e(UI_LOG_TAG, "Clipboard setPrimaryClip failed", t)
+                        postStatus("Copy failed: ${t.message ?: t::class.java.simpleName}")
+                    }
+                }
+            } finally {
+                _state.update { it.copy(isExporting = false) }
             }
-            if (payload.isBlank()) {
-                postStatus("Export returned empty content for ${format.label}")
-                return@launch
-            }
-            copyRawText(format.label, payload)
         }
+    }
+
+    fun copyGeneratedPayload(
+        context: Context,
+        format: ExportFormatSpec,
+        dataset: String = "bugs",
+    ) {
+        copyReport(
+            context = context,
+            format = format.wireName,
+            targetUpid = if (format == ExportFormatSpec.ALL_APPS_BUGS_TXT) -1L else _state.value.selectedUpid,
+            dataset = dataset,
+        )
     }
 
     fun suggestedExportFileName(spec: ExportFormatSpec): String {
@@ -1782,10 +1912,17 @@ class MainViewModel(
     }
 
     fun exportToSafUri(uri: Uri) {
-        val st = _state.value
-        val spec = st.pendingSaveFormat ?: return
-        _state.update { it.copy(pendingSaveFormat = null) }
-        val opts = buildExportOptionsJson(spec, st.pendingExportDataset, forClipboard = false)
+        val req = consumePendingExport()
+        Log.i(
+            UI_LOG_TAG,
+            "exportToSafUri: uri=$uri format=${req.format.wireName} targetUpid=${req.targetUpid} dataset=${req.dataset}",
+        )
+        val opts = buildExportOptionsJson(
+            spec = req.format,
+            dataset = req.dataset,
+            forClipboard = false,
+            targetUpidOverride = req.targetUpid,
+        )
         exportToUri(contentResolver, cacheDir, uri, opts)
     }
 
@@ -1797,39 +1934,60 @@ class MainViewModel(
     ) {
         val handle = _state.value.traceHandle
         if (handle <= 0L || !NativeRustBridge.isLoaded) {
-            postStatus("Open a trace first")
+            val msg = if (!NativeRustBridge.isLoaded) "Rust engine not loaded" else "Open a trace first"
+            Log.e(UI_LOG_TAG, "exportToUri aborted: $msg (handle=$handle)")
+            postStatus(msg)
             return
         }
+        _state.update { it.copy(isExporting = true) }
         viewModelScope.launch {
-            val status = withContext(Dispatchers.IO) {
-                val tmpFile = File(cacheDir, "export_${System.nanoTime()}.tmp")
-                try {
-                    val resultJson = NativeRustBridge.nativeExportToPath(handle, optionsJson, tmpFile.absolutePath)
-                    val obj = runCatching { JSONObject(resultJson) }.getOrNull()
-                    val ok = obj?.optBoolean("ok") == true
-                    val bytesWritten = obj?.optLong("bytesWritten", 0L)?.takeIf { it > 0L } ?: tmpFile.length()
-                    val findingCount = obj?.optInt("findingCount", 0) ?: 0
-                    val errMsg = obj?.optString("error")?.takeIf { it.isNotBlank() && it != "null" }
-                    if (!ok || !tmpFile.exists() || tmpFile.length() == 0L) {
-                        return@withContext "Export failed: ${errMsg ?: "Generated file was empty"}"
-                    }
-                    // Copy via ContentResolver OutputStream WITHOUT detachFd() so Android SAF
-                    // DocumentsProvider receives the ParcelFileDescriptor peer close commit signal.
-                    val outStream = contentResolver.openOutputStream(uri, "wt")
-                        ?: contentResolver.openOutputStream(uri, "w")
-                        ?: throw IOException("Storage provider refused write stream for $uri")
-                    outStream.use { out ->
-                        tmpFile.inputStream().buffered(65536).use { input ->
-                            input.copyTo(out, 65536)
+            val status = try {
+                withContext(Dispatchers.IO) {
+                    val tmpFile = File(cacheDir, "export_${System.nanoTime()}.tmp")
+                    try {
+                        val resultJson = NativeRustBridge.nativeExportToPath(handle, optionsJson, tmpFile.absolutePath)
+                        Log.i(UI_LOG_TAG, "nativeExportToPath -> $resultJson, tmpLen=${tmpFile.length()}")
+                        val obj = runCatching { JSONObject(resultJson) }.getOrNull()
+                        val ok = obj?.optBoolean("ok", false) == true
+                        val findingCount = obj?.optInt("findingCount", 0) ?: 0
+                        val errMsg = obj?.optString("error")?.takeIf { it.isNotBlank() && it != "null" }
+                        if (!ok || !tmpFile.exists() || tmpFile.length() <= 0L) {
+                            val detail = errMsg ?: "Generated file was empty (tmpLen=${tmpFile.length()})"
+                            Log.e(UI_LOG_TAG, "Export validation failed: $detail raw=$resultJson")
+                            return@withContext "Export failed: $detail"
                         }
-                        out.flush()
+                        // Copy via ContentResolver OutputStream WITHOUT detachFd() so Android SAF
+                        // DocumentsProvider receives the ParcelFileDescriptor peer close commit signal.
+                        val outStream = contentResolver.openOutputStream(uri, "wt")
+                            ?: contentResolver.openOutputStream(uri, "w")
+                            ?: throw IOException("Storage provider refused write stream for $uri")
+                        val copiedBytes = outStream.use { out ->
+                            val copied = tmpFile.inputStream().buffered(65536).use { input ->
+                                input.copyTo(out, 65536)
+                            }
+                            out.flush()
+                            copied
+                        }
+                        if (copiedBytes <= 0L) {
+                            val msg = "Export failed: copied 0 bytes to storage provider"
+                            Log.e(UI_LOG_TAG, msg)
+                            return@withContext msg
+                        }
+                        Log.i(
+                            UI_LOG_TAG,
+                            "SAF export committed OK: uri=$uri copiedBytes=$copiedBytes findings=$findingCount",
+                        )
+                        "Saved ${formatBytes(copiedBytes)} ($findingCount bugs)"
+                    } catch (e: Exception) {
+                        val msg = e.message ?: e::class.java.simpleName
+                        Log.e(UI_LOG_TAG, "exportToUri failed for $uri: $msg", e)
+                        "Export failed: $msg"
+                    } finally {
+                        runCatching { tmpFile.delete() }
                     }
-                    "Saved ${formatBytes(bytesWritten)} ($findingCount bugs)"
-                } catch (e: Exception) {
-                    "Export failed: ${e.message ?: e::class.java.simpleName}"
-                } finally {
-                    runCatching { tmpFile.delete() }
                 }
+            } finally {
+                _state.update { it.copy(isExporting = false) }
             }
             postStatus(status)
         }
@@ -1837,29 +1995,50 @@ class MainViewModel(
 
     fun shareExport(context: Context, format: ExportFormatSpec, dataset: String = "bugs") {
         val st = _state.value
-        if (st.traceHandle <= 0L || !NativeRustBridge.isLoaded) {
+        val handle = st.traceHandle
+        if (handle <= 0L || !NativeRustBridge.isLoaded) {
             postStatus("Open a trace first")
             return
         }
+        val effectiveUpid = if (format == ExportFormatSpec.ALL_APPS_BUGS_TXT) {
+            -1L
+        } else {
+            st.selectedUpid ?: -1L
+        }
+        Log.i(
+            UI_LOG_TAG,
+            "shareExport invoked: handle=$handle format=${format.wireName} targetUpid=$effectiveUpid",
+        )
+        _state.update { it.copy(isExporting = true) }
         viewModelScope.launch {
-            val file = withContext(Dispatchers.IO) {
-                val dir = File(cacheDir, "exports").apply { mkdirs() }
-                val cleanName = suggestedExportFileName(format)
-                    .replace(Regex("[^A-Za-z0-9._-]"), "_")
-                    .trim('_')
-                    .ifEmpty { "pt_bug_finder_report.${format.fileExt}" }
-                val target = File(dir, cleanName)
-                val opts = buildExportOptionsJson(format, dataset, forClipboard = false)
-                val raw = runCatching {
-                    NativeRustBridge.nativeExportToPath(st.traceHandle, opts, target.absolutePath)
-                }.getOrNull() ?: return@withContext null
-                val ok = runCatching { JSONObject(raw).optBoolean("ok") }.getOrDefault(false)
-                if (ok && target.exists() && target.length() > 0L) {
-                    target
-                } else {
-                    runCatching { target.delete() }
-                    null
+            val file = try {
+                withContext(Dispatchers.IO) {
+                    val dir = File(cacheDir, "exports").apply { mkdirs() }
+                    val cleanName = suggestedExportFileName(format)
+                        .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                        .trim('_')
+                        .ifEmpty { "pt_bug_finder_report.${format.fileExt}" }
+                    val target = File(dir, cleanName)
+                    val opts = buildExportOptionsJson(
+                        spec = format,
+                        dataset = dataset,
+                        forClipboard = false,
+                        targetUpidOverride = effectiveUpid,
+                    )
+                    val raw = runCatching {
+                        NativeRustBridge.nativeExportToPath(handle, opts, target.absolutePath)
+                    }.getOrNull()
+                    Log.i(UI_LOG_TAG, "shareExport nativeExportToPath -> $raw, fileLen=${target.length()}")
+                    val ok = raw != null && runCatching { JSONObject(raw).optBoolean("ok", false) }.getOrDefault(false)
+                    if (ok && target.exists() && target.length() > 0L) {
+                        target
+                    } else {
+                        runCatching { target.delete() }
+                        null
+                    }
                 }
+            } finally {
+                _state.update { it.copy(isExporting = false) }
             } ?: run {
                 postStatus("Failed to prepare share file")
                 return@launch
@@ -1888,8 +2067,10 @@ class MainViewModel(
         spec: ExportFormatSpec,
         dataset: String,
         forClipboard: Boolean = false,
+        targetUpidOverride: Long? = null,
     ): String {
         val st = _state.value
+        val effectiveUpid = targetUpidOverride ?: st.selectedUpid ?: -1L
         return JSONObject()
             .put("format", spec.wireName)
             .put("dataset", dataset)
@@ -1899,14 +2080,15 @@ class MainViewModel(
                 st.summary?.displayName?.takeIf { it.isNotBlank() }?.let { put("traceName", it) }
                 when (spec) {
                     ExportFormatSpec.ALL_APPS_BUGS_TXT -> {
-                        // Omit targetUpid so Rust exports findings across every Android app.
                         put("includeSystem", false)
                     }
                     ExportFormatSpec.SELECTED_APP_BUGS_TXT -> {
-                        st.selectedUpid?.let { put("targetUpid", it) }
+                        put("targetUpid", effectiveUpid)
                     }
                     else -> {
-                        st.selectedUpid?.let { put("targetUpid", it) }
+                        if (effectiveUpid > 0L) {
+                            put("targetUpid", effectiveUpid)
+                        }
                     }
                 }
                 if (dataset == "sql") put("sql", st.sqlText)
@@ -2075,6 +2257,8 @@ class MainViewModel(
     }
 
     companion object {
+        private const val UI_LOG_TAG = "PTBugFinderUI"
+
         /**
          * Supplies non-UI Application dependencies (cacheDir, ContentResolver, packageName,
          * single-key SecureKeyStore, and runtime permission check) without retaining an Application

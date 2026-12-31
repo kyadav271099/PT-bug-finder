@@ -1,5 +1,6 @@
 package com.perfetto.ptbugfinder.ui.screens
 
+import android.util.Log
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -184,15 +185,21 @@ fun BugFinderScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Button(
-                        onClick = onCopySelectedAppTxt,
-                        enabled = hasTrace,
+                        onClick = {
+                            Log.i(
+                                "PTBugFinderUI",
+                                "Copy App Bugs clicked: handle=${state.traceHandle} targetUpid=${state.selectedUpid ?: -1L}",
+                            )
+                            onCopySelectedAppTxt()
+                        },
+                        enabled = hasTrace && !state.isExporting,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .testTag("copy_selected_app_txt_button"),
                     ) {
                         Text(
-                            text = "Copy App Bugs (AI Detailed .txt)",
+                            text = if (state.isExporting) "Exporting…" else "Copy App Bugs (AI Detailed .txt)",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -202,8 +209,14 @@ fun BugFinderScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         FilledTonalButton(
-                            onClick = onExportSelectedAppTxt,
-                            enabled = hasTrace,
+                            onClick = {
+                                Log.i(
+                                    "PTBugFinderUI",
+                                    "Save App Bugs clicked: handle=${state.traceHandle} targetUpid=${state.selectedUpid ?: -1L}",
+                                )
+                                onExportSelectedAppTxt()
+                            },
+                            enabled = hasTrace && !state.isExporting,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
@@ -212,8 +225,14 @@ fun BugFinderScreen(
                             Text("Save App Bugs (.txt)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         OutlinedButton(
-                            onClick = onShareBugsTxt,
-                            enabled = hasTrace,
+                            onClick = {
+                                Log.i(
+                                    "PTBugFinderUI",
+                                    "Share Bugs clicked: handle=${state.traceHandle} targetUpid=${state.selectedUpid ?: -1L}",
+                                )
+                                onShareBugsTxt()
+                            },
+                            enabled = hasTrace && !state.isExporting,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
@@ -225,8 +244,14 @@ fun BugFinderScreen(
                         }
                     }
                     OutlinedButton(
-                        onClick = onExportAllAppsTxt,
-                        enabled = hasTrace,
+                        onClick = {
+                            Log.i(
+                                "PTBugFinderUI",
+                                "Export All Apps clicked: handle=${state.traceHandle}",
+                            )
+                            onExportAllAppsTxt()
+                        },
+                        enabled = hasTrace && !state.isExporting,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)

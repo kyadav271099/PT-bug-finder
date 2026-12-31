@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.TransactionTooLargeException
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -57,6 +58,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -87,6 +89,7 @@ import com.perfetto.ptbugfinder.ui.AppTab
 import com.perfetto.ptbugfinder.ui.ExportFormatSpec
 import com.perfetto.ptbugfinder.ui.MainUiState
 import com.perfetto.ptbugfinder.ui.MainViewModel
+import com.perfetto.ptbugfinder.ui.PendingExportRequest
 import com.perfetto.ptbugfinder.ui.SearchHitUi
 import com.perfetto.ptbugfinder.ui.components.CopyExportBottomSheet
 import com.perfetto.ptbugfinder.ui.screens.AiAssistantScreen
@@ -233,10 +236,32 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
         { openDocLauncher.launch(arrayOf("*/*")) }
     }
 
-    val triggerSave: (ExportFormatSpec, String) -> Unit = remember(createDocLauncher, createTxtDocLauncher, viewModel) {
+    val triggerSave: (ExportFormatSpec, String) -> Unit = remember(
+        createDocLauncher,
+        createTxtDocLauncher,
+        viewModel,
+        state.selectedUpid,
+        state.traceHandle,
+    ) {
         { spec, dataset ->
-            viewModel.setPendingSaveFormat(spec, dataset)
+            val targetUpid = if (spec == ExportFormatSpec.ALL_APPS_BUGS_TXT) {
+                -1L
+            } else {
+                state.selectedUpid ?: -1L
+            }
             val filename = viewModel.suggestedExportFileName(spec)
+            Log.i(
+                "PTBugFinderUI",
+                "Save Export clicked: handle=${state.traceHandle} format=${spec.wireName} targetUpid=$targetUpid file=$filename",
+            )
+            viewModel.setPendingExportRequest(
+                PendingExportRequest(
+                    format = spec,
+                    targetUpid = targetUpid,
+                    filename = filename,
+                    dataset = dataset,
+                ),
+            )
             if (spec.mimeType == "text/plain") {
                 createTxtDocLauncher.launch(filename)
             } else {
@@ -275,7 +300,14 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
             SnackbarHost(
                 hostState = snackbarHost,
                 modifier = if (isExpanded) Modifier.navigationBarsPadding() else Modifier,
-            )
+            ) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    actionColor = MaterialTheme.colorScheme.primary,
+                )
+            }
         },
         topBar = {
             WorkspaceOmnibox(
@@ -419,7 +451,13 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                                 state = state,
                                 onRescan = viewModel::runBugScan,
                                 onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
-                                onCopySelectedAppTxt = { viewModel.copyGeneratedPayload(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
+                                onCopySelectedAppTxt = {
+                                    viewModel.copyReport(
+                                        context = uiContext,
+                                        format = ExportFormatSpec.SELECTED_APP_BUGS_TXT.wireName,
+                                        targetUpid = state.selectedUpid,
+                                    )
+                                },
                                 onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
                                 onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
                                 onShareBugsTxt = {
@@ -449,7 +487,13 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                         state = state,
                         onRescan = viewModel::runBugScan,
                         onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
-                        onCopySelectedAppTxt = { viewModel.copyGeneratedPayload(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
+                        onCopySelectedAppTxt = {
+                            viewModel.copyReport(
+                                context = uiContext,
+                                format = ExportFormatSpec.SELECTED_APP_BUGS_TXT.wireName,
+                                targetUpid = state.selectedUpid,
+                            )
+                        },
                         onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
                         onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
                         onShareBugsTxt = {
@@ -482,7 +526,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                         onPivotGroupChange = viewModel::setPivotGroupBy,
                         onPivotSortChange = viewModel::setPivotSortBy,
                         onRunPivot = viewModel::runPivot,
-                        onCopyCsv = { ds -> viewModel.copyGeneratedPayload(ExportFormatSpec.CSV, ds) },
+                        onCopyCsv = { ds -> viewModel.copyGeneratedPayload(uiContext, ExportFormatSpec.CSV, ds) },
                         onExport = triggerSave,
                         modifier = Modifier.weight(1f),
                     )
@@ -544,7 +588,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                 onCycleClock = viewModel::cycleTimeDisplayMode,
                 onPinMainThreads = viewModel::togglePinMainThreads,
                 onOpenSql = { viewModel.selectTab(AppTab.SQL_PIVOT) },
-                onCopyAiPrompt = { viewModel.copyGeneratedPayload(ExportFormatSpec.AI_PROMPT) },
+                onCopyAiPrompt = { viewModel.copyGeneratedPayload(uiContext, ExportFormatSpec.AI_PROMPT) },
             )
         }
 
@@ -565,8 +609,17 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
             CopyExportBottomSheet(
                 selectedAppLabel = state.selectedProcess?.primaryLabel,
                 hasSelectedApp = state.selectedUpid != null,
+                traceHandle = state.traceHandle,
+                selectedUpid = state.selectedUpid,
+                isExporting = state.isExporting,
                 onDismiss = { viewModel.setShowCopyExportSheet(false) },
-                onCopy = { spec -> viewModel.copyGeneratedPayload(spec) },
+                onCopy = { spec ->
+                    viewModel.copyReport(
+                        context = uiContext,
+                        format = spec.wireName,
+                        targetUpid = if (spec == ExportFormatSpec.ALL_APPS_BUGS_TXT) -1L else state.selectedUpid,
+                    )
+                },
                 onSaveToDevice = { spec -> triggerSave(spec, "bugs") },
                 onShare = { ctx, spec -> viewModel.shareExport(ctx, spec) },
             )

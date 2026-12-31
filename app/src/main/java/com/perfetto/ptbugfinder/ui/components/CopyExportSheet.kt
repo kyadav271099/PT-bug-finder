@@ -1,6 +1,7 @@
 package com.perfetto.ptbugfinder.ui.components
 
 import android.content.Context
+import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -60,6 +61,9 @@ import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
 fun CopyExportBottomSheet(
     selectedAppLabel: String? = null,
     hasSelectedApp: Boolean = false,
+    traceHandle: Long = -1L,
+    selectedUpid: Long? = null,
+    isExporting: Boolean = false,
     onDismiss: () -> Unit,
     onCopy: (ExportFormatSpec) -> Unit,
     onSaveToDevice: (ExportFormatSpec) -> Unit,
@@ -178,6 +182,10 @@ fun CopyExportBottomSheet(
                         }
                         Button(
                             onClick = {
+                                Log.i(
+                                    "PTBugFinderUI",
+                                    "Copy App Bugs clicked: handle=$traceHandle targetUpid=${selectedUpid ?: -1L}",
+                                )
                                 onCopy(ExportFormatSpec.SELECTED_APP_BUGS_TXT)
                                 onDismiss()
                             },
@@ -187,7 +195,7 @@ fun CopyExportBottomSheet(
                                 .testTag("sheet_copy_selected_app_txt_button"),
                         ) {
                             Text(
-                                text = "Copy App Bugs (AI Detailed .txt)",
+                                text = if (isExporting) "Exporting…" else "Copy App Bugs (AI Detailed .txt)",
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -198,6 +206,10 @@ fun CopyExportBottomSheet(
                         ) {
                             FilledTonalButton(
                                 onClick = {
+                                    Log.i(
+                                        "PTBugFinderUI",
+                                        "Save App Bugs clicked: handle=$traceHandle targetUpid=${selectedUpid ?: -1L}",
+                                    )
                                     onSaveToDevice(ExportFormatSpec.SELECTED_APP_BUGS_TXT)
                                     onDismiss()
                                 },
@@ -210,10 +222,16 @@ fun CopyExportBottomSheet(
                             }
                             OutlinedButton(
                                 onClick = {
-                                    onShare(
-                                        context,
-                                        if (hasSelectedApp) ExportFormatSpec.SELECTED_APP_BUGS_TXT else ExportFormatSpec.ALL_APPS_BUGS_TXT,
+                                    val spec = if (hasSelectedApp) {
+                                        ExportFormatSpec.SELECTED_APP_BUGS_TXT
+                                    } else {
+                                        ExportFormatSpec.ALL_APPS_BUGS_TXT
+                                    }
+                                    Log.i(
+                                        "PTBugFinderUI",
+                                        "Share Bugs clicked: handle=$traceHandle format=${spec.wireName} targetUpid=${selectedUpid ?: -1L}",
                                     )
+                                    onShare(context, spec)
                                     onDismiss()
                                 },
                                 modifier = Modifier
@@ -228,6 +246,10 @@ fun CopyExportBottomSheet(
                         }
                         OutlinedButton(
                             onClick = {
+                                Log.i(
+                                    "PTBugFinderUI",
+                                    "Export All Apps clicked: handle=$traceHandle",
+                                )
                                 onSaveToDevice(ExportFormatSpec.ALL_APPS_BUGS_TXT)
                                 onDismiss()
                             },

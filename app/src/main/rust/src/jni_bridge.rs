@@ -19,7 +19,7 @@ use serde::Deserialize;
 
 use crate::ai::{cancel_job, fetch_models_blocking, spawn_ai_analysis, AiAnalysisRequest, StreamSink};
 use crate::analyzer::bug_finder::analyze_trace;
-use crate::db::{list_processes_rich, open_readonly_at, TraceDatabase};
+use crate::db::{list_processes_rich, open_export_readonly_at, open_readonly_at, TraceDatabase};
 use crate::export::{
     export_to_fd, export_to_path, generate_copy_payload, truncate_for_clipboard, ExportFormat,
     ExportOptions, ExportResult, CLIPBOARD_MAX_BYTES,
@@ -537,36 +537,46 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     level: jint,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        let started = std::time::Instant::now();
         init_logger();
+        let tier = if level >= 40 {
+            "background"
+        } else {
+            "ui_hidden_light"
+        };
         if level >= 40 {
             clear_track_order_cache();
-            crate::models::release_allocator_memory();
         }
-        if let Ok(map) = handle_map().lock() {
-            let mut db_count = 0usize;
-            for handle in map.values() {
-                // Never drop active session metadata or track caches on TRIM_MEMORY_UI_HIDDEN (20).
-                if let Ok(m) = handle.meta.lock() {
-                    if let Some(ref db) = m.db {
-                        if level >= 40 {
-                            db.trim_background_caches();
-                        } else {
-                            db.shrink_memory();
-                        }
-                        db_count += 1;
-                    }
-                }
-            }
-            let tier = if level >= 40 {
-                "background"
-            } else {
-                "ui_hidden_light"
-            };
+        // Strictly non-blocking: NEVER call Mutex::lock() on Android's main thread.
+        let Ok(map) = handle_map().try_lock() else {
             log::info!(
-                "onTrimMemory({level}, tier={tier}): trimmed {db_count}/{} open trace DB caches",
-                map.len()
+                "onTrimMemory({level}, tier={tier}): skipped_busy=registry_locked ms={}",
+                started.elapsed().as_millis()
             );
+            return;
+        };
+        let total = map.len();
+        let mut db_count = 0usize;
+        let mut skipped_busy = 0usize;
+        for handle in map.values() {
+            // Never drop active session metadata or track caches on TRIM_MEMORY_UI_HIDDEN (20).
+            let Ok(m) = handle.meta.try_lock() else {
+                skipped_busy += 1;
+                continue;
+            };
+            if let Some(ref db) = m.db {
+                if level >= 40 {
+                    db.trim_background_caches();
+                } else {
+                    db.shrink_memory();
+                }
+                db_count += 1;
+            }
         }
+        log::info!(
+            "onTrimMemory({level}, tier={tier}): trimmed={db_count} skipped_busy={skipped_busy} total={total} ms={}",
+            started.elapsed().as_millis()
+        );
     }));
 }
 
@@ -1298,23 +1308,106 @@ fn prepare_export_context(
     handle: &TraceHandle,
     raw_opts: &str,
 ) -> Result<(ExportOptions, Option<TraceSummary>, AnalysisReport, rusqlite::Connection), (String, String)> {
-    let mut opts: ExportOptions =
-        serde_json::from_str(raw_opts).map_err(|e| (String::from("unknown"), e.to_string()))?;
+    let mut opts: ExportOptions = serde_json::from_str(raw_opts).map_err(|e| {
+        let msg = format!("Invalid export options JSON: {e}");
+        log::error!("Export/Copy options parse error: {msg} raw={raw_opts}");
+        (String::from("unknown"), msg)
+    })?;
     let fmt = opts.format.wire_name().to_string();
     if opts.trace_name.is_none() {
         opts.trace_name = Some(handle.display_name.clone());
     }
     let (summary, report_opt) = {
-        let m = handle
-            .meta
-            .lock()
-            .map_err(|_| (fmt.clone(), String::from("Meta lock poisoned")))?;
+        let m = handle.meta.lock().map_err(|_| {
+            let msg = String::from("Meta lock poisoned");
+            log::error!("Export/Copy error: {msg}");
+            (fmt.clone(), msg)
+        })?;
         (m.summary.clone(), m.last_report.clone())
     };
-    let report = resolve_export_report(handle, report_opt, &opts).map_err(|e| (fmt.clone(), e))?;
-    let conn = open_readonly_at(&handle.db_path, handle.budget, 0, 0)
-        .map_err(|e| (fmt.clone(), e.to_string()))?;
+    let (s0, s1) = summary
+        .as_ref()
+        .map(|s| (s.start_ts_ns, s.end_ts_ns))
+        .unwrap_or((0, 0));
+    let report = resolve_export_report(handle, report_opt, &opts).map_err(|e| {
+        log::error!("Export/Copy report resolution failed (format={fmt}): {e}");
+        (fmt.clone(), e)
+    })?;
+    let conn = open_export_readonly_at(&handle.db_path, s0, s1).map_err(|e| {
+        let msg = format!("Failed to open read-only DB for export: {e}");
+        log::error!("Export/Copy DB open failed (format={fmt}, path={}): {msg}", handle.db_path.display());
+        (fmt.clone(), msg)
+    })?;
     Ok((opts, summary, report, conn))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CopyPayloadResult {
+    ok: bool,
+    text: String,
+    bytes: usize,
+    finding_count: usize,
+    truncated: bool,
+    app_label: String,
+    error: Option<String>,
+}
+
+fn copy_error_json(msg: impl Into<String>) -> String {
+    let res = CopyPayloadResult {
+        ok: false,
+        text: String::new(),
+        bytes: 0,
+        finding_count: 0,
+        truncated: false,
+        app_label: String::new(),
+        error: Some(msg.into()),
+    };
+    serde_json::to_string(&res).unwrap_or_else(|_| {
+        String::from(r#"{"ok":false,"text":"","bytes":0,"findingCount":0,"truncated":false,"appLabel":"","error":"Copy serialization failed"}"#)
+    })
+}
+
+fn resolve_copy_app_label(
+    conn: &rusqlite::Connection,
+    report: &AnalysisReport,
+    opts: &ExportOptions,
+) -> String {
+    let target = opts.target_upid.or(report.target_upid).filter(|&u| u > 0);
+    if let Some(upid) = target {
+        let from_db = conn.query_row(
+            "SELECT COALESCE(NULLIF(package_name, ''), NULLIF(name, ''), '') FROM process WHERE upid = ?1 LIMIT 1",
+            rusqlite::params![upid],
+            |r| r.get::<_, String>(0),
+        );
+        if let Ok(lbl) = from_db {
+            if !lbl.is_empty() {
+                return lbl;
+            }
+        }
+        if let Some(h) = report.app_health_scores.iter().find(|h| h.upid == upid) {
+            if !h.package_name.is_empty() {
+                return h.package_name.clone();
+            }
+            if !h.display_name.is_empty() {
+                return h.display_name.clone();
+            }
+        }
+        return format!("upid_{upid}");
+    }
+    if matches!(opts.format, ExportFormat::SelectedAppBugsTxt) {
+        if let Ok(lbl) = conn.query_row(
+            "SELECT COALESCE(NULLIF(package_name, ''), NULLIF(name, ''), 'top-app')
+             FROM process WHERE is_android_app = 1 AND upid > 0 ORDER BY upid ASC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            if !lbl.is_empty() {
+                return lbl;
+            }
+        }
+    }
+    String::from("All Apps")
 }
 
 #[no_mangle]
@@ -1324,17 +1417,89 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     handle_id: jlong,
     options_json: JString,
 ) -> jstring {
-    let out = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
-        let handle = get_handle(handle_id)?;
-        let raw = get_str(&mut env, &options_json)?;
-        let (opts, summary, report, conn) =
-            prepare_export_context(&handle, &raw).map_err(|(_, msg)| msg)?;
-        let payload = generate_copy_payload(&conn, summary.as_ref(), &report, &opts)
-            .map_err(|e| e.to_string())?;
-        Ok(truncate_for_clipboard(payload, CLIPBOARD_MAX_BYTES))
+    let out = catch_unwind(AssertUnwindSafe(|| -> String {
+        let started = std::time::Instant::now();
+        init_logger();
+        let raw = match get_str(&mut env, &options_json) {
+            Ok(s) => s,
+            Err(e) => {
+                log::info!("Export/Copy entry: fn=nativeGenerateCopyPayload handle={handle_id} opts=<invalid>");
+                log::error!("Export/Copy error: fn=nativeGenerateCopyPayload handle={handle_id} err={e}");
+                return copy_error_json(e);
+            }
+        };
+        log::info!(
+            "Export/Copy entry: fn=nativeGenerateCopyPayload handle={handle_id} opts={raw}"
+        );
+        let handle = match get_handle(handle_id) {
+            Ok(h) => h,
+            Err(e) => {
+                log::error!("Export/Copy error: fn=nativeGenerateCopyPayload handle={handle_id} err={e}");
+                return copy_error_json(e);
+            }
+        };
+        let (opts, summary, report, conn) = match prepare_export_context(&handle, &raw) {
+            Ok(ctx) => ctx,
+            Err((fmt, msg)) => {
+                log::error!(
+                    "Export/Copy error: fn=nativeGenerateCopyPayload handle={handle_id} format={fmt} err={msg}"
+                );
+                return copy_error_json(format!("{fmt}: {msg}"));
+            }
+        };
+        let fmt = opts.format.wire_name().to_string();
+        let target_upid = opts.target_upid.filter(|&u| u > 0);
+        let finding_count = match (opts.format.clone(), target_upid) {
+            (ExportFormat::SelectedAppBugsTxt, Some(u)) => {
+                report.findings.iter().filter(|f| f.upid == Some(u)).count()
+            }
+            _ => report.total_findings,
+        };
+        let app_label = resolve_copy_app_label(&conn, &report, &opts);
+        match generate_copy_payload(&conn, summary.as_ref(), &report, &opts) {
+            Ok(payload) => {
+                let raw_len = payload.len();
+                let capped = truncate_for_clipboard(payload, CLIPBOARD_MAX_BYTES);
+                let truncated = raw_len > CLIPBOARD_MAX_BYTES;
+                if capped.is_empty() {
+                    let msg = format!("Generated empty copy payload for {fmt}");
+                    log::error!("Export/Copy error: fn=nativeGenerateCopyPayload handle={handle_id} err={msg}");
+                    return copy_error_json(msg);
+                }
+                let bytes = capped.len();
+                log::info!(
+                    "Copy OK: format={fmt} target_upid={target_upid:?} app={app_label} bytes={bytes} raw_bytes={raw_len} findings={finding_count} truncated={truncated} ms={}",
+                    started.elapsed().as_millis()
+                );
+                let res = CopyPayloadResult {
+                    ok: true,
+                    text: capped,
+                    bytes,
+                    finding_count,
+                    truncated,
+                    app_label,
+                    error: None,
+                };
+                serde_json::to_string(&res).unwrap_or_else(|e| {
+                    let msg = e.to_string();
+                    log::error!("Export/Copy error: fn=nativeGenerateCopyPayload serialize err={msg}");
+                    copy_error_json(msg)
+                })
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                log::error!(
+                    "Export/Copy error: fn=nativeGenerateCopyPayload handle={handle_id} format={fmt} err={msg}"
+                );
+                copy_error_json(format!("{fmt}: {msg}"))
+            }
+        }
     }))
-    .unwrap_or_else(|_| Err("Panic in nativeGenerateCopyPayload".into()));
-    to_jstring(&mut env, out)
+    .unwrap_or_else(|_| {
+        log::error!("Export/Copy error: fn=nativeGenerateCopyPayload handle={handle_id} err=panic");
+        copy_error_json("Panic in nativeGenerateCopyPayload")
+    });
+    to_jstring(&mut env, Ok(out))
 }
 
 #[no_mangle]
@@ -1346,30 +1511,59 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     dest_path: JString,
 ) -> jstring {
     let payload = catch_unwind(AssertUnwindSafe(|| -> String {
-        let handle = match get_handle(handle_id) {
-            Ok(h) => h,
-            Err(e) => return export_error_json("unknown", e),
-        };
+        init_logger();
         let raw = match get_str(&mut env, &options_json) {
             Ok(s) => s,
-            Err(e) => return export_error_json("unknown", e),
+            Err(e) => {
+                log::info!("Export/Copy entry: fn=nativeExportToPath handle={handle_id} opts=<invalid>");
+                log::error!("Export/Copy error: fn=nativeExportToPath handle={handle_id} err={e}");
+                return export_error_json("unknown", e);
+            }
+        };
+        log::info!("Export/Copy entry: fn=nativeExportToPath handle={handle_id} opts={raw}");
+        let handle = match get_handle(handle_id) {
+            Ok(h) => h,
+            Err(e) => {
+                log::error!("Export/Copy error: fn=nativeExportToPath handle={handle_id} err={e}");
+                return export_error_json("unknown", e);
+            }
         };
         let path = match get_str(&mut env, &dest_path) {
             Ok(s) => s,
-            Err(e) => return export_error_json("unknown", e),
+            Err(e) => {
+                log::error!("Export/Copy error: fn=nativeExportToPath handle={handle_id} err={e}");
+                return export_error_json("unknown", e);
+            }
         };
         let (opts, summary, report, conn) = match prepare_export_context(&handle, &raw) {
             Ok(ctx) => ctx,
-            Err((fmt, msg)) => return export_error_json(&fmt, msg),
+            Err((fmt, msg)) => {
+                log::error!(
+                    "Export/Copy error: fn=nativeExportToPath handle={handle_id} format={fmt} err={msg}"
+                );
+                return export_error_json(&fmt, msg);
+            }
         };
         let fmt = opts.format.wire_name().to_string();
         match export_to_path(&conn, summary.as_ref(), &report, &opts, &path) {
-            Ok(res) => serde_json::to_string(&res)
-                .unwrap_or_else(|e| export_error_json(&fmt, e.to_string())),
-            Err(e) => export_error_json(&fmt, e.to_string()),
+            Ok(res) => serde_json::to_string(&res).unwrap_or_else(|e| {
+                let msg = e.to_string();
+                log::error!("Export/Copy error: fn=nativeExportToPath serialize err={msg}");
+                export_error_json(&fmt, msg)
+            }),
+            Err(e) => {
+                let msg = e.to_string();
+                log::error!(
+                    "Export/Copy error: fn=nativeExportToPath handle={handle_id} format={fmt} path={path} err={msg}"
+                );
+                export_error_json(&fmt, msg)
+            }
         }
     }))
-    .unwrap_or_else(|_| export_error_json("unknown", "Panic in nativeExportToPath"));
+    .unwrap_or_else(|_| {
+        log::error!("Export/Copy error: fn=nativeExportToPath handle={handle_id} err=panic");
+        export_error_json("unknown", "Panic in nativeExportToPath")
+    });
     to_jstring(&mut env, Ok(payload))
 }
 
@@ -1382,27 +1576,93 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     out_fd: jint,
 ) -> jstring {
     let payload = catch_unwind(AssertUnwindSafe(|| -> String {
-        let handle = match get_handle(handle_id) {
-            Ok(h) => h,
-            Err(e) => return export_error_json("unknown", e),
-        };
+        init_logger();
         let raw = match get_str(&mut env, &options_json) {
             Ok(s) => s,
-            Err(e) => return export_error_json("unknown", e),
+            Err(e) => {
+                log::info!("Export/Copy entry: fn=nativeExportToFd handle={handle_id} opts=<invalid>");
+                log::error!("Export/Copy error: fn=nativeExportToFd handle={handle_id} err={e}");
+                return export_error_json("unknown", e);
+            }
+        };
+        log::info!("Export/Copy entry: fn=nativeExportToFd handle={handle_id} opts={raw}");
+        let handle = match get_handle(handle_id) {
+            Ok(h) => h,
+            Err(e) => {
+                log::error!("Export/Copy error: fn=nativeExportToFd handle={handle_id} err={e}");
+                return export_error_json("unknown", e);
+            }
         };
         let (opts, summary, report, conn) = match prepare_export_context(&handle, &raw) {
             Ok(ctx) => ctx,
-            Err((fmt, msg)) => return export_error_json(&fmt, msg),
+            Err((fmt, msg)) => {
+                log::error!(
+                    "Export/Copy error: fn=nativeExportToFd handle={handle_id} format={fmt} err={msg}"
+                );
+                return export_error_json(&fmt, msg);
+            }
         };
         let fmt = opts.format.wire_name().to_string();
         match export_to_fd(&conn, summary.as_ref(), &report, &opts, out_fd) {
-            Ok(res) => serde_json::to_string(&res)
-                .unwrap_or_else(|e| export_error_json(&fmt, e.to_string())),
-            Err(e) => export_error_json(&fmt, e.to_string()),
+            Ok(res) => serde_json::to_string(&res).unwrap_or_else(|e| {
+                let msg = e.to_string();
+                log::error!("Export/Copy error: fn=nativeExportToFd serialize err={msg}");
+                export_error_json(&fmt, msg)
+            }),
+            Err(e) => {
+                let msg = e.to_string();
+                log::error!(
+                    "Export/Copy error: fn=nativeExportToFd handle={handle_id} format={fmt} fd={out_fd} err={msg}"
+                );
+                export_error_json(&fmt, msg)
+            }
         }
     }))
-    .unwrap_or_else(|_| export_error_json("unknown", "Panic in nativeExportToFd"));
+    .unwrap_or_else(|_| {
+        log::error!("Export/Copy error: fn=nativeExportToFd handle={handle_id} err=panic");
+        export_error_json("unknown", "Panic in nativeExportToFd")
+    });
     to_jstring(&mut env, Ok(payload))
+}
+
+fn filter_report_to_upid(report: AnalysisReport, target_upid: i64) -> AnalysisReport {
+    let findings: Vec<_> = report
+        .findings
+        .into_iter()
+        .filter(|f| f.upid == Some(target_upid))
+        .collect();
+    let mut crit = 0usize;
+    let mut high = 0usize;
+    let mut med = 0usize;
+    let mut low = 0usize;
+    for f in &findings {
+        match f.severity {
+            crate::models::Severity::Critical => crit += 1,
+            crate::models::Severity::High => high += 1,
+            crate::models::Severity::Medium => med += 1,
+            crate::models::Severity::Low => low += 1,
+        }
+    }
+    let refs: Vec<&_> = findings.iter().collect();
+    let top_improvements = crate::analyzer::bug_finder::build_top_improvements_from_refs(&refs);
+    let health_score = report
+        .app_health_scores
+        .iter()
+        .find(|h| h.upid == target_upid)
+        .map(|h| h.health_score)
+        .unwrap_or_else(|| crate::analyzer::bug_finder::compute_health_score(crit, high, med, low));
+    AnalysisReport {
+        health_score,
+        target_upid: Some(target_upid),
+        total_findings: findings.len(),
+        critical_count: crit,
+        high_count: high,
+        medium_count: med,
+        low_count: low,
+        findings,
+        top_improvements,
+        app_health_scores: report.app_health_scores,
+    }
 }
 
 fn resolve_export_report(
@@ -1421,6 +1681,10 @@ fn resolve_export_report(
                 Some(r) if r.target_upid == Some(target) && (scan_done || !r.findings.is_empty()) => {
                     Ok(r)
                 }
+                // Fast O(N) in-memory isolation from an already-completed global scan (avoids re-running 8 Rayon workers!).
+                Some(r) if r.target_upid.is_none() && scan_done => {
+                    Ok(filter_report_to_upid(r, target))
+                }
                 _ => ensure_report(handle, Some(target), None, None),
             },
             None => match cached {
@@ -1432,6 +1696,9 @@ fn resolve_export_report(
             Some(target) => match cached {
                 Some(r) if r.target_upid == Some(target) && (scan_done || !r.findings.is_empty()) => {
                     Ok(r)
+                }
+                Some(r) if r.target_upid.is_none() && scan_done => {
+                    Ok(filter_report_to_upid(r, target))
                 }
                 _ => ensure_report(handle, Some(target), None, None),
             },

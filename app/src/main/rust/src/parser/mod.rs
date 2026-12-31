@@ -977,6 +977,7 @@ fn try_stream_perfetto_mmap(
     };
     drop(decoder);
     sink.flush_all()?;
+    crate::models::release_allocator_memory();
     if resync_bytes > 0 || malformed_skipped > 0 {
         log::warn!(
             "mmap ingestion recovered from {malformed_skipped} malformed packets / {resync_bytes} resync bytes"
@@ -1051,6 +1052,8 @@ fn stream_perfetto_reader(
         }
     }
 
+    drop(staging);
+    drop(carry);
     decoder.finish(sink)?;
     let stats = StreamStats {
         format_label: TraceFormat::PerfettoProtobuf.as_str().to_string(),
@@ -1060,6 +1063,7 @@ fn stream_perfetto_reader(
     };
     drop(decoder);
     sink.flush_all()?;
+    crate::models::release_allocator_memory();
     if resync_bytes > 0 || malformed_skipped > 0 {
         log::warn!(
             "stream ingestion recovered from {malformed_skipped} malformed packets / {resync_bytes} resync bytes"

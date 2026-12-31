@@ -130,51 +130,9 @@ fun TimelineScreen(
             )
         }
 
-        if (state.isLoadingTrace) {
-            LoadingProgressBanner(
-                loadProgressFlow = loadProgressFlow,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-
-        state.loadError?.let { err ->
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                    .testTag("trace_error_banner"),
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = err,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(
-                            onClick = onOpenTrace,
-                            modifier = Modifier.testTag("error_open_trace_button"),
-                        ) {
-                            Text("Open Another Trace")
-                        }
-                        TextButton(
-                            onClick = onDismissError,
-                            modifier = Modifier.testTag("error_dismiss_button"),
-                        ) {
-                            Text("Dismiss")
-                        }
-                    }
-                }
-            }
-        }
-
         // Root Box permanently mounts VulkanTimelineSurfaceView so toggling EmptyTraceHero,
-        // TrackSidebarPane, Details Drawer, Search, or Export overlays NEVER recreates the SurfaceView.
+        // LoadingProgressBanner, Error banner, TrackSidebarPane, Details Drawer, Search, or Export
+        // overlays NEVER resizes or recreates the Vulkan SurfaceView.
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             VulkanTimelineSurfaceView(
                 modifier = Modifier.fillMaxSize(),
@@ -260,6 +218,60 @@ fun TimelineScreen(
                     )
                 }
             }
+
+            if (state.isLoadingTrace || state.loadError != null) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (state.isLoadingTrace) {
+                        LoadingProgressBanner(
+                            loadProgressFlow = loadProgressFlow,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    state.loadError?.let { err ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = MaterialTheme.shapes.small,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                            tonalElevation = 0.dp,
+                            shadowElevation = 0.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("trace_error_banner"),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = err,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilledTonalButton(
+                                        onClick = onOpenTrace,
+                                        modifier = Modifier.testTag("error_open_trace_button"),
+                                    ) {
+                                        Text("Open Another Trace")
+                                    }
+                                    TextButton(
+                                        onClick = onDismissError,
+                                        modifier = Modifier.testTag("error_dismiss_button"),
+                                    ) {
+                                        Text("Dismiss")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -270,36 +282,44 @@ private fun LoadingProgressBanner(
     modifier: Modifier = Modifier,
 ) {
     val progress by loadProgressFlow.collectAsStateWithLifecycle()
-    Column(
-        modifier = modifier
-            .background(MaterialTheme.colorScheme.surfaceContainer)
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-            .testTag("trace_loading_banner"),
-        verticalArrangement = Arrangement.spacedBy(5.dp),
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = MaterialTheme.shapes.small,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        modifier = modifier.testTag("trace_loading_banner"),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = progress.stageLabel.ifEmpty { "Loading trace…" },
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.weight(1f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "${(progress.fraction * 100f).toInt()}%",
-                style = MaterialTheme.typography.labelMedium,
-                fontFamily = FontFamily.Monospace,
-                color = MaterialTheme.colorScheme.primary,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = progress.stageLabel.ifEmpty { "Loading trace…" },
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${(progress.fraction * 100f).toInt()}%",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            LinearProgressIndicator(
+                progress = { progress.fraction.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth(),
             )
         }
-        LinearProgressIndicator(
-            progress = { progress.fraction.coerceIn(0f, 1f) },
-            modifier = Modifier.fillMaxWidth(),
-        )
     }
 }
 

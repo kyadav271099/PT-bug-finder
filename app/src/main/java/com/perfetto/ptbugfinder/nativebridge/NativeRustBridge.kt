@@ -23,6 +23,7 @@ object NativeRustBridge {
     @JvmStatic
     external fun nativeInit(cacheDir: String)
 
+    @Keep
     @JvmStatic
     external fun nativeOnTrimMemory(level: Int)
 
@@ -87,9 +88,11 @@ object NativeRustBridge {
     @JvmStatic
     external fun nativeCancelAiAnalysis(jobId: Long)
 
+    @Keep
     @JvmStatic
     external fun nativeGenerateCopyPayload(handle: Long, optionsJson: String): String
 
+    @Keep
     @JvmStatic
     external fun nativeExportToFd(handle: Long, optionsJson: String, outFd: Int): String
 
