@@ -2443,7 +2443,7 @@ impl PerfettoDecoder {
         }
         events.sort_unstable_by_key(|e| (e.track_id, e.ts, e.kind));
         let mut deferred: Vec<PendingSliceEvent> = Vec::new();
-        for ev in events {
+        for ev in events.drain(..) {
             if let Some(cut) = cutoff_ts {
                 if ev.ts > cut {
                     deferred.push(ev);
@@ -2540,11 +2540,14 @@ impl PerfettoDecoder {
                 }
             }
         }
-        events.clear();
-        events.shrink_to(STAGING_SHRINK_CAP);
-        drop(events);
         deferred.shrink_to(STAGING_SHRINK_CAP);
-        self.pending_slice_events = deferred;
+        if deferred.is_empty() {
+            events.shrink_to(STAGING_SHRINK_CAP);
+            self.pending_slice_events = events;
+        } else {
+            drop(events);
+            self.pending_slice_events = deferred;
+        }
         Ok(())
     }
 
@@ -2560,7 +2563,7 @@ impl PerfettoDecoder {
         }
         events.sort_unstable_by_key(|e| (e.track_id, e.cookie_hash, e.ts, e.is_start));
         let mut deferred: Vec<PendingAsyncEvent> = Vec::new();
-        for ev in events {
+        for ev in events.drain(..) {
             if let Some(cut) = cutoff_ts {
                 if ev.ts > cut {
                     deferred.push(ev);
@@ -2605,11 +2608,14 @@ impl PerfettoDecoder {
                 })?;
             }
         }
-        events.clear();
-        events.shrink_to(STAGING_SHRINK_CAP);
-        drop(events);
         deferred.shrink_to(STAGING_SHRINK_CAP);
-        self.pending_async_events = deferred;
+        if deferred.is_empty() {
+            events.shrink_to(STAGING_SHRINK_CAP);
+            self.pending_async_events = events;
+        } else {
+            drop(events);
+            self.pending_async_events = deferred;
+        }
         Ok(())
     }
 
@@ -2625,7 +2631,7 @@ impl PerfettoDecoder {
         }
         events.sort_unstable_by_key(|e| (e.ts, e.cpu, e.kind));
         let mut deferred: Vec<PendingSchedEvent> = Vec::new();
-        for ev in events {
+        for ev in events.drain(..) {
             if let Some(cut) = cutoff_ts {
                 if ev.ts > cut {
                     deferred.push(ev);
@@ -2762,11 +2768,14 @@ impl PerfettoDecoder {
                 }
             }
         }
-        events.clear();
-        events.shrink_to(STAGING_SHRINK_CAP);
-        drop(events);
         deferred.shrink_to(STAGING_SHRINK_CAP);
-        self.pending_sched_events = deferred;
+        if deferred.is_empty() {
+            events.shrink_to(STAGING_SHRINK_CAP);
+            self.pending_sched_events = events;
+        } else {
+            drop(events);
+            self.pending_sched_events = deferred;
+        }
         Ok(())
     }
 
