@@ -81,7 +81,8 @@ struct PerfStats {
 };
 
 /// Owns the latest validated viewport buffer, touch/pinch/fling physics, selection state,
-/// hit-testing, and builds batched GPU geometry ready for zero-copy Vulkan SSBO upload.
+/// sticky left track-label gutter, hit-testing, and builds batched GPU geometry ready for
+/// zero-copy Vulkan SSBO upload.
 class TimelineController {
 public:
     TimelineController();
@@ -92,7 +93,12 @@ public:
     void set_viewport_size(float width_px, float height_px, float density) noexcept;
     void set_view_mode(std::int32_t mode) noexcept;
     void set_selected_item(std::int32_t item_type, std::int64_t item_id) noexcept;
+    void set_selected_item_at(std::int32_t item_type, std::int64_t item_id, std::int64_t ts_ns) noexcept;
     void set_search_highlight_slice_id(std::int64_t slice_id) noexcept;
+
+    /// Toggles the on-canvas sticky left track-label gutter without shifting horizontal time bounds.
+    void set_track_gutter_visible(bool visible) noexcept;
+    [[nodiscard]] bool is_track_gutter_visible() const noexcept;
 
     /// Locks/unlocks touch pan, pinch-zoom, fling inertia, and area-select drag events
     /// (e.g., while typing in the Timeline search bar). Cancels active fling/drag on lock.
@@ -120,6 +126,15 @@ public:
     bool on_pinch_zoom(float focal_x_px, float scale_factor) noexcept;
     bool on_fling(float velocity_x_px_s, float velocity_y_px_s) noexcept;
     bool step_physics(float dt_sec) noexcept;
+
+    /// Precision navigation helpers for mobile toolbar controls & Bug Finder jump-to-trace.
+    /// `zoom_by_factor` zooms around the horizontal viewport center (`1.6f` = Zoom In, `0.625f` = Zoom Out).
+    bool zoom_by_factor(float factor) noexcept;
+    /// Resets camera cleanly to full trace `[traceMinNs, traceMaxNs]` and `scrollY = 0`.
+    void reset_viewport() noexcept;
+    /// Centers the timeline around `[tsNs - pad, tsNs + durNs + pad]` with >= 25 ms minimum span
+    /// and scrolls `scrollY` to center `trackId` cleanly in view.
+    void focus_bug(std::int64_t ts_ns, std::int64_t dur_ns, std::int64_t track_id) noexcept;
 
     /// Area selection overlay.
     void start_area_select(float x_px, float y_px) noexcept;
@@ -149,6 +164,7 @@ public:
     [[nodiscard]] std::int64_t view_start_ns() const noexcept;
     [[nodiscard]] std::int64_t view_end_ns() const noexcept;
     [[nodiscard]] float scroll_y_px() const noexcept;
+    [[nodiscard]] float gutter_width_px() const noexcept;
     [[nodiscard]] std::int32_t view_mode() const noexcept;
     [[nodiscard]] std::uint32_t track_count() const noexcept;
     [[nodiscard]] std::uint32_t slice_count() const noexcept;
@@ -159,15 +175,28 @@ public:
 private:
     static constexpr std::size_t kMaxSchedCpuRows = 8u;
 
+    enum class TrackAccent : std::uint8_t {
+        SliceCyan = 0,
+        SchedBlue = 1,
+        JankAmber = 2,
+        CounterEmerald = 3,
+        StatePurple = 4,
+    };
+
     struct TrackLayout {
         std::uint32_t track_index = 0;
         std::int64_t track_id = 0;
         std::uint32_t kind = 0;
+        std::uint32_t flags = 0;
+        std::int32_t utid = 0;
         float y_top = 0.0f;
         float height = 0.0f;
         std::uint16_t max_depth = 1;
+        TrackAccent accent = TrackAccent::SliceCyan;
+        bool has_thread_states = false;
     };
 
+    void update_gutter_width_locked() noexcept;
     void rebuild_layout_locked();
     void clamp_horizontal_view_locked() noexcept;
     float max_vertical_scroll_locked() const noexcept;
@@ -180,9 +209,20 @@ private:
     [[nodiscard]] int sched_row_for_cpu_locked(std::int32_t cpu) const noexcept;
     float time_to_x_locked(std::int64_t ts_ns) const noexcept;
     std::int64_t x_to_time_locked(float x_px) const noexcept;
+
     void emit_text(
         const font::AtlasData& atlas,
         std::string_view text,
+        float x,
+        float y,
+        float max_w,
+        float glyph_h,
+        std::uint32_t color_abgr,
+        std::vector<GpuGlyphInstance>& out
+    ) const;
+    void emit_text_truncated(
+        const font::AtlasData& atlas,
+        std::string_view utf8_text,
         float x,
         float y,
         float max_w,
@@ -197,18 +237,47 @@ private:
         std::uint32_t flags,
         std::vector<GpuLineVertex>& out
     ) const;
+    void emit_clipped_line(
+        float x0, float y0,
+        float x1, float y1,
+        float clip_left, float clip_top,
+        float clip_right, float clip_bottom,
+        std::uint32_t color_abgr,
+        std::uint32_t flags,
+        std::vector<GpuLineVertex>& out
+    ) const;
+    void emit_selection_outline(
+        float x0, float y0,
+        float x1, float y1,
+        float clip_left, float clip_top,
+        float clip_right, float clip_bottom,
+        float density,
+        std::vector<GpuLineVertex>& out
+    ) const;
+    void emit_timestamp_guide(
+        std::int64_t ts_ns,
+        float ruler_h,
+        float clip_left,
+        float clip_right,
+        float viewport_h,
+        float density,
+        std::vector<cull::GpuRectInstance>& rects,
+        std::vector<GpuLineVertex>& lines
+    ) const;
 
     mutable std::mutex mutex_;
     std::vector<std::uint8_t> raw_buffer_;
     proto::ViewportView view_{};
     std::vector<TrackLayout> track_layouts_;
     std::unordered_map<std::int64_t, std::size_t> slice_id_to_index_;
+    std::unordered_map<std::int32_t, std::uint32_t> utid_to_track_index_;
 
     float viewport_w_ = 1080.0f;
     float viewport_h_ = 2200.0f;
     float density_ = 2.75f;
-    float header_w_ = 180.0f;
-    float ruler_h_ = 56.0f;
+    bool track_gutter_visible_ = true;
+    float header_w_ = 259.2f;
+    float ruler_h_ = 93.5f;
     float jank_strip_h_ = 49.5f;
     float sched_strip_h_ = 0.0f;
     float total_content_h_ = 0.0f;
@@ -260,9 +329,10 @@ private:
     float area_y0_ = 0.0f;
     float area_y1_ = 0.0f;
 
-    // Selected item & search highlight.
+    // Selected item, vertical timestamp guide, & search highlight.
     std::int32_t selected_type_ = proto::kHitNone;
     std::int64_t selected_id_ = -1;
+    std::int64_t selected_ts_ns_ = -1;
     std::int64_t search_slice_id_ = -1;
 
     // Reusable scratch buffers for zero-churn SIMD culling.

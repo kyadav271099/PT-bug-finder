@@ -19,8 +19,6 @@ constexpr std::size_t kInitialRectBytes = 256u * 1024u;  // 8k rects
 constexpr std::size_t kInitialLineBytes = 128u * 1024u;  // ~5.4k vertices
 constexpr std::size_t kInitialGlyphBytes = 192u * 1024u; // ~4.9k glyphs
 constexpr std::uint32_t kHeaderFlagFlamegraphOnly = 1u;
-constexpr std::uint64_t kAcquireTimeoutNs = 100'000'000ULL; // 100 ms finite acquire timeout
-constexpr std::uint64_t kFenceTimeoutNs = 250'000'000ULL;   // 250 ms finite fence timeout
 
 std::size_t grow_capacity(std::size_t needed, std::size_t current) noexcept {
     std::size_t cap = std::max<std::size_t>(current, 65536u);
@@ -69,7 +67,7 @@ bool VkRenderer::init() {
     initialized_ = true;
     __android_log_print(
         ANDROID_LOG_INFO, kTag,
-        "Vulkan renderer initialized (3-buffered SSBOs, <=3 draw calls/frame)"
+        "Vulkan renderer initialized (3-buffered SSBOs, <=3 draw calls/frame, 33ms timeouts)"
     );
     return true;
 }
@@ -373,7 +371,7 @@ bool VkRenderer::create_descriptor_layout_and_pool() {
 }
 
 bool VkRenderer::ensure_ssbo_capacity(MappedSsbo& s, std::size_t needed_bytes, VkDescriptorSet ds, std::uint32_t binding) {
-    if (s.buffer != VK_NULL_HANDLE && s.capacity_bytes >= needed_bytes) {
+    if (s.buffer != VK_NULL_HANDLE && s.mapped != nullptr && s.capacity_bytes >= needed_bytes) {
         return true;
     }
     auto& vk = ctx_.loader();
@@ -757,6 +755,7 @@ FrameRenderStatus VkRenderer::render_frame_ex(
     VkDevice dev = ctx_.device();
     auto& fr = frames_[frame_index_];
 
+    // Non-wedging 33 ms per-frame fence wait before touching command buffer or SSBOs.
     if (fr.fence_submitted) {
         const VkResult wait_res = vk.vkWaitForFences(dev, 1, &fr.in_flight, VK_TRUE, kFenceTimeoutNs);
         if (wait_res == VK_TIMEOUT || wait_res == VK_NOT_READY) {
@@ -768,7 +767,7 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         fr.fence_submitted = false;
     }
 
-    // Collect GPU timestamp delta from the previous time this frame slot executed.
+    // Collect GPU timestamp delta from the previous time this frame slot executed (non-blocking).
     if (fr.query_written && ctx_.timestamp_pool() != VK_NULL_HANDLE && vk.vkGetQueryPoolResults != nullptr) {
         std::uint64_t ts[2]{};
         const std::uint32_t q_base = frame_index_ * 2u;
@@ -783,7 +782,7 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         fr.query_written = false;
     }
 
-    // Finite 100 ms timeout prevents dequeueBuffer stalls from wedging the render thread.
+    // Short 33 ms timeout prevents dequeueBuffer backpressure from wedging the render thread.
     std::uint32_t image_index = 0;
     const VkResult acq = vk.vkAcquireNextImageKHR(
         dev, ctx_.swapchain(), kAcquireTimeoutNs, fr.image_available, VK_NULL_HANDLE, &image_index
@@ -810,17 +809,21 @@ FrameRenderStatus VkRenderer::render_frame_ex(
     const std::size_t line_bytes = geom.lines.size() * sizeof(timeline::GpuLineVertex);
     const std::size_t glyph_bytes = geom.glyphs.size() * sizeof(timeline::GpuGlyphInstance);
 
-    if (rect_bytes > 0) {
-        ensure_ssbo_capacity(fr.rect_ssbo, rect_bytes, fr.desc_set, 0);
-        if (fr.rect_ssbo.mapped != nullptr) std::memcpy(fr.rect_ssbo.mapped, geom.rects.data(), rect_bytes);
+    std::uint32_t safe_rect_count = 0u;
+    std::uint32_t safe_line_count = 0u;
+    std::uint32_t safe_glyph_count = 0u;
+
+    if (rect_bytes > 0 && ensure_ssbo_capacity(fr.rect_ssbo, rect_bytes, fr.desc_set, 0)) {
+        std::memcpy(fr.rect_ssbo.mapped, geom.rects.data(), rect_bytes);
+        safe_rect_count = static_cast<std::uint32_t>(geom.rects.size());
     }
-    if (line_bytes > 0) {
-        ensure_ssbo_capacity(fr.line_ssbo, line_bytes, fr.desc_set, 1);
-        if (fr.line_ssbo.mapped != nullptr) std::memcpy(fr.line_ssbo.mapped, geom.lines.data(), line_bytes);
+    if (line_bytes > 0 && ensure_ssbo_capacity(fr.line_ssbo, line_bytes, fr.desc_set, 1)) {
+        std::memcpy(fr.line_ssbo.mapped, geom.lines.data(), line_bytes);
+        safe_line_count = static_cast<std::uint32_t>(geom.lines.size());
     }
-    if (glyph_bytes > 0) {
-        ensure_ssbo_capacity(fr.glyph_ssbo, glyph_bytes, fr.desc_set, 2);
-        if (fr.glyph_ssbo.mapped != nullptr) std::memcpy(fr.glyph_ssbo.mapped, geom.glyphs.data(), glyph_bytes);
+    if (glyph_bytes > 0 && ensure_ssbo_capacity(fr.glyph_ssbo, glyph_bytes, fr.desc_set, 2)) {
+        std::memcpy(fr.glyph_ssbo.mapped, geom.glyphs.data(), glyph_bytes);
+        safe_glyph_count = static_cast<std::uint32_t>(geom.glyphs.size());
     }
 
     vk.vkResetCommandBuffer(fr.cmd, 0);
@@ -835,7 +838,7 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         vk.vkCmdWriteTimestamp(fr.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx_.timestamp_pool(), q_base);
     }
 
-    // Always clear to #0B1019 dark theme background so empty traces render cleanly with zero flicker.
+    // Clear to #0B1019 dark theme background so empty traces render cleanly with zero flicker.
     const VkClearValue clear_col{ { { 0.043f, 0.063f, 0.098f, 1.0f } } };
 
     if (ctx_.use_dynamic_rendering()) {
@@ -886,24 +889,24 @@ FrameRenderStatus VkRenderer::render_frame_ex(
     vk.vkCmdPushConstants(fr.cmd, pipeline_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
     vk.vkCmdBindDescriptorSets(fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1, &fr.desc_set, 0, nullptr);
 
-    // Draw call 1: All instanced slices, flamegraph bars, sched, states, jank markers, headers, selection.
-    if (!geom.rects.empty() && pipe_slice_ != VK_NULL_HANDLE) {
+    // Draw call 1: Instanced slices, flamegraph bars, sched, states, jank markers, gutter, ruler, accents.
+    if (safe_rect_count > 0u && pipe_slice_ != VK_NULL_HANDLE) {
         vk.vkCmdBindPipeline(fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_slice_);
-        vk.vkCmdDraw(fr.cmd, 6, static_cast<std::uint32_t>(geom.rects.size()), 0, 0);
+        vk.vkCmdDraw(fr.cmd, 6, safe_rect_count, 0, 0);
         ++out_draw_calls;
     }
 
-    // Draw call 2: Grid ticks, track dividers, counter step lines, Bezier flow arrows, selection edges.
-    if (!geom.lines.empty() && pipe_line_ != VK_NULL_HANDLE) {
+    // Draw call 2: Grid ticks, track dividers, counter step lines, Bezier flows, gold/white selection border, guide hairline.
+    if (safe_line_count > 0u && pipe_line_ != VK_NULL_HANDLE) {
         vk.vkCmdBindPipeline(fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_line_);
-        vk.vkCmdDraw(fr.cmd, static_cast<std::uint32_t>(geom.lines.size()), 1, 0, 0);
+        vk.vkCmdDraw(fr.cmd, safe_line_count, 1, 0, 0);
         ++out_draw_calls;
     }
 
-    // Draw call 3: SDF anti-aliased text glyphs.
-    if (!geom.glyphs.empty() && pipe_text_ != VK_NULL_HANDLE) {
+    // Draw call 3: SDF anti-aliased text glyphs (track names, ruler timestamps, slice/jank labels).
+    if (safe_glyph_count > 0u && pipe_text_ != VK_NULL_HANDLE) {
         vk.vkCmdBindPipeline(fr.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_text_);
-        vk.vkCmdDraw(fr.cmd, 6, static_cast<std::uint32_t>(geom.glyphs.size()), 0, 0);
+        vk.vkCmdDraw(fr.cmd, 6, safe_glyph_count, 0, 0);
         ++out_draw_calls;
     }
 
@@ -1039,9 +1042,10 @@ bool VkRenderer::submit_viewport_buffer(
         last_logged_flame_mode_ = is_flame_buf;
         __android_log_print(
             ANDROID_LOG_INFO, kTag,
-            "Viewport uploaded: mode=%s tracks=%u slices=%u scheds=%u states=%u counters=%u janks=%u flows=%u flames=%u bytes=%zu",
+            "Viewport uploaded: mode=%s tracks=%u totalTracks=%u slices=%u scheds=%u states=%u counters=%u janks=%u flows=%u flames=%u bytes=%zu",
             is_flame_buf ? "flamegraph" : "timeline",
             pre_view.header.track_count,
+            pre_view.header.total_track_count,
             pre_view.header.slice_count,
             pre_view.header.sched_count,
             pre_view.header.state_count,

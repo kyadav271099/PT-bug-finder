@@ -10,11 +10,13 @@ use rusqlite::{params, Connection};
 
 use crate::models::{
     clean_proto_str, extract_package_from_cmdline, extract_package_from_layer,
-    is_android_package_name, AndroidLogRecord, ArgRecord, BinderTxnRecord, CallstackSampleRecord,
-    CounterRecord, EngineResult, FlowRecord, FrameTimelineRecord, HeapGraphObjectRecord,
-    HeapGraphReferenceRecord, PackageRecord, ProcessOverviewItem, ProcessRecord,
-    RuntimeMemoryBudget, SchedRecord, SliceRecord, StringArena, ThreadRecord, ThreadStateRecord,
-    TraceFormat, TraceSummary, MAX_SLICE_LOOKBACK_CAP_NS, MIN_VALID_TRACE_TS_NS,
+    is_android_package_name, release_allocator_memory, AndroidLogRecord, ArgRecord,
+    BinderTxnRecord, CallstackSampleRecord, CounterRecord, EngineResult, FlowRecord,
+    FrameTimelineRecord, HeapGraphObjectRecord, HeapGraphReferenceRecord, PackageRecord,
+    ProcessOverviewItem, ProcessRecord, RuntimeMemoryBudget, SchedRecord, SliceRecord,
+    StringArena, ThreadRecord, ThreadStateRecord, TraceFormat, TraceSummary,
+    MAX_SLICE_LOOKBACK_CAP_NS, MIN_VALID_TRACE_TS_NS, THREAD_NAME_PRIO_MAIN_FALLBACK,
+    THREAD_NAME_PRIO_SCHED_SWITCH, THREAD_NAME_PRIO_TID_FALLBACK,
 };
 
 const BULK_TX_COMMIT_ROWS: usize = 50_000;
@@ -50,7 +52,7 @@ impl TraceDatabase {
              PRAGMA synchronous = OFF;
              PRAGMA locking_mode = EXCLUSIVE;
              PRAGMA temp_store = FILE;
-             PRAGMA cache_size = -16384;
+             PRAGMA cache_size = -8192;
              PRAGMA foreign_keys = OFF;
              PRAGMA busy_timeout = 5000;"
         );
@@ -83,6 +85,7 @@ impl TraceDatabase {
         let _ = self
             .conn
             .execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);");
+        release_allocator_memory();
     }
 
     pub fn begin_ingest(&mut self, budget: RuntimeMemoryBudget) -> EngineResult<IngestSink<'_>> {
@@ -117,6 +120,7 @@ impl TraceDatabase {
             counters_coalesced: 0,
             processes: vec![unmapped],
             threads: Vec::new(),
+            thread_name_prio: Vec::new(),
             tracks: Vec::new(),
             slices: Vec::with_capacity(budget.batch_size),
             scheds: Vec::with_capacity(budget.batch_size),
@@ -156,7 +160,7 @@ pub fn open_readonly_at(
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let pragmas = format!(
-        "PRAGMA cache_size = -16384;
+        "PRAGMA cache_size = -8192;
          PRAGMA mmap_size = {};
          PRAGMA temp_store = FILE;
          PRAGMA busy_timeout = 5000;",
@@ -735,6 +739,7 @@ pub struct IngestSink<'a> {
     pub counters_coalesced: u64,
     processes: Vec<ProcessRecord>,
     threads: Vec<ThreadRecord>,
+    thread_name_prio: Vec<u8>,
     tracks: Vec<crate::models::TrackRecord>,
     slices: Vec<SliceRecord>,
     scheds: Vec<SchedRecord>,
@@ -1176,19 +1181,54 @@ impl<'a> IngestSink<'a> {
             },
             is_main_thread: is_main,
         });
+        self.thread_name_prio.push(if clean.is_empty() {
+            THREAD_NAME_PRIO_TID_FALLBACK
+        } else {
+            THREAD_NAME_PRIO_SCHED_SWITCH
+        });
         utid
     }
 
-    pub fn update_thread_name(&mut self, utid: i64, name: &str) {
+    /// Updates a thread's name respecting explicit source priority:
+    /// `TrackDescriptor (5) > ProcessTree (4) > sched_switch (3) > waking (2) > main (1) > tid_ (0)`.
+    pub fn update_thread_name_prio(&mut self, utid: i64, name: &str, prio: u8) {
         let clean = clean_proto_str(name);
-        if clean.is_empty() {
+        if clean.is_empty() || utid <= 0 {
             return;
         }
-        if let Some(t) = self.threads.get_mut((utid - 1) as usize) {
-            if t.name.starts_with("tid_") || t.name.is_empty() {
-                t.name = clean.to_string();
+        let idx = (utid - 1) as usize;
+        let Some(t) = self.threads.get_mut(idx) else {
+            return;
+        };
+        let cur_prio = self.thread_name_prio.get(idx).copied().unwrap_or(0);
+        let cur_is_placeholder = t.name.is_empty() || t.name.starts_with("tid_");
+        let new_is_placeholder = clean.starts_with("tid_");
+        if new_is_placeholder && !cur_is_placeholder {
+            return;
+        }
+        let should_update = cur_is_placeholder
+            || prio > cur_prio
+            || (prio == cur_prio && clean.len() > t.name.len() && !t.name.contains('.'));
+        if should_update {
+            t.name = clean.to_string();
+            if let Some(p) = self.thread_name_prio.get_mut(idx) {
+                *p = prio;
+            }
+            for tr in &mut self.tracks {
+                if tr.utid == Some(utid)
+                    && tr.track_type == "thread"
+                    && (tr.name.is_empty()
+                        || tr.name.starts_with("tid_")
+                        || tr.name.starts_with("Thread "))
+                {
+                    tr.name = clean.to_string();
+                }
             }
         }
+    }
+
+    pub fn update_thread_name(&mut self, utid: i64, name: &str) {
+        self.update_thread_name_prio(utid, name, THREAD_NAME_PRIO_SCHED_SWITCH);
     }
 
     /// Deduplicates strictly on `(upid, utid, track_type, name)`.
@@ -1753,9 +1793,14 @@ impl<'a> IngestSink<'a> {
         }
         // Upgrade placeholder main-thread names (`tid_<pid>` / empty) to canonical `"main"`.
         let mut renamed_threads: AHashMap<i64, String> = AHashMap::new();
-        for t in &mut self.threads {
+        for (idx, t) in self.threads.iter_mut().enumerate() {
             if t.is_main_thread && (t.name.is_empty() || t.name.starts_with("tid_")) {
                 t.name = String::from("main");
+                if let Some(p) = self.thread_name_prio.get_mut(idx) {
+                    if *p < THREAD_NAME_PRIO_MAIN_FALLBACK {
+                        *p = THREAD_NAME_PRIO_MAIN_FALLBACK;
+                    }
+                }
                 renamed_threads.insert(t.utid, t.name.clone());
             } else if !t.name.is_empty() && !t.name.starts_with("tid_") {
                 renamed_threads.insert(t.utid, t.name.clone());
@@ -1950,15 +1995,26 @@ impl<'a> IngestSink<'a> {
             self.counters_coalesced
         );
 
-        // Explicitly release ALL ingest staging Vecs & AHashMaps before metadata commit & shrink_memory.
+        // Explicitly release ALL ingest staging Vecs, interners & AHashMaps before metadata commit.
+        self.arena = StringArena::default();
         self.pid_to_upid.clear();
         self.pid_to_upid.shrink_to_fit();
         self.tid_to_utid.clear();
         self.tid_to_utid.shrink_to_fit();
+        self.uid_to_package.clear();
+        self.uid_to_package.shrink_to_fit();
+        self.track_dedup_map.clear();
+        self.track_dedup_map.shrink_to_fit();
+        self.track_idx_by_id.clear();
+        self.track_idx_by_id.shrink_to_fit();
+        self.last_counter_by_track.clear();
+        self.last_counter_by_track.shrink_to_fit();
         self.processes.clear();
         self.processes.shrink_to_fit();
         self.threads.clear();
         self.threads.shrink_to_fit();
+        self.thread_name_prio.clear();
+        self.thread_name_prio.shrink_to_fit();
         self.tracks.clear();
         self.tracks.shrink_to_fit();
         self.slices.clear();
@@ -2046,10 +2102,11 @@ impl<'a> IngestSink<'a> {
             "PRAGMA locking_mode = NORMAL;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA cache_size = -16384;
+             PRAGMA cache_size = -8192;
              PRAGMA optimize;
              PRAGMA shrink_memory;",
         )?;
+        release_allocator_memory();
         let _ = self
             .db
             .conn

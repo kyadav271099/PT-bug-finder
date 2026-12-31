@@ -71,6 +71,18 @@ object NativeRendererBridge {
 
     external fun nativeFocusRange(tsStartNs: Long, tsEndNs: Long, trackId: Long)
 
+    /** Zooms horizontally around viewport center (`1.6f` = Zoom In, `0.625f` = Zoom Out). */
+    external fun nativeZoomByFactor(factor: Float)
+
+    /** Resets viewport to full trace `[traceMinNs, traceMaxNs]` and `scrollY = 0`. */
+    external fun nativeResetViewport()
+
+    /** Centers timeline on a bug (`>= 25 ms` minimum span) and scrolls `trackId` into view. */
+    external fun nativeFocusBug(tsNs: Long, durNs: Long, trackId: Long)
+
+    /** Toggles the on-canvas sticky left track-label gutter without shifting horizontal zoom. */
+    external fun nativeSetTrackGutterVisible(visible: Boolean)
+
     /** Returns `[viewStartNs, viewEndNs]`. */
     external fun nativeGetViewRange(): LongArray?
 

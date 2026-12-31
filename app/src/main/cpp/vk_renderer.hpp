@@ -14,6 +14,8 @@
 namespace ptbf::vk {
 
 inline constexpr std::uint32_t kMaxFramesInFlight = 3u;
+inline constexpr std::uint64_t kAcquireTimeoutNs = 33'000'000ULL; // 33 ms non-wedging acquire timeout
+inline constexpr std::uint64_t kFenceTimeoutNs = 33'000'000ULL;   // 33 ms non-wedging fence timeout
 
 struct PushConstants {
     float viewport_w;
@@ -79,7 +81,9 @@ public:
     [[nodiscard]] VkFormat pipeline_format() const noexcept { return pipeline_format_; }
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
 
-    /// Uploads geometry and submits one frame using finite fence/acquire timeouts.
+    /// Uploads geometry and submits one frame using strict 33 ms fence/acquire timeouts.
+    /// Callers MUST gate submissions behind `controller.consume_dirty() || has_active_animation()`
+    /// so idle surfaces submit zero back-to-back frames.
     FrameRenderStatus render_frame_ex(
         const timeline::FrameGeometry& geom,
         float time_sec,

@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import androidx.compose.runtime.Immutable
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -67,14 +68,14 @@ enum class ExportFormatSpec(
         "All Apps Bugs (.txt)",
         "text/plain",
         "txt",
-        "Plain-text report of every bug and improvement across all Android apps",
+        "Plain-text report of every bug and improvement grouped by Android app package",
     ),
     SELECTED_APP_BUGS_TXT(
         "selected_app_bugs_txt",
-        "Selected App Bugs (.txt)",
+        "App Bugs (AI Detailed .txt)",
         "text/plain",
         "txt",
-        "Plain-text bug and improvement report for the currently selected app",
+        "Strict single-app AI-detailed bug & call-chain report (zero other apps)",
     ),
     AI_PROMPT("ai_prompt", "AI Fix Prompt (.md)", "text/markdown", "md", "Ready-to-paste debugging prompt with top bugs & evidence"),
     MARKDOWN("markdown_report", "Engineering Report (.md)", "text/markdown", "md", "Full Markdown bug, jank & improvement report"),
@@ -91,6 +92,7 @@ enum class TokenBudgetOption(val wireName: String, val label: String) {
     ULTRA_128K("ultra128_k", "128K"),
 }
 
+@Immutable
 data class ProcessItem(
     val upid: Long,
     val pid: Int,
@@ -116,8 +118,17 @@ data class ProcessItem(
         get() = processName.takeIf { it.isNotBlank() && it != primaryLabel }
 }
 
+@Immutable
 data class SqlPreset(val id: String, val label: String)
 
+@Immutable
+data class LoadProgressUi(
+    val stageLabel: String = "",
+    val formatLabel: String = "",
+    val fraction: Float = 0f,
+)
+
+@Immutable
 data class TraceSummaryUi(
     val displayName: String = "",
     val format: String = "",
@@ -139,6 +150,7 @@ data class TraceSummaryUi(
     val packetsLost: Long = 0L,
 )
 
+@Immutable
 data class BugFindingUi(
     val id: String,
     val severity: String,
@@ -154,6 +166,7 @@ data class BugFindingUi(
     val improvementAction: String,
 )
 
+@Immutable
 data class ImprovementUi(
     val rank: Int,
     val category: String,
@@ -164,6 +177,7 @@ data class ImprovementUi(
     val action: String,
 )
 
+@Immutable
 data class AnalysisReportUi(
     val healthScore: Int = 100,
     val totalFindings: Int = 0,
@@ -175,6 +189,7 @@ data class AnalysisReportUi(
     val improvements: List<ImprovementUi> = emptyList(),
 )
 
+@Immutable
 data class SqlResultUi(
     val columns: List<String> = emptyList(),
     val rows: List<List<String>> = emptyList(),
@@ -184,6 +199,7 @@ data class SqlResultUi(
     val error: String? = null,
 )
 
+@Immutable
 data class PivotRowUi(
     val groupKey: String,
     val count: Long,
@@ -194,6 +210,7 @@ data class PivotRowUi(
     val selfTimeMs: Double,
 )
 
+@Immutable
 data class SliceDetailUi(
     val id: Long,
     val name: String,
@@ -208,6 +225,7 @@ data class SliceDetailUi(
     val args: List<Pair<String, String>>,
 )
 
+@Immutable
 data class SearchHitUi(
     val kind: String,
     val id: Long,
@@ -217,6 +235,7 @@ data class SearchHitUi(
     val detail: String,
 )
 
+@Immutable
 data class AiProviderPreset(
     val id: String,
     val displayName: String,
@@ -227,12 +246,14 @@ data class AiProviderPreset(
     val isLocal: Boolean = false,
 )
 
+@Immutable
 data class AiModelUi(
     val id: String,
     val displayName: String,
     val isFree: Boolean = false,
 )
 
+@Immutable
 data class PerfHudUi(
     val fps: Float = 0f,
     val cpuMs: Float = 0f,
@@ -247,6 +268,7 @@ data class PerfHudUi(
     val thermallyThrottled: Boolean = false,
 )
 
+@Immutable
 data class MainUiState(
     val activeTab: AppTab = AppTab.TIMELINE,
     val rustAvailable: Boolean = NativeRustBridge.isLoaded,
@@ -254,9 +276,6 @@ data class MainUiState(
     val runtimePageBytes: Long = 0L,
     val traceHandle: Long = -1L,
     val isLoadingTrace: Boolean = false,
-    val loadStageLabel: String = "",
-    val loadFormatLabel: String = "",
-    val loadProgressFraction: Float = 0f,
     val loadError: String? = null,
     val summary: TraceSummaryUi? = null,
     val processes: List<ProcessItem> = emptyList(),
@@ -267,6 +286,7 @@ data class MainUiState(
     val presets: List<SqlPreset> = emptyList(),
     val timeDisplayMode: TimeDisplayMode = TimeDisplayMode.TRACE,
     val trackSidebarVisible: Boolean = true,
+    val trackGutterVisible: Boolean = true,
     val jankOnlyFilter: Boolean = false,
     val pinMainThreads: Boolean = false,
     val selectedSlice: SliceDetailUi? = null,
@@ -278,6 +298,7 @@ data class MainUiState(
     val showCommandPalette: Boolean = false,
     val showCopyExportSheet: Boolean = false,
     val report: AnalysisReportUi = AnalysisReportUi(),
+    val currentBugIndex: Int = -1,
     val isScanningBugs: Boolean = false,
     val severityFilter: String? = null,
     val categoryFilter: String? = null,
@@ -400,6 +421,13 @@ class MainViewModel(
     private val _state = MutableStateFlow(MainUiState())
     val state: StateFlow<MainUiState> = _state.asStateFlow()
 
+    // Fast-changing leaf flows isolated from MainUiState so loading/panning never recomposes screens.
+    private val _viewportHudText = MutableStateFlow("— window")
+    val viewportHudText: StateFlow<String> = _viewportHudText.asStateFlow()
+
+    private val _loadProgress = MutableStateFlow(LoadProgressUi())
+    val loadProgress: StateFlow<LoadProgressUi> = _loadProgress.asStateFlow()
+
     // Clipboard writes are emitted to MainActivity so ClipboardManager runs strictly with an Activity UI Context.
     private val _copyEvents = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 8)
     val copyEvents: SharedFlow<Pair<String, String>> = _copyEvents.asSharedFlow()
@@ -495,9 +523,22 @@ class MainViewModel(
 
     fun clearStatusMessage() = _state.update { it.copy(statusMessage = null) }
     fun clearLoadError() = _state.update { it.copy(loadError = null) }
-    fun setShowCommandPalette(show: Boolean) = _state.update { it.copy(showCommandPalette = show) }
-    fun setShowCopyExportSheet(show: Boolean) = _state.update { it.copy(showCopyExportSheet = show) }
+    fun setShowCommandPalette(show: Boolean) {
+        _state.update { it.copy(showCommandPalette = show) }
+        updateTimelineInputLocked()
+    }
+    fun setShowCopyExportSheet(show: Boolean) {
+        _state.update { it.copy(showCopyExportSheet = show) }
+        updateTimelineInputLocked()
+    }
     fun toggleTrackSidebar() = _state.update { it.copy(trackSidebarVisible = !it.trackSidebarVisible) }
+    fun toggleTrackGutter() {
+        val next = !_state.value.trackGutterVisible
+        _state.update { it.copy(trackGutterVisible = next) }
+        if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeSetTrackGutterVisible(next)
+        }
+    }
     fun toggleJankOnly() = _state.update { it.copy(jankOnlyFilter = !it.jankOnlyFilter) }
     fun togglePinMainThreads() {
         _state.update { it.copy(pinMainThreads = !it.pinMainThreads) }
@@ -545,7 +586,7 @@ class MainViewModel(
 
     private fun updateTimelineInputLocked() {
         val st = _state.value
-        val locked = st.isSearchFocused || st.showProcessPickerSheet
+        val locked = st.isSearchFocused || st.showProcessPickerSheet || st.showCopyExportSheet || st.showCommandPalette
         if (NativeRendererBridge.isLoaded) {
             NativeRendererBridge.nativeSetInputLocked(locked)
         }
@@ -580,16 +621,19 @@ class MainViewModel(
         loadPollJob?.cancel()
         bugScanJob?.cancel()
 
+        _loadProgress.value = LoadProgressUi(
+            stageLabel = "Opening trace file…",
+            formatLabel = "",
+            fraction = 0.02f,
+        )
         _state.update {
             it.copy(
                 isLoadingTrace = true,
-                loadStageLabel = "Opening trace file…",
-                loadFormatLabel = "",
-                loadProgressFraction = 0.02f,
                 loadError = null,
                 selectedSlice = null,
                 areaSummaryText = null,
                 detailsDrawerVisible = false,
+                currentBugIndex = -1,
                 activeTab = AppTab.TIMELINE,
             )
         }
@@ -601,11 +645,10 @@ class MainViewModel(
             val handle = openResult.first
             val errorMsg = openResult.second
             if (handle <= 0L) {
+                _loadProgress.value = LoadProgressUi()
                 _state.update {
                     it.copy(
                         isLoadingTrace = false,
-                        loadStageLabel = "",
-                        loadProgressFraction = 0f,
                         loadError = errorMsg ?: "Could not open trace file (error $handle).",
                     )
                 }
@@ -624,12 +667,15 @@ class MainViewModel(
                 lastUploadedBytes = 0
                 lastUploadedIncludeFlame = false
             }
+            _loadProgress.value = LoadProgressUi(
+                stageLabel = "Detecting trace format…",
+                formatLabel = "",
+                fraction = 0.05f,
+            )
             _state.update {
                 it.copy(
                     traceHandle = handle,
                     isLoadingTrace = true,
-                    loadStageLabel = "Detecting trace format…",
-                    loadProgressFraction = 0.05f,
                     loadError = null,
                     summary = null,
                     processes = emptyList(),
@@ -637,6 +683,7 @@ class MainViewModel(
                     processPickerAppsOnly = true,
                     processPickerQuery = "",
                     report = AnalysisReportUi(),
+                    currentBugIndex = -1,
                 )
             }
             pollTraceLoad(handle)
@@ -800,24 +847,21 @@ class MainViewModel(
                 }
                 val frac = if (isReady) 1f else (percent / 100f).coerceIn(0.02f, 0.99f)
 
-                _state.update {
-                    it.copy(
-                        loadStageLabel = label,
-                        loadFormatLabel = fmt,
-                        loadProgressFraction = frac,
-                    )
-                }
+                _loadProgress.value = LoadProgressUi(
+                    stageLabel = label,
+                    formatLabel = fmt,
+                    fraction = frac,
+                )
 
                 if (isReady) {
                     loadOverviewAndDisplay(handle, progressMinNs, progressMaxNs)
                     break
                 }
                 if (isError) {
+                    _loadProgress.value = LoadProgressUi()
                     _state.update {
                         it.copy(
                             isLoadingTrace = false,
-                            loadStageLabel = "",
-                            loadProgressFraction = 0f,
                             loadError = err ?: "Failed to parse trace file.",
                         )
                     }
@@ -988,7 +1032,7 @@ class MainViewModel(
                 0L,
             )
             val parsed = parseAnalysisReport(raw)
-            _state.update { it.copy(report = parsed, isScanningBugs = false) }
+            _state.update { it.copy(report = parsed, isScanningBugs = false, currentBugIndex = -1) }
         }
     }
 
@@ -1155,20 +1199,61 @@ class MainViewModel(
 
     fun clearSelection() = dismissDetailsDrawer()
 
+    fun zoomIn() {
+        if (!NativeRendererBridge.isLoaded || _state.value.summary == null) return
+        NativeRendererBridge.nativeZoomByFactor(1.6f)
+        updateViewportHudNow()
+        onViewportGestureMoved()
+    }
+
+    fun zoomOut() {
+        if (!NativeRendererBridge.isLoaded || _state.value.summary == null) return
+        NativeRendererBridge.nativeZoomByFactor(0.625f)
+        updateViewportHudNow()
+        onViewportGestureMoved()
+    }
+
     fun resetZoomFitAll() {
         val summary = _state.value.summary ?: return
         val minNs = summary.startTsNs
         val maxNs = summary.endTsNs.coerceAtLeast(minNs + 1_000_000L)
         if (NativeRendererBridge.isLoaded) {
             NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
-            NativeRendererBridge.nativeFocusRange(minNs, maxNs, -1L)
+            NativeRendererBridge.nativeResetViewport()
         }
+        _viewportHudText.value = "${formatSpanCompact(maxNs - minNs)} window"
         refreshViewportBuffer(
             includeFlamegraph = false,
             overrideStartNs = minNs,
             overrideEndNs = maxNs,
             forceReload = true,
         )
+    }
+
+    fun jumpNextBug() {
+        stepBugFinding(delta = 1)
+    }
+
+    fun jumpPrevBug() {
+        stepBugFinding(delta = -1)
+    }
+
+    private fun stepBugFinding(delta: Int) {
+        val findings = _state.value.report.findings
+        if (findings.isEmpty()) {
+            postStatus("No bug findings in current selection")
+            return
+        }
+        val sorted = findings.sortedBy { it.tsNs }
+        val cur = _state.value.currentBugIndex
+        val next = when {
+            cur < 0 -> if (delta >= 0) 0 else sorted.lastIndex
+            else -> (cur + delta + sorted.size) % sorted.size
+        }
+        val bug = sorted[next]
+        _state.update { it.copy(currentBugIndex = next) }
+        jumpToTimeline(bug.tsNs, bug.durNs, bug.sliceId)
+        postStatus("Bug ${next + 1}/${sorted.size}: ${bug.title}")
     }
 
     fun refreshViewportBuffer(
@@ -1246,9 +1331,11 @@ class MainViewModel(
 
     fun jumpToTimeline(tsNs: Long, durNs: Long, sliceId: Long? = null) {
         val summary = _state.value.summary
-        val pad = (durNs.coerceAtLeast(1_000_000L) * 2L)
+        val minSpan = 25_000_000L
+        val effectiveDur = durNs.coerceAtLeast(minSpan)
+        val pad = effectiveDur / 2L
         val t0 = (tsNs - pad).coerceAtLeast(summary?.startTsNs ?: 0L)
-        val t1 = (tsNs + durNs + pad).coerceAtLeast(t0 + 1_000_000L)
+        val t1 = (tsNs + effectiveDur + pad).coerceAtLeast(t0 + minSpan)
         _state.update {
             it.copy(
                 activeTab = AppTab.TIMELINE,
@@ -1258,8 +1345,9 @@ class MainViewModel(
         }
         if (NativeRendererBridge.isLoaded) {
             NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
-            NativeRendererBridge.nativeFocusRange(t0, t1, -1L)
+            NativeRendererBridge.nativeFocusBug(tsNs, durNs.coerceAtLeast(1_000_000L), -1L)
         }
+        updateViewportHudNow()
         refreshViewportBuffer(includeFlamegraph = false, overrideStartNs = t0, overrideEndNs = t1)
         if (sliceId != null && sliceId > 0L) {
             loadSliceDetails(sliceId)
@@ -1658,15 +1746,15 @@ class MainViewModel(
 
     fun suggestedExportFileName(spec: ExportFormatSpec): String {
         return when (spec) {
-            ExportFormatSpec.ALL_APPS_BUGS_TXT -> "PT-bug-finder-all-app-bugs.txt"
+            ExportFormatSpec.ALL_APPS_BUGS_TXT -> "all-apps-bugs-ai-report.txt"
             ExportFormatSpec.SELECTED_APP_BUGS_TXT -> {
                 val rawPkg = _state.value.selectedProcess?.primaryLabel.orEmpty()
                 val safePkg = rawPkg
                     .replace(Regex("[^A-Za-z0-9._-]"), "_")
                     .trim('_')
-                    .take(48)
+                    .take(64)
                     .ifEmpty { "selected-app" }
-                "PT-bug-finder-$safePkg-bugs.txt"
+                "$safePkg-bugs-ai-report.txt"
             }
             else -> "pt_bug_finder_report.${spec.fileExt}"
         }
@@ -1871,19 +1959,44 @@ class MainViewModel(
         )
     }
 
+    private fun updateViewportHudNow() {
+        if (!NativeRendererBridge.isLoaded) return
+        val range = NativeRendererBridge.nativeGetViewRange()
+        if (range != null && range.size >= 2 && range[1] > range[0]) {
+            val label = "${formatSpanCompact(range[1] - range[0])} window"
+            if (_viewportHudText.value != label) {
+                _viewportHudText.value = label
+            }
+        }
+    }
+
+    private fun formatSpanCompact(spanNs: Long): String {
+        val ns = spanNs.coerceAtLeast(1L).toDouble()
+        return when {
+            ns >= 60_000_000_000.0 -> String.format(Locale.US, "%.1fm", ns / 60_000_000_000.0)
+            ns >= 1_000_000_000.0 -> String.format(Locale.US, "%.2fs", ns / 1_000_000_000.0)
+            ns >= 1_000_000.0 -> String.format(Locale.US, "%.1fms", ns / 1_000_000.0)
+            ns >= 1_000.0 -> String.format(Locale.US, "%.0fµs", ns / 1_000.0)
+            else -> "${spanNs}ns"
+        }
+    }
+
     private fun startPerfHudPolling() {
         perfPollJob = viewModelScope.launch(Dispatchers.Default) {
             var tick = 0
             while (true) {
                 if (NativeRendererBridge.isLoaded) {
                     val st = _state.value
-                    if (st.activeTab == AppTab.TIMELINE && st.traceHandle > 0L && NativeRendererBridge.nativeNeedsViewportRefresh()) {
-                        viewportSignalChannel.trySend(
-                            ViewportRequestSpec(
-                                includeFlamegraph = false,
-                                forceReload = false,
+                    if (st.activeTab == AppTab.TIMELINE && st.traceHandle > 0L) {
+                        updateViewportHudNow()
+                        if (NativeRendererBridge.nativeNeedsViewportRefresh()) {
+                            viewportSignalChannel.trySend(
+                                ViewportRequestSpec(
+                                    includeFlamegraph = false,
+                                    forceReload = false,
+                                )
                             )
-                        )
+                        }
                     }
                     if (tick % 2 == 0) {
                         val arr = NativeRendererBridge.nativeGetPerfStats()

@@ -11,7 +11,35 @@ pub const MIN_VALID_TRACE_TS_NS: i64 = 1_000_000;
 /// Maximum slice lookback window (10 s) used for B-Tree viewport queries and duration sanity checks.
 pub const MAX_SLICE_LOOKBACK_CAP_NS: i64 = 10_000_000_000;
 
+/// Thread-name source priority order (higher value wins; never downgraded by lower source).
+pub const THREAD_NAME_PRIO_TID_FALLBACK: u8 = 0;
+pub const THREAD_NAME_PRIO_MAIN_FALLBACK: u8 = 1;
+pub const THREAD_NAME_PRIO_WAKING: u8 = 2;
+pub const THREAD_NAME_PRIO_SCHED_SWITCH: u8 = 3;
+pub const THREAD_NAME_PRIO_PROC_TREE: u8 = 4;
+pub const THREAD_NAME_PRIO_TRACK_DESC: u8 = 5;
+
 static RAYON_INIT: Once = Once::new();
+
+/// Releases freed heap arenas back to the OS without risking crashes across Android 9–17
+/// (Scudo/jemalloc `M_PURGE` on Android Bionic; guarded `dlsym("malloc_trim")` on Linux).
+pub fn release_allocator_memory() {
+    #[cfg(target_os = "android")]
+    unsafe {
+        // Android Bionic M_PURGE = -101 (Scudo/jemalloc); returns 0 on success or -1 if unsupported.
+        const M_PURGE: libc::c_int = -101;
+        let _ = libc::mallopt(M_PURGE, 0);
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    unsafe {
+        type MallocTrimFn = extern "C" fn(libc::size_t) -> libc::c_int;
+        let sym = libc::dlsym(libc::RTLD_DEFAULT, b"malloc_trim\0".as_ptr() as *const libc::c_char);
+        if !sym.is_null() {
+            let trim: MallocTrimFn = std::mem::transmute(sym);
+            let _ = trim(0);
+        }
+    }
+}
 
 /// Initializes a single bounded global Rayon thread pool using POSIX `sysconf(_SC_NPROCESSORS_ONLN)`
 /// (clamped to `[2, 4]`) so Android 17 never hits `/sys/fs/cgroup` SELinux denials via `available_parallelism()`.

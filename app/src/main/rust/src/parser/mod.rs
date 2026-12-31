@@ -445,6 +445,8 @@ fn ingest_file(
         probe.st_size.max(progress.bytes_read.load(Ordering::Relaxed)),
         packets_lost,
     )?;
+    crate::viewport_bridge::clear_track_order_cache();
+    crate::models::release_allocator_memory();
 
     let bytes_read = progress.bytes_read.load(Ordering::Relaxed);
     progress

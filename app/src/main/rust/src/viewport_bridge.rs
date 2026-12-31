@@ -6,6 +6,7 @@
 //! matching 1:1 with C++20 `static_assert(sizeof(...))` declarations.
 
 use std::mem::size_of;
+use std::sync::{Mutex, OnceLock};
 
 use ahash::{AHashMap, AHashSet};
 use rusqlite::{params, types::Value, Connection};
@@ -30,6 +31,292 @@ const DEFAULT_VIEWPORT_HEIGHT_PX: f32 = 1_400.0;
 
 pub const VIEWPORT_MODE_TIMELINE: u8 = 0;
 pub const VIEWPORT_MODE_FLAMEGRAPH: u8 = 1;
+
+const MIN_SLICES_PER_TRACK: usize = 32;
+
+#[derive(Debug, Clone)]
+struct OrderedTrackEntry {
+    track_id: i64,
+    name: String,
+    kind: u32, // 0 = thread, 1 = counter, 2 = async/virtual
+    flags: u32,
+    upid: i32,
+    utid: i32,
+    is_pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackOrderKey {
+    start_ts_ns: i64,
+    end_ts_ns: i64,
+    db_track_count: i64,
+    target_upid: Option<i64>,
+}
+
+struct CachedTrackOrder {
+    key: TrackOrderKey,
+    entries: Vec<OrderedTrackEntry>,
+    active_cpus: Vec<i32>,
+    has_logcat_virtual: bool,
+}
+
+static TRACK_ORDER_CACHE: OnceLock<Mutex<Option<CachedTrackOrder>>> = OnceLock::new();
+
+fn track_order_store() -> &'static Mutex<Option<CachedTrackOrder>> {
+    TRACK_ORDER_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Invalidates the cached timeline track order (call on trace open, close, or memory trim).
+pub fn clear_track_order_cache() {
+    if let Ok(mut guard) = track_order_store().lock() {
+        *guard = None;
+    }
+}
+
+fn counter_sort_rank(name: &str) -> u8 {
+    match name {
+        "mem.rss" => 0,
+        "mem.rss.anon" => 1,
+        "mem.rss.file" => 2,
+        "mem.swap" => 3,
+        "oom_score_adj" => 4,
+        _ if name.starts_with("mem.") => 5,
+        _ if name.starts_with("CPU ") => 6,
+        _ => 7,
+    }
+}
+
+fn get_or_build_track_order(
+    conn: &Connection,
+    start_ts_ns: i64,
+    end_ts_ns: i64,
+    target_upid: Option<i64>,
+) -> (Vec<OrderedTrackEntry>, Vec<i32>, bool) {
+    let db_track_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM track", [], |r| r.get(0))
+        .unwrap_or(0);
+    let key = TrackOrderKey {
+        start_ts_ns,
+        end_ts_ns,
+        db_track_count,
+        target_upid,
+    };
+    if let Ok(guard) = track_order_store().lock() {
+        if let Some(ref cached) = *guard {
+            if cached.key == key {
+                return (
+                    cached.entries.clone(),
+                    cached.active_cpus.clone(),
+                    cached.has_logcat_virtual,
+                );
+            }
+        }
+    }
+
+    let mut entries: Vec<OrderedTrackEntry> = Vec::new();
+    let mut active_cpus: Vec<i32> = Vec::new();
+
+    // Group 1: CPU sched tracks (CPU 0..N).
+    if let Ok(mut cstmt) =
+        conn.prepare("SELECT DISTINCT cpu FROM sched WHERE cpu >= 0 ORDER BY cpu ASC LIMIT 32")
+    {
+        if let Ok(mut crows) = cstmt.query([]) {
+            while let Ok(Some(r)) = crows.next() {
+                if let Ok(cpu) = r.get::<_, i32>(0) {
+                    active_cpus.push(cpu);
+                    entries.push(OrderedTrackEntry {
+                        track_id: -(1000 + cpu as i64),
+                        name: format!("CPU {cpu}"),
+                        kind: 2,
+                        flags: 1,
+                        upid: 0,
+                        utid: 0,
+                        is_pinned: false,
+                    });
+                }
+            }
+        };
+    }
+
+    // Group 2: FrameTimeline jank track (strictly target_upid when selected).
+    let frame_count: i64 = match target_upid {
+        Some(u) => conn
+            .query_row(
+                "SELECT COUNT(*) FROM frame_timeline WHERE upid = ?1",
+                params![u],
+                |r| r.get(0),
+            )
+            .unwrap_or(0),
+        None => conn
+            .query_row("SELECT COUNT(*) FROM frame_timeline", [], |r| r.get(0))
+            .unwrap_or(0),
+    };
+    if frame_count > 0 {
+        entries.push(OrderedTrackEntry {
+            track_id: -2000,
+            name: String::from("FrameTimeline"),
+            kind: 2,
+            flags: 1,
+            upid: target_upid.unwrap_or(0) as i32,
+            utid: 0,
+            is_pinned: false,
+        });
+    }
+
+    // Collect slice counts per track so hot threads always rank first deterministically.
+    let mut slice_counts: AHashMap<i64, i64> = AHashMap::new();
+    match target_upid {
+        Some(u) => {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT s.track_id, COUNT(*) FROM slice s
+                 JOIN track tr ON tr.id = s.track_id
+                 WHERE tr.upid = ?1
+                 GROUP BY s.track_id",
+            ) {
+                if let Ok(mut rows) = stmt.query(params![u]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let (Ok(tid), Ok(cnt)) = (r.get::<_, i64>(0), r.get::<_, i64>(1)) {
+                            slice_counts.insert(tid, cnt);
+                        }
+                    }
+                };
+            }
+        }
+        None => {
+            if let Ok(mut stmt) = conn.prepare("SELECT track_id, COUNT(*) FROM slice GROUP BY track_id") {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let (Ok(tid), Ok(cnt)) = (r.get::<_, i64>(0), r.get::<_, i64>(1)) {
+                            slice_counts.insert(tid, cnt);
+                        }
+                    }
+                };
+            }
+        }
+    }
+
+    // Groups 3..6: Real tracks (main+RenderThread -> other slice-bearing -> counters -> zero-slice).
+    let mut ranked: Vec<(u8, u8, i64, String, OrderedTrackEntry)> = Vec::new();
+    let collect_row = |r: &rusqlite::Row<'_>,
+                       out: &mut Vec<(u8, u8, i64, String, OrderedTrackEntry)>,
+                       sc: &AHashMap<i64, i64>|
+     -> rusqlite::Result<()> {
+        let tid: i64 = r.get(0)?;
+        let name: String = r.get(1)?;
+        let ttype: String = r.get(2)?;
+        let upid: i32 = r.get(3)?;
+        let utid: i32 = r.get(4)?;
+        let is_main: i32 = r.get(5)?;
+        let cnt = sc.get(&tid).copied().unwrap_or(0);
+        let kind = match ttype.as_str() {
+            "counter" => 1u32,
+            "async" => 2u32,
+            _ => 0u32,
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_primary_ui = kind == 0 && (is_main != 0 || lower.contains("renderthread"));
+        let (group, subrank, neg_cnt) = if kind == 1 {
+            (5u8, counter_sort_rank(&name), 0i64)
+        } else if is_primary_ui {
+            let main_first = if is_main != 0 { 0u8 } else { 1u8 };
+            (3u8, main_first, -cnt)
+        } else if cnt > 0 {
+            (4u8, 0u8, -cnt)
+        } else {
+            (6u8, 0u8, 0i64)
+        };
+        let entry = OrderedTrackEntry {
+            track_id: tid,
+            name: name.clone(),
+            kind,
+            flags: 0,
+            upid,
+            utid,
+            is_pinned: false,
+        };
+        out.push((group, subrank, neg_cnt, name, entry));
+        Ok(())
+    };
+
+    match target_upid {
+        Some(u) => {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT tr.id, tr.name, tr.track_type, COALESCE(tr.upid, 0), COALESCE(tr.utid, 0), COALESCE(t.is_main_thread, 0)
+                 FROM track tr
+                 LEFT JOIN thread t ON t.utid = tr.utid
+                 WHERE tr.upid = ?1",
+            ) {
+                if let Ok(mut rows) = stmt.query(params![u]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let _ = collect_row(r, &mut ranked, &slice_counts);
+                    }
+                };
+            }
+        }
+        None => {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT tr.id, tr.name, tr.track_type, COALESCE(tr.upid, 0), COALESCE(tr.utid, 0), COALESCE(t.is_main_thread, 0)
+                 FROM track tr
+                 LEFT JOIN thread t ON t.utid = tr.utid",
+            ) {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        let _ = collect_row(r, &mut ranked, &slice_counts);
+                    }
+                };
+            }
+        }
+    }
+
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.track_id.cmp(&b.4.track_id))
+    });
+    for (_, _, _, _, entry) in ranked {
+        entries.push(entry);
+    }
+
+    let mut has_logcat_virtual = false;
+    if entries.is_empty() {
+        let log_count: i64 = match target_upid {
+            Some(u) => conn
+                .query_row(
+                    "SELECT COUNT(*) FROM android_logs WHERE upid = ?1",
+                    params![u],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0),
+            None => conn
+                .query_row("SELECT COUNT(*) FROM android_logs", [], |r| r.get(0))
+                .unwrap_or(0),
+        };
+        if log_count > 0 {
+            has_logcat_virtual = true;
+            entries.push(OrderedTrackEntry {
+                track_id: -3000,
+                name: String::from("Android Logcat"),
+                kind: 2,
+                flags: 1,
+                upid: target_upid.unwrap_or(0) as i32,
+                utid: 0,
+                is_pinned: false,
+            });
+        }
+    }
+
+    if let Ok(mut guard) = track_order_store().lock() {
+        *guard = Some(CachedTrackOrder {
+            key,
+            entries: entries.clone(),
+            active_cpus: active_cpus.clone(),
+            has_logcat_virtual,
+        });
+    }
+    (entries, active_cpus, has_logcat_virtual)
+}
 
 /// Optional culling parameters passed from `nativePopulateViewportBuffer`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -560,7 +847,8 @@ pub fn export_viewport_culled(
         let mut visible_track_ids: Vec<i64> = Vec::new();
         let mut visible_utids_set: AHashSet<i32> = AHashSet::new();
 
-        // Vertical track culling window (1 viewport above + 2 viewports below, strictly capped at 60).
+        // Stable, cached deterministic track ordering per `(trace, target_upid)` so
+        // `total_track_count` and every track's Y-offset never oscillate across frames/pans.
         let eff_vp_h = if filter.viewport_height_px > 0.0 {
             filter.viewport_height_px
         } else {
@@ -571,101 +859,62 @@ pub fn export_viewport_culled(
         } else {
             DEFAULT_TRACK_HEIGHT_PX
         };
+        let target_upid_opt = filter.target_upid.filter(|&u| u > 0);
+        let (ordered_tracks, active_cpus, has_logcat_virtual) =
+            get_or_build_track_order(conn, trace_lo, trace_hi, target_upid_opt);
+
+        total_track_count = ordered_tracks.len() as u32;
+        total_content_height_px = total_track_count as f32 * eff_trk_h;
+
+        // Vertical track culling window (1 viewport above + 2 viewports below, strictly capped at 60).
         let y_lo = (filter.scroll_y - eff_vp_h).max(0.0);
         let y_hi = filter.scroll_y + 2.0 * eff_vp_h;
         let first = (y_lo / eff_trk_h).floor().max(0.0) as usize;
         let last = (y_hi / eff_trk_h).ceil().max(first as f32) as usize;
-        let track_limit = last
-            .saturating_sub(first)
-            .saturating_add(1)
-            .clamp(1, MAX_VISIBLE_TRACKS) as i64;
-        let track_offset_rows = first as i64;
 
-        // Compute true total track count and world-space content height matching active filter.
-        total_track_count = if let Some(target_upid) = filter.target_upid.filter(|&u| u > 0) {
-            conn.query_row(
-                "SELECT COUNT(*) FROM track WHERE upid = ?1 OR upid IS NULL OR upid = 0",
-                params![target_upid],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            .max(0) as u32
-        } else {
-            conn.query_row("SELECT COUNT(*) FROM track", [], |r| r.get::<_, i64>(0))
-                .unwrap_or(0)
-                .max(0) as u32
-        };
-        total_content_height_px = total_track_count as f32 * eff_trk_h;
+        let mut selected_indices: Vec<usize> = Vec::with_capacity(MAX_VISIBLE_TRACKS);
+        let mut selected_set: AHashSet<usize> = AHashSet::new();
+        for (idx, tr) in ordered_tracks.iter().enumerate() {
+            if tr.is_pinned && selected_indices.len() < MAX_VISIBLE_TRACKS {
+                selected_indices.push(idx);
+                selected_set.insert(idx);
+            }
+        }
+        let end_idx = last.min(ordered_tracks.len().saturating_sub(1));
+        if !ordered_tracks.is_empty() && first < ordered_tracks.len() {
+            for idx in first..=end_idx {
+                if selected_indices.len() >= MAX_VISIBLE_TRACKS {
+                    break;
+                }
+                if selected_set.insert(idx) {
+                    selected_indices.push(idx);
+                }
+            }
+        }
+        selected_indices.sort_unstable();
 
-        let mut world_cursor = first as u32;
-        if let Some(target_upid) = filter.target_upid.filter(|&u| u > 0) {
-            let mut stmt = conn.prepare(
-                "SELECT tr.id, tr.name, tr.track_type, COALESCE(tr.upid, 0), COALESCE(tr.utid, 0)
-                 FROM track tr
-                 LEFT JOIN thread t ON t.utid = tr.utid
-                 WHERE tr.upid = ?1 OR tr.upid IS NULL OR tr.upid = 0
-                 ORDER BY
-                   CASE
-                     WHEN tr.upid = ?1 AND tr.track_type = 'thread' AND (COALESCE(t.is_main_thread, 0) = 1 OR tr.name LIKE '%RenderThread%') THEN 0
-                     WHEN tr.upid = ?1 AND tr.track_type IN ('thread', 'async') THEN 1
-                     WHEN tr.upid = ?1 AND tr.track_type = 'counter' THEN 2
-                     WHEN tr.track_type = 'counter' THEN 3
-                     ELSE 4
-                   END,
-                   tr.id ASC
-                 LIMIT ?2 OFFSET ?3",
-            )?;
-            if let Ok(mut rows) = stmt.query(params![target_upid, track_limit, track_offset_rows]) {
-                while let Ok(Some(r)) = rows.next() {
-                    if push_track_row(
-                        r,
-                        &mut pool,
-                        &mut track_idx_map,
-                        &mut visible_track_ids,
-                        &mut visible_utids_set,
-                        &mut tracks,
-                        world_cursor,
-                        eff_trk_h,
-                    )
-                    .is_ok()
-                    {
-                        world_cursor = world_cursor.saturating_add(1);
-                    }
-                }
-            };
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT tr.id, tr.name, tr.track_type, COALESCE(tr.upid, 0), COALESCE(tr.utid, 0)
-                 FROM track tr
-                 LEFT JOIN thread t ON t.utid = tr.utid
-                 ORDER BY
-                   CASE
-                     WHEN COALESCE(tr.upid, 0) > 0 AND tr.track_type = 'thread' AND (COALESCE(t.is_main_thread, 0) = 1 OR tr.name LIKE '%RenderThread%') THEN 0
-                     WHEN COALESCE(tr.upid, 0) > 0 AND tr.track_type IN ('thread', 'async') THEN 1
-                     WHEN tr.track_type = 'counter' THEN 2
-                     ELSE 3
-                   END,
-                   tr.id ASC
-                 LIMIT ?1 OFFSET ?2",
-            )?;
-            if let Ok(mut rows) = stmt.query(params![track_limit, track_offset_rows]) {
-                while let Ok(Some(r)) = rows.next() {
-                    if push_track_row(
-                        r,
-                        &mut pool,
-                        &mut track_idx_map,
-                        &mut visible_track_ids,
-                        &mut visible_utids_set,
-                        &mut tracks,
-                        world_cursor,
-                        eff_trk_h,
-                    )
-                    .is_ok()
-                    {
-                        world_cursor = world_cursor.saturating_add(1);
-                    }
-                }
-            };
+        for idx in selected_indices {
+            let entry = &ordered_tracks[idx];
+            let (no, nl) = pool.intern(&entry.name);
+            let local_idx = tracks.len() as u32;
+            track_idx_map.insert(entry.track_id, local_idx);
+            if entry.track_id > 0 && entry.kind != 1 {
+                visible_track_ids.push(entry.track_id);
+            }
+            if entry.utid > 0 {
+                visible_utids_set.insert(entry.utid);
+            }
+            tracks.push(BinaryTrack {
+                track_id: entry.track_id,
+                name_offset: no,
+                name_len: nl,
+                kind: entry.kind,
+                flags: entry.flags,
+                upid: entry.upid,
+                utid: entry.utid,
+                world_index: idx as u32,
+                y_offset: idx as f32 * eff_trk_h,
+            });
         }
 
         let visible_utids: Vec<i32> = visible_utids_set.into_iter().collect();
@@ -674,12 +923,13 @@ pub fn export_viewport_culled(
         let slice_lookback = win_start.saturating_sub(max_slice_dur);
 
         // Per-track fair slice budgeting via covering B-Tree `idx_slice_track_ts(track_id, ts, dur)`
-        // so track 0 never starves lower visible tracks.
+        // guaranteeing minimum 32 slices/track up to `MAX_TIMELINE_SLICES` (6,000).
         let mut slice_ids_visible: AHashSet<i64> = AHashSet::new();
         {
             let total_cap = max_slices.clamp(1, MAX_TIMELINE_SLICES);
             if !visible_track_ids.is_empty() {
-                let per_track_cap = (total_cap / visible_track_ids.len().max(1)).max(40) as i64;
+                let per_track_cap = (total_cap / visible_track_ids.len().max(1))
+                    .max(MIN_SLICES_PER_TRACK) as i64;
                 let mut stmt = conn.prepare(
                     "SELECT s.id, s.track_id, s.ts, s.dur, s.depth, s.name
                      FROM slice s
@@ -712,7 +962,7 @@ pub fn export_viewport_culled(
                         }
                     };
                 }
-            } else {
+            } else if target_upid_opt.is_none() && !has_logcat_virtual {
                 let mut stmt = conn.prepare(
                     "SELECT s.id, s.track_id, s.ts, s.dur, s.depth, s.name
                      FROM slice s
@@ -740,21 +990,9 @@ pub fn export_viewport_culled(
             }
         }
 
-        // Fair per-CPU sched distribution across ALL CPU cores inside [win_start, win_end].
+        // Fair per-CPU sched distribution across cached CPU cores inside [win_start, win_end].
         let mut cpu_ids: Vec<i32> = Vec::new();
         {
-            let mut active_cpus: Vec<i32> = Vec::new();
-            if let Ok(mut cstmt) =
-                conn.prepare("SELECT DISTINCT cpu FROM sched WHERE cpu >= 0 ORDER BY cpu ASC LIMIT 32")
-            {
-                if let Ok(mut crows) = cstmt.query([]) {
-                    while let Ok(Some(r)) = crows.next() {
-                        if let Ok(c) = r.get::<_, i32>(0) {
-                            active_cpus.push(c);
-                        }
-                    }
-                };
-            }
             if active_cpus.is_empty() {
                 let mut stmt = conn.prepare(
                     "SELECT ts, dur, cpu, prio, utid
@@ -837,7 +1075,7 @@ pub fn export_viewport_culled(
             };
         }
 
-        // Counter samples intersecting viewport (fair per-track distribution + global fallback).
+        // Counter samples strictly for visible counter tracks (never mutates track order mid-frame).
         let visible_counter_ids: Vec<i64> = tracks
             .iter()
             .filter(|tr| tr.kind == 1 && tr.track_id > 0)
@@ -871,31 +1109,9 @@ pub fn export_viewport_culled(
                 };
             }
         }
-        if counters.is_empty() {
-            let mut stmt = conn.prepare(
-                "SELECT ts, value, track_id FROM counter
-                 WHERE ts >= ?1 AND ts <= ?2
-                 ORDER BY ts ASC
-                 LIMIT ?3",
-            )?;
-            if let Ok(mut rows) =
-                stmt.query(params![win_start, win_end, MAX_TIMELINE_COUNTERS as i64])
-            {
-                while let Ok(Some(r)) = rows.next() {
-                    let _ = push_counter_row(
-                        r,
-                        &mut pool,
-                        &mut track_idx_map,
-                        &mut tracks,
-                        &mut counters,
-                        eff_trk_h,
-                    );
-                }
-            };
-        }
 
-        // FrameTimeline jank markers (includes late / >16.6ms frames, falls back to global display janks).
-        if let Some(target_upid) = filter.target_upid.filter(|&u| u > 0) {
+        // FrameTimeline jank markers (strictly isolated to `target_upid` when selected).
+        if let Some(target_upid) = target_upid_opt {
             let mut stmt = conn.prepare(
                 "SELECT ts, dur, pid, jank_type
                  FROM frame_timeline
@@ -915,8 +1131,7 @@ pub fn export_viewport_culled(
                     let _ = push_jank_row(r, &mut janks);
                 }
             };
-        }
-        if janks.is_empty() {
+        } else {
             let mut stmt = conn.prepare(
                 "SELECT ts, dur, pid, jank_type
                  FROM frame_timeline
@@ -969,61 +1184,24 @@ pub fn export_viewport_culled(
             }
         }
 
-        // Synthesize virtual CPU / FrameTimeline / Logcat tracks when explicit tracks are absent.
-        if !cpu_ids.is_empty() && tracks.is_empty() {
-            cpu_ids.sort_unstable();
-            for (idx, cpu) in cpu_ids.into_iter().enumerate() {
-                let (no, nl) = pool.intern(&format!("CPU {cpu}"));
-                tracks.push(BinaryTrack {
-                    track_id: -(1000 + cpu as i64),
-                    name_offset: no,
-                    name_len: nl,
-                    kind: 2,
-                    flags: 1,
-                    upid: 0,
-                    utid: 0,
-                    world_index: idx as u32,
-                    y_offset: idx as f32 * eff_trk_h,
-                });
-            }
-        }
-        if tracks.is_empty() && !janks.is_empty() {
-            let (no, nl) = pool.intern("FrameTimeline");
-            tracks.push(BinaryTrack {
-                track_id: -2000,
-                name_offset: no,
-                name_len: nl,
-                kind: 2,
-                flags: 1,
-                upid: 0,
-                utid: 0,
-                world_index: 0,
-                y_offset: 0.0,
-            });
-        }
-        if tracks.is_empty() {
-            let log_count: i64 = conn
-                .query_row("SELECT COUNT(*) FROM android_logs", [], |r| r.get(0))
-                .unwrap_or(0);
-            if log_count > 0 {
-                let (no, nl) = pool.intern("Android Logcat");
-                tracks.push(BinaryTrack {
-                    track_id: -3000,
-                    name_offset: no,
-                    name_len: nl,
-                    kind: 2,
-                    flags: 1,
-                    upid: 0,
-                    utid: 0,
-                    world_index: 0,
-                    y_offset: 0.0,
-                });
-                let mut stmt = conn.prepare(
-                    "SELECT id, ts, tag, msg FROM android_logs
-                     WHERE ts >= ?1 AND ts <= ?2
-                     ORDER BY ts ASC LIMIT 1200",
-                )?;
-                if let Ok(mut rows) = stmt.query(params![win_start, win_end]) {
+        // Populate virtual Android Logcat slices only when logcat is the sole cached track.
+        if has_logcat_virtual {
+            let sql = if target_upid_opt.is_some() {
+                "SELECT id, ts, tag, msg FROM android_logs
+                 WHERE upid = ?3 AND ts >= ?1 AND ts <= ?2
+                 ORDER BY ts ASC LIMIT 1200"
+            } else {
+                "SELECT id, ts, tag, msg FROM android_logs
+                 WHERE ts >= ?1 AND ts <= ?2
+                 ORDER BY ts ASC LIMIT 1200"
+            };
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                let qres = if let Some(u) = target_upid_opt {
+                    stmt.query(params![win_start, win_end, u])
+                } else {
+                    stmt.query(params![win_start, win_end])
+                };
+                if let Ok(mut rows) = qres {
                     while let Ok(Some(r)) = rows.next() {
                         let lid: i64 = r.get(0).unwrap_or(0);
                         let lts: i64 = r.get(1).unwrap_or(0);
@@ -1049,10 +1227,6 @@ pub fn export_viewport_culled(
                     }
                 };
             }
-        }
-        if total_track_count < tracks.len() as u32 {
-            total_track_count = tracks.len() as u32;
-            total_content_height_px = total_track_count as f32 * eff_trk_h;
         }
     }
 

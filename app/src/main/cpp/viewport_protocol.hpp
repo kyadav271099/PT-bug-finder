@@ -45,6 +45,9 @@ inline constexpr std::uint32_t kTrackKindThread = 0u;
 inline constexpr std::uint32_t kTrackKindCounter = 1u;
 inline constexpr std::uint32_t kTrackKindAsync = 2u;
 
+// Track flags emitted by Rust viewport_bridge.rs.
+inline constexpr std::uint32_t kTrackFlagVirtual = 1u << 0;
+
 // Slice flags.
 inline constexpr std::uint16_t kSliceFlagInstant = 1u << 0;
 inline constexpr std::uint16_t kSliceFlagJank = 1u << 1;
@@ -194,10 +197,17 @@ static_assert(sizeof(BinaryCounterPoint) == 24, "BinaryCounterPoint must be 24 b
 static_assert(sizeof(BinaryJankMarker) == 32, "BinaryJankMarker must be 32 bytes");
 static_assert(sizeof(BinaryFlowEdge) == 24, "BinaryFlowEdge must be 24 bytes");
 static_assert(sizeof(BinaryFlameRect) == 32, "BinaryFlameRect must be 32 bytes");
+static_assert(offsetof(ViewportHeader, ts_start_ns) == 16, "ViewportHeader::ts_start_ns offset mismatch");
+static_assert(offsetof(ViewportHeader, ts_end_ns) == 24, "ViewportHeader::ts_end_ns offset mismatch");
+static_assert(offsetof(ViewportHeader, track_offset) == 32, "ViewportHeader::track_offset offset mismatch");
+static_assert(offsetof(ViewportHeader, string_pool_offset) == 96, "ViewportHeader::string_pool_offset offset mismatch");
+static_assert(offsetof(ViewportHeader, string_pool_bytes) == 100, "ViewportHeader::string_pool_bytes offset mismatch");
 static_assert(offsetof(ViewportHeader, total_track_count) == 104, "ViewportHeader::total_track_count offset mismatch");
 static_assert(offsetof(ViewportHeader, total_content_height_px) == 108, "ViewportHeader::total_content_height_px offset mismatch");
 static_assert(offsetof(BinaryTrack, world_index) == 32, "BinaryTrack::world_index offset mismatch");
 static_assert(offsetof(BinaryTrack, y_offset) == 36, "BinaryTrack::y_offset offset mismatch");
+static_assert(offsetof(BinarySlice, ts_start_ns) == 16, "BinarySlice::ts_start_ns offset mismatch");
+static_assert(offsetof(BinarySlice, dur_ns) == 24, "BinarySlice::dur_ns offset mismatch");
 
 /// Non-owning validated view into a binary viewport buffer.
 struct ViewportView {
@@ -358,7 +368,7 @@ inline bool parse_viewport_buffer(const void* data, std::size_t byte_len, Viewpo
     return parse_viewport_buffer_ex(data, byte_len, out, nullptr, nullptr);
 }
 
-/// Converts Rust ARGB-packed `0xAARRGGBB` u32 into shader-ready float4 RGBA (linearized lightly).
+/// Converts Rust ARGB-packed `0xAARRGGBB` u32 into shader-ready float4 RGBA.
 inline void unpack_argb(std::uint32_t argb, float& r, float& g, float& b, float& a) noexcept {
     constexpr float kInv255 = 1.0f / 255.0f;
     a = static_cast<float>((argb >> 24) & 0xFFu) * kInv255;

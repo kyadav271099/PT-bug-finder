@@ -26,8 +26,8 @@ struct AnalysisScope {
 impl AnalysisScope {
     fn slice_filter(&self, alias: &str) -> String {
         let mut conds = Vec::new();
-        if let Some(u) = self.upid {
-            conds.push(format!("{alias}.upid = {u}"));
+        if let Some(u) = self.upid.filter(|&u| u > 0) {
+            conds.push(format!("{alias}.upid = {u} AND {alias}.upid > 0"));
         }
         if let Some(t0) = self.ts_start {
             conds.push(format!("({alias}.ts + {alias}.dur) >= {t0}"));
@@ -40,8 +40,8 @@ impl AnalysisScope {
 
     fn simple_filter(&self, ts_col: &str, upid_col: &str) -> String {
         let mut conds = Vec::new();
-        if let Some(u) = self.upid {
-            conds.push(format!("{upid_col} = {u}"));
+        if let Some(u) = self.upid.filter(|&u| u > 0) {
+            conds.push(format!("{upid_col} = {u} AND {upid_col} > 0"));
         }
         if let Some(t0) = self.ts_start {
             conds.push(format!("{ts_col} >= {t0}"));
@@ -70,6 +70,7 @@ pub fn analyze_trace(
     } else {
         86_400_000_000_000
     };
+    let target_upid = target_upid.filter(|&u| u > 0);
     let scope = AnalysisScope {
         upid: target_upid,
         ts_start,
@@ -142,11 +143,21 @@ pub fn analyze_trace(
             };
         }
         let mut tid_to_upid: AHashMap<i32, i64> = AHashMap::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT tid, upid FROM thread WHERE upid > 0") {
+        let mut real_thread_names: AHashMap<i32, String> = AHashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT tid, upid, COALESCE(name, '') FROM thread") {
             if let Ok(mut rows) = stmt.query([]) {
                 while let Ok(Some(r)) = rows.next() {
-                    if let (Ok(tid), Ok(upid)) = (r.get::<_, i32>(0), r.get::<_, i64>(1)) {
-                        tid_to_upid.insert(tid, upid);
+                    if let (Ok(tid), Ok(upid), Ok(tname)) = (
+                        r.get::<_, i32>(0),
+                        r.get::<_, i64>(1),
+                        r.get::<_, String>(2),
+                    ) {
+                        if upid > 0 {
+                            tid_to_upid.insert(tid, upid);
+                        }
+                        if !tname.is_empty() && !tname.starts_with("tid_") {
+                            real_thread_names.insert(tid, tname);
+                        }
                     }
                 }
             };
@@ -158,11 +169,12 @@ pub fn analyze_trace(
                     f.upid = tid_to_upid
                         .get(&f.tid)
                         .or_else(|| pid_to_upid.get(&f.tid))
-                        .copied();
+                        .copied()
+                        .filter(|&u| u > 0);
                 }
             }
             if f.package_name.is_empty() {
-                if let Some(u) = f.upid {
+                if let Some(u) = f.upid.filter(|&u| u > 0) {
                     if let Some((_pid, pkg, disp, _is_app)) = proc_info.get(&u) {
                         f.package_name = if !pkg.is_empty() {
                             pkg.clone()
@@ -173,7 +185,9 @@ pub fn analyze_trace(
                 }
             }
             if f.thread_name.is_empty() || f.thread_name.starts_with("tid_") {
-                if let Some(u) = f.upid {
+                if let Some(real) = real_thread_names.get(&f.tid) {
+                    f.thread_name = real.clone();
+                } else if let Some(u) = f.upid.filter(|&u| u > 0) {
                     if let Some((pid, _, _, _)) = proc_info.get(&u) {
                         if *pid > 0 && f.tid == *pid {
                             f.thread_name = String::from("main");
@@ -181,6 +195,11 @@ pub fn analyze_trace(
                     }
                 }
             }
+        }
+
+        // Strict single-app isolation double-assert: NEVER allow upid=0, None, or foreign apps.
+        if let Some(req_upid) = target_upid {
+            findings.retain(|f| f.upid == Some(req_upid));
         }
 
         let mut per_app: AHashMap<i64, (usize, usize, usize, usize)> = AHashMap::new();
@@ -222,6 +241,12 @@ pub fn analyze_trace(
                 .then_with(|| b.total_findings.cmp(&a.total_findings))
                 .then_with(|| a.pid.cmp(&b.pid))
         });
+    }
+
+    // Final strict isolation guard (defense-in-depth if DB open failed above).
+    if let Some(req_upid) = target_upid {
+        findings.retain(|f| f.upid == Some(req_upid));
+        app_health_scores.retain(|h| h.upid == req_upid);
     }
 
     // Sort highest severity first, then longest duration.
@@ -1213,38 +1238,40 @@ fn detect_cpu_thermal_and_overhead(
         });
     }
 
-    // CPU frequency drop check (potential thermal throttling).
-    let freq_sql =
-        "SELECT tr.name, MIN(c.value), MAX(c.value), MAX(c.ts)
-         FROM counter c
-         JOIN track tr ON tr.id = c.track_id
-         WHERE tr.name LIKE 'CPU % Frequency'
-         GROUP BY tr.id
-         HAVING MAX(c.value) > 0 AND (MIN(c.value) / MAX(c.value)) < 0.45";
-    let mut fstmt = conn.prepare(freq_sql)?;
-    let mut frows = fstmt.query([])?;
-    while let Some(r) = frows.next()? {
-        let name: String = r.get(0)?;
-        let min_f: f64 = r.get(1)?;
-        let max_f: f64 = r.get(2)?;
-        let ts: i64 = r.get(3)?;
-        let pct = (min_f / max_f) * 100.0;
-        out.push(BugFinding {
-            id: String::new(),
-            severity: Severity::Low,
-            category: String::from("CPU, Thermal & Threading"),
-            title: format!("Wide CPU frequency swing on {name} (down to {pct:.0}% peak)"),
-            ts_ns: ts,
-            dur_ns: 0,
-            thread_name: name,
-            tid: 0,
-            slice_id: None,
-            upid: None,
-            package_name: String::new(),
-            evidence_summary: format!("Frequency ranged from {min_f:.0} kHz to {max_f:.0} kHz."),
-            root_cause: "Possible DVFS idle scaling or thermal throttling during sustained load.".into(),
-            improvement_action: "Monitor AThermalManager headroom and shed background rendering/analysis work when thermal headroom tightens.".into(),
-        });
+    // CPU frequency drop check (global telemetry only — skip on single-app isolated scans).
+    if scope.upid.is_none() {
+        let freq_sql =
+            "SELECT tr.name, MIN(c.value), MAX(c.value), MAX(c.ts)
+             FROM counter c
+             JOIN track tr ON tr.id = c.track_id
+             WHERE tr.name LIKE 'CPU % Frequency'
+             GROUP BY tr.id
+             HAVING MAX(c.value) > 0 AND (MIN(c.value) / MAX(c.value)) < 0.45";
+        let mut fstmt = conn.prepare(freq_sql)?;
+        let mut frows = fstmt.query([])?;
+        while let Some(r) = frows.next()? {
+            let name: String = r.get(0)?;
+            let min_f: f64 = r.get(1)?;
+            let max_f: f64 = r.get(2)?;
+            let ts: i64 = r.get(3)?;
+            let pct = (min_f / max_f) * 100.0;
+            out.push(BugFinding {
+                id: String::new(),
+                severity: Severity::Low,
+                category: String::from("CPU, Thermal & Threading"),
+                title: format!("Wide CPU frequency swing on {name} (down to {pct:.0}% peak)"),
+                ts_ns: ts,
+                dur_ns: 0,
+                thread_name: name,
+                tid: 0,
+                slice_id: None,
+                upid: None,
+                package_name: String::new(),
+                evidence_summary: format!("Frequency ranged from {min_f:.0} kHz to {max_f:.0} kHz."),
+                root_cause: "Possible DVFS idle scaling or thermal throttling during sustained load.".into(),
+                improvement_action: "Monitor AThermalManager headroom and shed background rendering/analysis work when thermal headroom tightens.".into(),
+            });
+        }
     }
 
     // Excessive thread churn detection (excluding synthetic unmapped upid = 0).

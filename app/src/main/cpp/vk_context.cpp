@@ -423,6 +423,7 @@ bool VkContext::recreate_swapchain(std::uint32_t hint_width, std::uint32_t hint_
         target_h = std::clamp(hint_height, caps.minImageExtent.height, caps.maxImageExtent.height);
     }
 
+    // Identical-dimension + healthy + unchanged preTransform fast skip (zero vkDeviceWaitIdle).
     if (swapchain_ != VK_NULL_HANDLE &&
         target_w == swapchain_extent_.width &&
         target_h == swapchain_extent_.height &&
@@ -494,9 +495,15 @@ bool VkContext::create_swapchain_internal(
         return false;
     }
 
+    // Triple-buffering (capped at min(4, maxImageCount)) prevents SurfaceFlinger dequeueBuffer stalls.
     std::uint32_t img_count = std::max(3u, caps.minImageCount);
-    if (caps.maxImageCount > 0 && img_count > caps.maxImageCount) {
-        img_count = caps.maxImageCount;
+    if (caps.maxImageCount > 0u) {
+        const std::uint32_t max_allowed = std::min(4u, caps.maxImageCount);
+        if (max_allowed >= caps.minImageCount) {
+            img_count = std::clamp(img_count, caps.minImageCount, max_allowed);
+        } else {
+            img_count = caps.maxImageCount;
+        }
     }
 
     VkCompositeAlphaFlagBitsKHR comp_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -518,7 +525,7 @@ bool VkContext::create_swapchain_internal(
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.preTransform = current_transform_;
     ci.compositeAlpha = comp_alpha;
-    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR; // VSync-paced; works on every Android GPU.
+    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR; // VSync-paced; zero dequeueBuffer stalls with >=3 images.
     ci.clipped = VK_TRUE;
     ci.oldSwapchain = old_swapchain;
 

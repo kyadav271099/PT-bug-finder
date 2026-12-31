@@ -12,9 +12,9 @@
 namespace ptbf::vk {
 
 /// Manages Vulkan Instance, Physical/Logical Device, Surface, Swapchain (honoring
-/// `currentTransform` preTransform), persistent VkPipelineCache, dynamic rendering
-/// vs VkRenderPass fallback, VK_EXT_host_image_copy / Vulkan 1.4 Host Image Copy,
-/// and GPU timestamp query pool.
+/// `currentTransform` preTransform, `VK_PRESENT_MODE_FIFO_KHR`, and `minImageCount >= 3`),
+/// persistent VkPipelineCache, dynamic rendering vs VkRenderPass fallback,
+/// VK_EXT_host_image_copy / Vulkan 1.4 Host Image Copy, and GPU timestamp query pool.
 /// Device and pipeline cache stay warm across surface detach/re-attach cycles.
 class VkContext {
 public:
@@ -35,6 +35,8 @@ public:
     void detach_surface() noexcept;
 
     /// Race-free swapchain recreation on resize / rotation / App Bubble transform change.
+    /// Skips immediately (zero `vkDeviceWaitIdle`) when extent and preTransform are unchanged
+    /// and swapchain is healthy.
     bool recreate_swapchain(std::uint32_t hint_width, std::uint32_t hint_height);
 
     /// Persists VkPipelineCache to disk (`vk_pipeline_cache.bin`).

@@ -29,7 +29,8 @@ use crate::models::{
 use crate::parser::{ingest_from_fd_named, ingest_from_path_named};
 use crate::query::{compute_pivot, list_presets, run_sql};
 use crate::viewport_bridge::{
-    export_viewport_culled, ViewportFilter, VIEWPORT_MODE_FLAMEGRAPH, VIEWPORT_MODE_TIMELINE,
+    clear_track_order_cache, export_viewport_culled, ViewportFilter, VIEWPORT_MODE_FLAMEGRAPH,
+    VIEWPORT_MODE_TIMELINE,
 };
 
 const BUG_SCAN_IDLE: u8 = 0;
@@ -534,6 +535,10 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         init_logger();
+        if level >= 40 {
+            clear_track_order_cache();
+            crate::models::release_allocator_memory();
+        }
         if let Ok(map) = handle_map().lock() {
             let mut db_count = 0usize;
             for handle in map.values() {
@@ -740,6 +745,7 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
     handle_id: jlong,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        clear_track_order_cache();
         if let Ok(mut map) = handle_map().lock() {
             if let Some(handle) = map.remove(&handle_id) {
                 handle.progress.cancel();
@@ -748,6 +754,7 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
                 }
             }
         }
+        crate::models::release_allocator_memory();
     }));
 }
 
@@ -1344,9 +1351,15 @@ fn resolve_export_report(
             Some(r) if r.target_upid.is_none() => Ok(r),
             _ => ensure_report(handle, None, None, None),
         },
-        ExportFormat::SelectedAppBugsTxt => match cached {
-            Some(r) if r.target_upid == opts.target_upid || r.target_upid.is_none() => Ok(r),
-            _ => ensure_report(handle, opts.target_upid, None, None),
+        ExportFormat::SelectedAppBugsTxt => match opts.target_upid.filter(|&u| u > 0) {
+            Some(target) => match cached {
+                Some(r) if r.target_upid == Some(target) => Ok(r),
+                _ => ensure_report(handle, Some(target), None, None),
+            },
+            None => match cached {
+                Some(r) => Ok(r),
+                None => ensure_report(handle, None, None, None),
+            },
         },
         _ => match cached {
             Some(r) => Ok(r),

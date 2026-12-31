@@ -43,12 +43,19 @@ fun VulkanTimelineSurfaceView(
         factory = { context ->
             val uiDensity = context.resources.displayMetrics.density.coerceIn(1f, 6f)
             SurfaceView(context).apply {
+                setWillNotDraw(true)
+                setZOrderOnTop(false)
+
                 val pollBounds = LongArray(6)
                 var flingTicksRemaining = 0
                 var stableTicks = 0
                 var lastStartNs = Long.MIN_VALUE
                 var lastEndNs = Long.MIN_VALUE
                 var lastScrollBits = Long.MIN_VALUE
+                var lastReportedW = -1
+                var lastReportedH = -1
+                var lastReportedDensity = -1f
+                var surfaceAttached = false
 
                 val flingPollRunnable = object : Runnable {
                     override fun run() {
@@ -98,12 +105,17 @@ fun VulkanTimelineSurfaceView(
 
                 val callback = object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
-                        if (NativeRendererBridge.isLoaded) {
-                            val w = width.coerceAtLeast(1)
-                            val h = height.coerceAtLeast(1)
-                            if (w > 1 && h > 1) {
-                                currentOnViewportSizeChanged(w.toFloat(), h.toFloat())
-                            }
+                        if (!NativeRendererBridge.isLoaded) return
+                        val w = width.coerceAtLeast(1)
+                        val h = height.coerceAtLeast(1)
+                        if (w > 1 && h > 1) {
+                            currentOnViewportSizeChanged(w.toFloat(), h.toFloat())
+                            lastReportedW = w
+                            lastReportedH = h
+                            lastReportedDensity = resources.displayMetrics.density.coerceIn(1f, 6f)
+                        }
+                        if (!surfaceAttached && holder.surface != null && holder.surface.isValid) {
+                            surfaceAttached = true
                             NativeRendererBridge.nativeSurfaceCreated(holder.surface, w, h)
                             currentOnSurfaceReady()
                         }
@@ -113,13 +125,28 @@ fun VulkanTimelineSurfaceView(
                         if (!NativeRendererBridge.isLoaded) return
                         if (width <= 1 || height <= 1) return
                         val d = resources.displayMetrics.density.coerceIn(1f, 6f)
+                        if (surfaceAttached && width == lastReportedW && height == lastReportedH && d == lastReportedDensity) {
+                            return
+                        }
+                        lastReportedW = width
+                        lastReportedH = height
+                        lastReportedDensity = d
                         currentOnViewportSizeChanged(width.toFloat(), height.toFloat())
-                        NativeRendererBridge.nativeSurfaceChanged(width, height, d)
+                        if (!surfaceAttached && holder.surface != null && holder.surface.isValid) {
+                            surfaceAttached = true
+                            NativeRendererBridge.nativeSurfaceCreated(holder.surface, width, height)
+                        } else {
+                            NativeRendererBridge.nativeSurfaceChanged(width, height, d)
+                        }
                         currentOnSurfaceReady()
                     }
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
                         cancelFlingPoll()
+                        surfaceAttached = false
+                        lastReportedW = -1
+                        lastReportedH = -1
+                        lastReportedDensity = -1f
                         if (NativeRendererBridge.isLoaded) {
                             NativeRendererBridge.nativeSurfaceDestroyed()
                         }
@@ -128,11 +155,14 @@ fun VulkanTimelineSurfaceView(
                 tag = callback to flingPollRunnable
                 holder.addCallback(callback)
 
-                // If the Activity already owns an active valid surface when factory executes, attach now.
+                // If the Activity already owns an active valid surface when factory executes, attach once.
                 if (holder.surface != null && holder.surface.isValid && width > 1 && height > 1 && NativeRendererBridge.isLoaded) {
+                    surfaceAttached = true
+                    lastReportedW = width
+                    lastReportedH = height
+                    lastReportedDensity = uiDensity
                     currentOnViewportSizeChanged(width.toFloat(), height.toFloat())
                     NativeRendererBridge.nativeSurfaceCreated(holder.surface, width, height)
-                    NativeRendererBridge.nativeSurfaceChanged(width, height, uiDensity)
                     currentOnSurfaceReady()
                 }
 

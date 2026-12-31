@@ -110,6 +110,7 @@ public:
         pending_height_ = height;
         surface_op_ = SurfaceOp::Attach;
         consecutive_acquire_timeouts_ = 0u;
+        consecutive_suboptimal_recreates_ = 0u;
         controller_.set_viewport_size(static_cast<float>(width), static_cast<float>(height), density_);
         controller_.mark_dirty();
         wake_locked();
@@ -142,6 +143,7 @@ public:
             surface_op_ = SurfaceOp::Resize;
         }
         consecutive_acquire_timeouts_ = 0u;
+        consecutive_suboptimal_recreates_ = 0u;
         // Horizontal [viewStartNs, viewEndNs] stays strictly invariant on surface resize.
         controller_.set_viewport_size(static_cast<float>(width), static_cast<float>(height), density_);
         controller_.mark_dirty();
@@ -384,6 +386,7 @@ private:
                 controller_.mark_dirty();
                 last_frame_ns_ = 0;
                 consecutive_acquire_timeouts_ = 0u;
+                consecutive_suboptimal_recreates_ = 0u;
                 surface_attached_.store(true, std::memory_order_release);
                 adpf_.reset_frame_rate_cache();
                 adpf_.request_vsync(&RendererEngine::vsync_callback, this);
@@ -409,6 +412,7 @@ private:
                     controller_.set_viewport_size(lw, lh, density_);
                     controller_.mark_dirty();
                     consecutive_acquire_timeouts_ = 0u;
+                    consecutive_suboptimal_recreates_ = 0u;
                     if (surface_attached_.load(std::memory_order_acquire)) {
                         adpf_.request_vsync(&RendererEngine::vsync_callback, this);
                     }
@@ -419,6 +423,7 @@ private:
             vsync_fired_.store(false, std::memory_order_release);
             last_frame_ns_ = 0;
             consecutive_acquire_timeouts_ = 0u;
+            consecutive_suboptimal_recreates_ = 0u;
             vk_ctx_.detach_surface();
             adpf_.reset_frame_rate_cache();
             if (active_window_ != nullptr) {
@@ -479,6 +484,9 @@ private:
 
         if (render_status == ptbf::vk::FrameRenderStatus::Presented) {
             consecutive_acquire_timeouts_ = 0u;
+            if (!need_recreate) {
+                consecutive_suboptimal_recreates_ = 0u;
+            }
         }
 
         if (need_recreate && surface_attached_.load(std::memory_order_acquire) && active_window_ != nullptr) {
@@ -487,7 +495,10 @@ private:
             if (vk_ctx_.recreate_swapchain(rw, rh) && renderer_->needs_pipeline_rebuild(vk_ctx_.swapchain_format())) {
                 renderer_->rebuild_pipelines();
             }
-            controller_.mark_dirty();
+            if (consecutive_suboptimal_recreates_ < 2u) {
+                ++consecutive_suboptimal_recreates_;
+                controller_.mark_dirty();
+            }
         }
 
         const std::int64_t cpu_end_ns = now_monotonic_ns();
@@ -616,6 +627,7 @@ private:
     std::uint64_t surface_ack_done_ = 0;
     int trim_pending_level_ = -1;
     std::uint32_t consecutive_acquire_timeouts_ = 0u;
+    std::uint32_t consecutive_suboptimal_recreates_ = 0u;
 
     std::int64_t start_ns_ = 0;
     std::int64_t last_frame_ns_ = 0;
@@ -871,7 +883,7 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeHitTest(
         auto& eng = get_engine();
         const auto hit = eng.controller().hit_test(static_cast<float>(x_px), static_cast<float>(y_px));
         if (hit.item_type != ptbf::proto::kHitNone) {
-            eng.controller().set_selected_item(hit.item_type, hit.item_id);
+            eng.controller().set_selected_item_at(hit.item_type, hit.item_id, hit.ts_ns);
         } else {
             // Empty-space tap clears active selection highlight so info drawer dismisses cleanly.
             eng.controller().set_selected_item(ptbf::proto::kHitNone, -1);
@@ -904,6 +916,59 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeFocusRange
             static_cast<std::int64_t>(ts_end_ns),
             static_cast<std::int64_t>(track_id)
         );
+        eng.request_render();
+    } catch (...) {
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeZoomByFactor(
+    JNIEnv* /*env*/, jobject /*thiz*/, jfloat factor
+) {
+    try {
+        auto& eng = get_engine();
+        if (eng.controller().zoom_by_factor(static_cast<float>(factor))) {
+            eng.request_render();
+        }
+    } catch (...) {
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeResetViewport(
+    JNIEnv* /*env*/, jobject /*thiz*/
+) {
+    try {
+        auto& eng = get_engine();
+        eng.controller().reset_viewport();
+        eng.request_render();
+    } catch (...) {
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeFocusBug(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong ts_ns, jlong dur_ns, jlong track_id
+) {
+    try {
+        auto& eng = get_engine();
+        eng.controller().focus_bug(
+            static_cast<std::int64_t>(ts_ns),
+            static_cast<std::int64_t>(dur_ns),
+            static_cast<std::int64_t>(track_id)
+        );
+        eng.request_render();
+    } catch (...) {
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSetTrackGutterVisible(
+    JNIEnv* /*env*/, jobject /*thiz*/, jboolean visible
+) {
+    try {
+        auto& eng = get_engine();
+        eng.controller().set_track_gutter_visible(visible == JNI_TRUE);
         eng.request_render();
     } catch (...) {
     }

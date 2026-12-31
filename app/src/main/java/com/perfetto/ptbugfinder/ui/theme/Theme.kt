@@ -50,7 +50,7 @@ private val DarkColorScheme = darkColorScheme(
     surfaceTint = Color.Transparent,
     outline = Color(0xFF334155),
     outlineVariant = Color(0xFF1E293B),
-    scrim = Color(0x99000000),
+    scrim = Color(0xB3000000),
 )
 
 private val LightColorScheme = lightColorScheme(
@@ -76,7 +76,7 @@ private val LightColorScheme = lightColorScheme(
     surfaceTint = Color.Transparent,
     outline = Color(0xFF94A3B8),
     outlineVariant = Color(0xFFCBD5E1),
-    scrim = Color(0x99000000),
+    scrim = Color(0xB3000000),
 )
 
 val PtTypography = Typography(
@@ -104,7 +104,7 @@ object PtSemanticColors {
     val Medium = Color(0xFFF59E0B)
     val Low = Color(0xFF38BDF8)
     val Healthy = Color(0xFF10B981)
-    val ModalScrim = Color(0x99000000)
+    val ModalScrim = Color(0xB3000000)
 }
 
 @Composable

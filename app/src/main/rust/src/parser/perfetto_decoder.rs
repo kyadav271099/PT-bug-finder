@@ -14,6 +14,8 @@ use crate::models::{
     CounterRecord, EngineError, EngineResult, FlowRecord, FrameTimelineRecord,
     HeapGraphObjectRecord, HeapGraphReferenceRecord, PackageRecord, ParseProgress, SchedRecord,
     SliceRecord, ThreadStateKind, ThreadStateRecord, MIN_VALID_TRACE_TS_NS,
+    THREAD_NAME_PRIO_PROC_TREE, THREAD_NAME_PRIO_SCHED_SWITCH, THREAD_NAME_PRIO_TRACK_DESC,
+    THREAD_NAME_PRIO_WAKING,
 };
 use crate::parser::proto_wire::{
     decode_packed_i32s, decode_packed_i64s, decode_packed_u32s, decode_packed_varints, ProtoReader,
@@ -187,6 +189,8 @@ pub struct PerfettoDecoder {
     pub packets_decoded: u64,
     pub compressed_packets_inflated: u64,
     malformed_packets_skipped: u64,
+    compact_switch_decoded: u64,
+    legacy_switch_decoded: u64,
     last_packet_ts: i64,
 }
 
@@ -223,6 +227,8 @@ impl PerfettoDecoder {
             packets_decoded: 0,
             compressed_packets_inflated: 0,
             malformed_packets_skipped: 0,
+            compact_switch_decoded: 0,
+            legacy_switch_decoded: 0,
             last_packet_ts: 0,
         }
     }
@@ -681,7 +687,7 @@ impl PerfettoDecoder {
                             sink.ensure_thread_unmapped(tid, &name).1
                         };
                         if !name.is_empty() {
-                            sink.update_thread_name(utid, &name);
+                            sink.update_thread_name_prio(utid, &name, THREAD_NAME_PRIO_PROC_TREE);
                         }
                     }
                 }
@@ -902,7 +908,7 @@ impl PerfettoDecoder {
             (Some(tid), Some(u)) if tid > 0 => {
                 let t = sink.ensure_thread(tid, u, &thread_name);
                 if !thread_name.is_empty() {
-                    sink.update_thread_name(t, &thread_name);
+                    sink.update_thread_name_prio(t, &thread_name, THREAD_NAME_PRIO_TRACK_DESC);
                 }
                 Some(t)
             }
@@ -1218,11 +1224,14 @@ impl PerfettoDecoder {
 
         while let Some(field) = r.next_field()? {
             match field.number {
-                1 => intern_table.push(field.as_str().to_string()),
-                2 => switch_ts_deltas.extend(decode_packed_varints(field.as_bytes())),
-                3 => switch_prev_state.extend(decode_packed_i64s(field.as_bytes())),
-                4 => switch_next_pid.extend(decode_packed_i32s(field.as_bytes())),
-                5 => switch_next_prio.extend(decode_packed_i32s(field.as_bytes())),
+                // Perfetto `FtraceEventBundle.CompactSched` exact protobuf tags:
+                // 1=switch_timestamp, 2=switch_prev_state, 3=switch_next_pid,
+                // 4=switch_next_prio, 5=intern_table, 6=switch_next_comm_index.
+                1 => switch_ts_deltas.extend(decode_packed_varints(field.as_bytes())),
+                2 => switch_prev_state.extend(decode_packed_i64s(field.as_bytes())),
+                3 => switch_next_pid.extend(decode_packed_i32s(field.as_bytes())),
+                4 => switch_next_prio.extend(decode_packed_i32s(field.as_bytes())),
+                5 => intern_table.push(field.as_str().to_string()),
                 6 => switch_next_comm_idx.extend(decode_packed_u32s(field.as_bytes())),
                 7 => waking_ts_deltas.extend(decode_packed_varints(field.as_bytes())),
                 8 => waking_pid.extend(decode_packed_i32s(field.as_bytes())),
@@ -1253,14 +1262,14 @@ impl PerfettoDecoder {
             let comm = waking_comm_idx
                 .get(i)
                 .and_then(|&idx| intern_table.get(idx as usize))
-                .map(|s| s.as_str())
+                .map(|s| clean_proto_str(s.as_str()))
                 .unwrap_or("");
             let _tcpu = waking_target_cpu.get(i).copied().unwrap_or(cpu);
             let _prio = waking_prio.get(i).copied().unwrap_or(120);
             sink.observe_ts(ts_ns);
-            let (_upid, utid) = sink.ensure_thread_unmapped(pid, comm);
+            let (_upid, utid) = sink.ensure_thread_unmapped(pid, "");
             if !comm.is_empty() {
-                sink.update_thread_name(utid, comm);
+                sink.update_thread_name_prio(utid, comm, THREAD_NAME_PRIO_WAKING);
             }
             self.push_pending_sched(
                 PendingSchedEvent {
@@ -1295,19 +1304,20 @@ impl PerfettoDecoder {
             let next_comm = switch_next_comm_idx
                 .get(i)
                 .and_then(|&idx| intern_table.get(idx as usize))
-                .map(|s| s.as_str())
+                .map(|s| clean_proto_str(s.as_str()))
                 .unwrap_or("");
 
             sink.observe_ts(ts_ns);
             let next_utid = if next_pid > 0 {
-                let (_n_upid, n_utid) = sink.ensure_thread_unmapped(next_pid, next_comm);
+                let (_n_upid, n_utid) = sink.ensure_thread_unmapped(next_pid, "");
                 if !next_comm.is_empty() {
-                    sink.update_thread_name(n_utid, next_comm);
+                    sink.update_thread_name_prio(n_utid, next_comm, THREAD_NAME_PRIO_SCHED_SWITCH);
                 }
                 n_utid
             } else {
                 0
             };
+            self.compact_switch_decoded = self.compact_switch_decoded.saturating_add(1);
             self.push_pending_sched(
                 PendingSchedEvent {
                     ts: ts_ns,
@@ -1726,24 +1736,25 @@ impl PerfettoDecoder {
         }
 
         let prev_utid = if prev_pid > 0 {
-            let (_p_upid, p_utid) = sink.ensure_thread_unmapped(prev_pid, &prev_comm);
+            let (_p_upid, p_utid) = sink.ensure_thread_unmapped(prev_pid, "");
             if !prev_comm.is_empty() {
-                sink.update_thread_name(p_utid, &prev_comm);
+                sink.update_thread_name_prio(p_utid, &prev_comm, THREAD_NAME_PRIO_SCHED_SWITCH);
             }
             p_utid
         } else {
             0
         };
         let next_utid = if next_pid > 0 {
-            let (_n_upid, n_utid) = sink.ensure_thread_unmapped(next_pid, &next_comm);
+            let (_n_upid, n_utid) = sink.ensure_thread_unmapped(next_pid, "");
             if !next_comm.is_empty() {
-                sink.update_thread_name(n_utid, &next_comm);
+                sink.update_thread_name_prio(n_utid, &next_comm, THREAD_NAME_PRIO_SCHED_SWITCH);
             }
             n_utid
         } else {
             0
         };
 
+        self.legacy_switch_decoded = self.legacy_switch_decoded.saturating_add(1);
         self.push_pending_sched(
             PendingSchedEvent {
                 ts: ts_ns,
@@ -1780,9 +1791,9 @@ impl PerfettoDecoder {
             }
         }
         if wakee_pid > 0 {
-            let (_w_upid, w_utid) = sink.ensure_thread_unmapped(wakee_pid, &wakee_comm);
+            let (_w_upid, w_utid) = sink.ensure_thread_unmapped(wakee_pid, "");
             if !wakee_comm.is_empty() {
-                sink.update_thread_name(w_utid, &wakee_comm);
+                sink.update_thread_name_prio(w_utid, &wakee_comm, THREAD_NAME_PRIO_WAKING);
             }
             let src_utid = if waker_pid > 0 {
                 sink.ensure_thread_unmapped(waker_pid, "").1
@@ -2557,7 +2568,7 @@ impl PerfettoDecoder {
         if events.is_empty() {
             return Ok(());
         }
-        events.sort_unstable_by_key(|e| (e.ts, e.kind));
+        events.sort_unstable_by_key(|e| (e.ts, e.cpu, e.kind));
         let mut deferred: Vec<PendingSchedEvent> = Vec::new();
         for ev in events {
             if let Some(cut) = cutoff_ts {
@@ -2754,6 +2765,13 @@ impl PerfettoDecoder {
                 })?;
             }
         }
+
+        log::info!(
+            "PerfettoDecoder finish: compact_sched_switch={} legacy_sched_switch={} scheds_flushed={}",
+            self.compact_switch_decoded,
+            self.legacy_switch_decoded,
+            sink.scheds_flushed.saturating_add(0)
+        );
 
         // Release all temporary scratch memory immediately after EOF replay.
         self.pending_slice_events.clear();

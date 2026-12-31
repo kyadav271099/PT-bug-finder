@@ -17,6 +17,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +33,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.BasicTextField
@@ -59,7 +62,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
-import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -69,17 +71,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.window.core.layout.WindowSizeClass
 import com.perfetto.ptbugfinder.compat.LocalNetworkPermissionHelper
 import com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge
 import com.perfetto.ptbugfinder.ui.AppTab
@@ -95,6 +95,7 @@ import com.perfetto.ptbugfinder.ui.screens.FlamegraphInfoScreen
 import com.perfetto.ptbugfinder.ui.screens.SqlPivotScreen
 import com.perfetto.ptbugfinder.ui.screens.TimelineScreen
 import com.perfetto.ptbugfinder.ui.theme.PTBugFinderTheme
+import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
 
 class MainActivity : ComponentActivity() {
 
@@ -165,8 +166,8 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
     val snackbarHost = remember { SnackbarHostState() }
     val uiContext = LocalContext.current
     val focusManager = LocalFocusManager.current
-    val windowInfo = currentWindowAdaptiveInfoV2()
-    val isExpanded = windowInfo.windowSizeClass.isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND)
+    // Zero-overhead sw>=600dp check avoids WindowExtensionsImpl / UiContextUtils warnings on Android 17.
+    val isExpanded = LocalConfiguration.current.screenWidthDp >= 600
 
     DisposableEffect(viewModel) {
         onDispose {
@@ -252,9 +253,10 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
         }
     }
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        containerColor = MaterialTheme.colorScheme.background,
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = {
             SnackbarHost(
@@ -359,10 +361,18 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                 if (isExpanded && state.activeTab == AppTab.TIMELINE && state.summary != null) {
                     TimelineScreen(
                         state = state,
+                        viewportHudTextFlow = viewModel.viewportHudText,
+                        loadProgressFlow = viewModel.loadProgress,
                         isExpanded = true,
                         onOpenTrace = openTracePicker,
                         onDismissError = viewModel::clearLoadError,
                         onToggleSidebar = viewModel::toggleTrackSidebar,
+                        onToggleGutter = viewModel::toggleTrackGutter,
+                        onZoomIn = viewModel::zoomIn,
+                        onZoomOut = viewModel::zoomOut,
+                        onResetZoom = viewModel::resetZoomFitAll,
+                        onPrevBug = viewModel::jumpPrevBug,
+                        onNextBug = viewModel::jumpNextBug,
                         onToggleJankOnly = viewModel::toggleJankOnly,
                         onTogglePinMain = viewModel::togglePinMainThreads,
                         onCycleClock = viewModel::cycleTimeDisplayMode,
@@ -372,7 +382,6 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                         onViewportChanged = viewModel::onViewportGestureMoved,
                         onViewportSizeChanged = viewModel::updateViewportSizePx,
                         onDismissDetails = viewModel::dismissDetailsDrawer,
-                        onResetZoom = viewModel::resetZoomFitAll,
                         onSelectProcess = viewModel::selectTargetProcess,
                         onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
                         onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
@@ -391,10 +400,17 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                         state = state,
                         onRescan = viewModel::runBugScan,
                         onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
-                        onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
-                        onCopyAllAppsTxt = { viewModel.copyGeneratedPayload(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
+                        onCopySelectedAppTxt = { viewModel.copyGeneratedPayload(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
                         onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
-                        onShareAllAppsTxt = { viewModel.shareExport(uiContext, ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
+                        onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
+                        onShareBugsTxt = {
+                            val spec = if (state.selectedUpid != null) {
+                                ExportFormatSpec.SELECTED_APP_BUGS_TXT
+                            } else {
+                                ExportFormatSpec.ALL_APPS_BUGS_TXT
+                            }
+                            viewModel.shareExport(uiContext, spec, "bugs")
+                        },
                         onSeverityFilter = viewModel::setSeverityFilter,
                         onCategoryFilter = viewModel::setCategoryFilter,
                         onJumpToBug = { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) },
@@ -412,10 +428,18 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                     when (state.activeTab) {
                         AppTab.TIMELINE -> TimelineScreen(
                             state = state,
+                            viewportHudTextFlow = viewModel.viewportHudText,
+                            loadProgressFlow = viewModel.loadProgress,
                             isExpanded = isExpanded,
                             onOpenTrace = openTracePicker,
                             onDismissError = viewModel::clearLoadError,
                             onToggleSidebar = viewModel::toggleTrackSidebar,
+                            onToggleGutter = viewModel::toggleTrackGutter,
+                            onZoomIn = viewModel::zoomIn,
+                            onZoomOut = viewModel::zoomOut,
+                            onResetZoom = viewModel::resetZoomFitAll,
+                            onPrevBug = viewModel::jumpPrevBug,
+                            onNextBug = viewModel::jumpNextBug,
                             onToggleJankOnly = viewModel::toggleJankOnly,
                             onTogglePinMain = viewModel::togglePinMainThreads,
                             onCycleClock = viewModel::cycleTimeDisplayMode,
@@ -425,7 +449,6 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                             onViewportChanged = viewModel::onViewportGestureMoved,
                             onViewportSizeChanged = viewModel::updateViewportSizePx,
                             onDismissDetails = viewModel::dismissDetailsDrawer,
-                            onResetZoom = viewModel::resetZoomFitAll,
                             onSelectProcess = viewModel::selectTargetProcess,
                             onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
                             onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
@@ -443,10 +466,17 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                             state = state,
                             onRescan = viewModel::runBugScan,
                             onOpenAppPicker = { viewModel.setShowProcessPickerSheet(true) },
-                            onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
-                            onCopyAllAppsTxt = { viewModel.copyGeneratedPayload(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
+                            onCopySelectedAppTxt = { viewModel.copyGeneratedPayload(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
                             onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
-                            onShareAllAppsTxt = { viewModel.shareExport(uiContext, ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
+                            onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
+                            onShareBugsTxt = {
+                                val spec = if (state.selectedUpid != null) {
+                                    ExportFormatSpec.SELECTED_APP_BUGS_TXT
+                                } else {
+                                    ExportFormatSpec.ALL_APPS_BUGS_TXT
+                                }
+                                viewModel.shareExport(uiContext, spec, "bugs")
+                            },
                             onSeverityFilter = viewModel::setSeverityFilter,
                             onCategoryFilter = viewModel::setCategoryFilter,
                             onJumpToBug = { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) },
@@ -519,42 +549,46 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
         }
     }
 
-    if (state.showCommandPalette) {
-        CommandPaletteDialog(
-            onDismiss = { viewModel.setShowCommandPalette(false) },
-            onJumpWorstJank = viewModel::jumpToWorstJank,
-            onRunBugScan = {
-                viewModel.runBugScan()
-                viewModel.selectTab(AppTab.BUG_FINDER)
-            },
-            onCycleClock = viewModel::cycleTimeDisplayMode,
-            onPinMainThreads = viewModel::togglePinMainThreads,
-            onOpenSql = { viewModel.selectTab(AppTab.SQL_PIVOT) },
-            onCopyAiPrompt = { viewModel.copyGeneratedPayload(ExportFormatSpec.AI_PROMPT) },
-        )
-    }
+        // Flat in-window overlays stay strictly inside MainActivity's window (zero new VRI windows,
+        // zero BLASTBufferQueue allocs, zero Adreno HWUI shader compilation stalls).
+        if (state.showCommandPalette) {
+            CommandPaletteDialog(
+                onDismiss = { viewModel.setShowCommandPalette(false) },
+                onJumpWorstJank = viewModel::jumpToWorstJank,
+                onRunBugScan = {
+                    viewModel.runBugScan()
+                    viewModel.selectTab(AppTab.BUG_FINDER)
+                },
+                onCycleClock = viewModel::cycleTimeDisplayMode,
+                onPinMainThreads = viewModel::togglePinMainThreads,
+                onOpenSql = { viewModel.selectTab(AppTab.SQL_PIVOT) },
+                onCopyAiPrompt = { viewModel.copyGeneratedPayload(ExportFormatSpec.AI_PROMPT) },
+            )
+        }
 
-    if (state.showProcessPickerSheet) {
-        AndroidAppPickerSheet(
-            processes = state.processes,
-            selectedUpid = state.selectedUpid,
-            query = state.processPickerQuery,
-            appsOnly = state.processPickerAppsOnly,
-            onQueryChange = viewModel::setProcessPickerQuery,
-            onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
-            onSelectProcess = viewModel::selectTargetProcess,
-            onDismiss = { viewModel.setShowProcessPickerSheet(false) },
-        )
-    }
+        if (state.showProcessPickerSheet) {
+            AndroidAppPickerSheet(
+                processes = state.processes,
+                selectedUpid = state.selectedUpid,
+                query = state.processPickerQuery,
+                appsOnly = state.processPickerAppsOnly,
+                onQueryChange = viewModel::setProcessPickerQuery,
+                onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
+                onSelectProcess = viewModel::selectTargetProcess,
+                onDismiss = { viewModel.setShowProcessPickerSheet(false) },
+            )
+        }
 
-    if (state.showCopyExportSheet) {
-        CopyExportBottomSheet(
-            selectedAppLabel = state.selectedProcess?.primaryLabel,
-            onDismiss = { viewModel.setShowCopyExportSheet(false) },
-            onCopy = { spec -> viewModel.copyGeneratedPayload(spec) },
-            onSaveToDevice = { spec -> triggerSave(spec, "bugs") },
-            onShare = { ctx, spec -> viewModel.shareExport(ctx, spec) },
-        )
+        if (state.showCopyExportSheet) {
+            CopyExportBottomSheet(
+                selectedAppLabel = state.selectedProcess?.primaryLabel,
+                hasSelectedApp = state.selectedUpid != null,
+                onDismiss = { viewModel.setShowCopyExportSheet(false) },
+                onCopy = { spec -> viewModel.copyGeneratedPayload(spec) },
+                onSaveToDevice = { spec -> triggerSave(spec, "bugs") },
+                onShare = { ctx, spec -> viewModel.shareExport(ctx, spec) },
+            )
+        }
     }
 }
 
@@ -713,6 +747,7 @@ private fun SearchResultsOverlay(
                 items(
                     items = results.take(8),
                     key = { "${it.kind}_${it.id}_${it.tsNs}" },
+                    contentType = { "search_hit" },
                 ) { hit ->
                     TextButton(
                         onClick = { onSelectHit(hit) },
@@ -765,9 +800,22 @@ private fun CommandPaletteDialog(
         "Open SQL Console" to onOpenSql,
         "Copy AI Fix Prompt" to onCopyAiPrompt,
     )
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = true),
+    val scrimClick = remember { MutableInteractionSource() }
+    val consumeClick = remember { MutableInteractionSource() }
+    BackHandler(onBack = onDismiss)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(PtSemanticColors.ModalScrim)
+            .clickable(
+                interactionSource = scrimClick,
+                indication = null,
+                onClick = onDismiss,
+            )
+            .padding(horizontal = 20.dp)
+            .testTag("command_palette_dialog"),
+        contentAlignment = Alignment.Center,
     ) {
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainer,
@@ -777,7 +825,12 @@ private fun CommandPaletteDialog(
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier
                 .fillMaxWidth()
-                .testTag("command_palette_dialog"),
+                .widthIn(max = 520.dp)
+                .clickable(
+                    interactionSource = consumeClick,
+                    indication = null,
+                    onClick = {},
+                ),
         ) {
             Column(
                 modifier = Modifier.padding(20.dp),

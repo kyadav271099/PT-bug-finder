@@ -1,9 +1,11 @@
 package com.perfetto.ptbugfinder.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -25,6 +28,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -32,7 +37,6 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -40,38 +44,51 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.perfetto.ptbugfinder.R
+import com.perfetto.ptbugfinder.ui.LoadProgressUi
 import com.perfetto.ptbugfinder.ui.MainUiState
 import com.perfetto.ptbugfinder.ui.ProcessItem
 import com.perfetto.ptbugfinder.ui.SliceDetailUi
 import com.perfetto.ptbugfinder.ui.components.VulkanTimelineSurfaceView
 import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
 import java.util.Locale
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun TimelineScreen(
     state: MainUiState,
+    viewportHudTextFlow: StateFlow<String>,
+    loadProgressFlow: StateFlow<LoadProgressUi>,
     isExpanded: Boolean,
     onOpenTrace: () -> Unit,
     onDismissError: () -> Unit,
     onToggleSidebar: () -> Unit,
+    onToggleGutter: () -> Unit,
+    onZoomIn: () -> Unit,
+    onZoomOut: () -> Unit,
+    onResetZoom: () -> Unit,
+    onPrevBug: () -> Unit,
+    onNextBug: () -> Unit,
     onToggleJankOnly: () -> Unit,
     onTogglePinMain: () -> Unit,
     onCycleClock: () -> Unit,
@@ -81,7 +98,6 @@ fun TimelineScreen(
     onViewportChanged: () -> Unit,
     onViewportSizeChanged: (Float, Float) -> Unit,
     onDismissDetails: () -> Unit,
-    onResetZoom: () -> Unit,
     onSelectProcess: (Long?) -> Unit,
     onOpenAppPicker: () -> Unit,
     onToggleAppsOnly: (Boolean) -> Unit,
@@ -89,14 +105,24 @@ fun TimelineScreen(
     onCopySlice: (SliceDetailUi) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val hasTrace = state.summary != null
+    val androidAppCount = remember(state.processes) { state.processes.count { it.isAndroidApp } }
+    val bugCount = state.report.findings.size
+    val inputLocked = state.isSearchFocused ||
+        state.showProcessPickerSheet ||
+        state.showCopyExportSheet ||
+        state.showCommandPalette
+
     BackHandler(enabled = state.detailsDrawerVisible, onBack = onDismissDetails)
 
     Column(modifier = modifier.fillMaxSize()) {
-        if (state.summary != null || state.processes.isNotEmpty()) {
+        // Fixed-height Target App Picker bar sits above the Vulkan Box so opening/closing
+        // slice details or overlays NEVER changes SurfaceView height.
+        if (hasTrace || state.processes.isNotEmpty()) {
             TargetAppPickerBar(
                 selectedProcess = state.selectedProcess,
                 totalProcessCount = state.processes.size,
-                androidAppCount = state.processes.count { it.isAndroidApp },
+                androidAppCount = androidAppCount,
                 onClick = onOpenAppPicker,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -104,105 +130,11 @@ fun TimelineScreen(
             )
         }
 
-        // Compact flat control ribbon matching ui.perfetto.dev ergonomics (zero HWUI shadow shaders).
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            FilterChip(
-                selected = state.trackSidebarVisible && isExpanded,
-                onClick = onToggleSidebar,
-                leadingIcon = { Icon(Icons.Filled.Menu, contentDescription = null) },
-                label = { Text("Tracks", maxLines = 1) },
-                modifier = Modifier.testTag("toggle_sidebar_button"),
-            )
-            OutlinedButton(
-                onClick = onResetZoom,
-                enabled = state.summary != null,
-                modifier = Modifier.testTag("reset_zoom_button"),
-            ) {
-                Text("Fit All", maxLines = 1)
-            }
-            FilterChip(
-                selected = state.jankOnlyFilter,
-                onClick = onToggleJankOnly,
-                label = { Text("Jank Only") },
-                modifier = Modifier.testTag("jank_only_chip"),
-            )
-            FilterChip(
-                selected = state.pinMainThreads,
-                onClick = onTogglePinMain,
-                label = { Text("Pin Main") },
-                modifier = Modifier.testTag("pin_main_chip"),
-            )
-            FilterChip(
-                selected = false,
-                onClick = onCycleClock,
-                label = { Text(state.timeDisplayMode.label) },
-                modifier = Modifier.testTag("clock_mode_chip"),
-            )
-            FilledTonalButton(
-                onClick = onJumpWorstJank,
-                modifier = Modifier.testTag("jump_worst_jank_button"),
-            ) {
-                Icon(Icons.Filled.Warning, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text("Worst Jank")
-            }
-            if (state.perfHud.vkVersion != "—") {
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    tonalElevation = 0.dp,
-                    shadowElevation = 0.dp,
-                ) {
-                    Text(
-                        text = "VK ${state.perfHud.vkVersion} · ${state.perfHud.drawCalls} dc · ${state.perfHud.cpuMs.format1()}ms",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (state.perfHud.thermallyThrottled) PtSemanticColors.Medium else MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    )
-                }
-            }
-        }
-
         if (state.isLoadingTrace) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceContainer)
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
-                    .testTag("trace_loading_banner"),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = state.loadStageLabel.ifEmpty { "Loading trace…" },
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 2,
-                    )
-                    Text(
-                        text = "${(state.loadProgressFraction * 100f).toInt()}%",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                LinearProgressIndicator(
-                    progress = { state.loadProgressFraction.coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+            LoadingProgressBanner(
+                loadProgressFlow = loadProgressFlow,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
 
         state.loadError?.let { err ->
@@ -211,7 +143,7 @@ fun TimelineScreen(
                 elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
                     .testTag("trace_error_banner"),
             ) {
                 Column(
@@ -241,60 +173,486 @@ fun TimelineScreen(
             }
         }
 
-        if (state.summary == null && !state.isLoadingTrace) {
+        if (!hasTrace && !state.isLoadingTrace) {
             EmptyTraceHero(onOpenTrace = onOpenTrace, rustAvailable = state.rustAvailable)
         } else {
             Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                // Plain conditional avoids HWUI clip/alpha animation layers next to Vulkan SurfaceView.
                 if (state.trackSidebarVisible && isExpanded) {
                     TrackSidebarPane(
-                        state = state,
+                        processes = state.processes,
+                        selectedUpid = state.selectedUpid,
+                        appsOnly = state.processPickerAppsOnly,
                         onSelectProcess = onSelectProcess,
                         onOpenAppPicker = onOpenAppPicker,
                         onToggleAppsOnly = onToggleAppsOnly,
                         modifier = Modifier
-                            .width(260.dp)
+                            .width(248.dp)
                             .fillMaxHeight(),
                     )
                 }
 
+                // Fixed-size Box guarantees VulkanTimelineSurfaceView stays 100% constant height
+                // whenever the Info Drawer, Search Results, App Picker, or Export overlays open/close.
                 Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                     VulkanTimelineSurfaceView(
                         modifier = Modifier.fillMaxSize(),
-                        inputLocked = state.isSearchFocused || state.showProcessPickerSheet,
+                        inputLocked = inputLocked,
                         onSurfaceReady = onSurfaceReady,
                         onTapHitTest = onHitTest,
                         onViewportChanged = onViewportChanged,
                         onViewportSizeChanged = onViewportSizeChanged,
                     )
-                }
 
-                if (isExpanded && state.detailsDrawerVisible) {
-                    SliceDetailsPane(
-                        slice = state.selectedSlice,
-                        areaSummary = state.areaSummaryText,
-                        onAskAi = onAskAiSlice,
-                        onCopy = onCopySlice,
-                        onDismiss = onDismissDetails,
+                    // Floating Compact Timeline Action Strip pinned at TopCenter inside the Box.
+                    TimelineFloatingActionStrip(
+                        hasTrace = hasTrace,
+                        trackGutterVisible = state.trackGutterVisible,
+                        showSidebarToggle = isExpanded,
+                        sidebarVisible = state.trackSidebarVisible,
+                        jankOnly = state.jankOnlyFilter,
+                        pinMain = state.pinMainThreads,
+                        clockLabel = state.timeDisplayMode.label,
+                        bugCount = bugCount,
+                        currentBugIndex = state.currentBugIndex,
+                        viewportHudTextFlow = viewportHudTextFlow,
+                        onToggleSidebar = onToggleSidebar,
+                        onZoomOut = onZoomOut,
+                        onZoomIn = onZoomIn,
+                        onResetZoom = onResetZoom,
+                        onToggleGutter = onToggleGutter,
+                        onPrevBug = onPrevBug,
+                        onNextBug = onNextBug,
+                        onToggleJankOnly = onToggleJankOnly,
+                        onTogglePinMain = onTogglePinMain,
+                        onCycleClock = onCycleClock,
+                        onJumpWorstJank = onJumpWorstJank,
                         modifier = Modifier
-                            .width(300.dp)
-                            .fillMaxHeight(),
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth(),
+                    )
+
+                    // Floating Info / Details Drawer overlay at BottomCenter (ZERO SurfaceView resize!).
+                    if (state.detailsDrawerVisible) {
+                        FloatingSliceDetailsDrawer(
+                            slice = state.selectedSlice,
+                            areaSummary = state.areaSummaryText,
+                            onAskAi = onAskAiSlice,
+                            onCopy = onCopySlice,
+                            onDismiss = onDismissDetails,
+                            modifier = Modifier
+                                .align(if (isExpanded) Alignment.BottomEnd else Alignment.BottomCenter)
+                                .then(
+                                    if (isExpanded) {
+                                        Modifier.widthIn(max = 420.dp).padding(end = 12.dp, bottom = 12.dp)
+                                    } else {
+                                        Modifier.fillMaxWidth()
+                                    }
+                                ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LoadingProgressBanner(
+    loadProgressFlow: StateFlow<LoadProgressUi>,
+    modifier: Modifier = Modifier,
+) {
+    val progress by loadProgressFlow.collectAsStateWithLifecycle()
+    Column(
+        modifier = modifier
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .testTag("trace_loading_banner"),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = progress.stageLabel.ifEmpty { "Loading trace…" },
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "${(progress.fraction * 100f).toInt()}%",
+                style = MaterialTheme.typography.labelMedium,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        LinearProgressIndicator(
+            progress = { progress.fraction.coerceIn(0f, 1f) },
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+private fun ViewportWindowBadge(
+    viewportHudTextFlow: StateFlow<String>,
+) {
+    val text by viewportHudTextFlow.collectAsStateWithLifecycle()
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        modifier = Modifier.testTag("viewport_window_badge"),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.primary,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+        )
+    }
+}
+
+@Composable
+private fun TimelineFloatingActionStrip(
+    hasTrace: Boolean,
+    trackGutterVisible: Boolean,
+    showSidebarToggle: Boolean,
+    sidebarVisible: Boolean,
+    jankOnly: Boolean,
+    pinMain: Boolean,
+    clockLabel: String,
+    bugCount: Int,
+    currentBugIndex: Int,
+    viewportHudTextFlow: StateFlow<String>,
+    onToggleSidebar: () -> Unit,
+    onZoomOut: () -> Unit,
+    onZoomIn: () -> Unit,
+    onResetZoom: () -> Unit,
+    onToggleGutter: () -> Unit,
+    onPrevBug: () -> Unit,
+    onNextBug: () -> Unit,
+    onToggleJankOnly: () -> Unit,
+    onTogglePinMain: () -> Unit,
+    onCycleClock: () -> Unit,
+    onJumpWorstJank: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        modifier = modifier.testTag("timeline_action_strip"),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StripCompactButton(
+                    label = "−",
+                    contentDesc = "Zoom out",
+                    enabled = hasTrace,
+                    onClick = onZoomOut,
+                    testTag = "timeline_zoom_out_button",
+                )
+                StripCompactButton(
+                    label = "+",
+                    contentDesc = "Zoom in",
+                    enabled = hasTrace,
+                    onClick = onZoomIn,
+                    testTag = "timeline_zoom_in_button",
+                )
+                OutlinedButton(
+                    onClick = onResetZoom,
+                    enabled = hasTrace,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("reset_zoom_button"),
+                ) {
+                    Text("Fit All", maxLines = 1)
+                }
+                FilterChip(
+                    selected = trackGutterVisible,
+                    onClick = onToggleGutter,
+                    label = { Text("Labels", maxLines = 1) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("toggle_gutter_labels_chip"),
+                )
+                OutlinedButton(
+                    onClick = onPrevBug,
+                    enabled = hasTrace && bugCount > 0,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("prev_bug_button"),
+                ) {
+                    Text("Prev Bug", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onNextBug,
+                    enabled = hasTrace && bugCount > 0,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("next_bug_button"),
+                ) {
+                    val suffix = if (bugCount > 0 && currentBugIndex >= 0) {
+                        " (${currentBugIndex + 1}/$bugCount)"
+                    } else if (bugCount > 0) {
+                        " ($bugCount)"
+                    } else {
+                        ""
+                    }
+                    Text("Next Bug$suffix", maxLines = 1)
+                }
+                ViewportWindowBadge(viewportHudTextFlow = viewportHudTextFlow)
+                if (showSidebarToggle) {
+                    FilterChip(
+                        selected = sidebarVisible,
+                        onClick = onToggleSidebar,
+                        leadingIcon = { Icon(Icons.Filled.Menu, contentDescription = null) },
+                        label = { Text("Tracks", maxLines = 1) },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("toggle_sidebar_button"),
+                    )
+                }
+                FilterChip(
+                    selected = jankOnly,
+                    onClick = onToggleJankOnly,
+                    label = { Text("Jank Only", maxLines = 1) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("jank_only_chip"),
+                )
+                FilterChip(
+                    selected = pinMain,
+                    onClick = onTogglePinMain,
+                    label = { Text("Pin Main", maxLines = 1) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("pin_main_chip"),
+                )
+                FilterChip(
+                    selected = false,
+                    onClick = onCycleClock,
+                    label = { Text(clockLabel, maxLines = 1) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("clock_mode_chip"),
+                )
+                FilledTonalButton(
+                    onClick = onJumpWorstJank,
+                    enabled = hasTrace,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("jump_worst_jank_button"),
+                ) {
+                    Icon(Icons.Filled.Warning, contentDescription = null)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Worst Jank", maxLines = 1)
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+    }
+}
+
+@Composable
+private fun StripCompactButton(
+    label: String,
+    contentDesc: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = MaterialTheme.shapes.small,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .widthIn(min = 48.dp)
+            .clickable(enabled = enabled, onClick = onClick)
+            .testTag(testTag),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/**
+ * Opaque floating bottom Info/Details Drawer overlay.
+ * Placed inside the Timeline `Box` so opening, collapsing, expanding, or closing it causes
+ * ZERO `SurfaceView` resizes and ZERO Vulkan swapchain recreations.
+ */
+@Composable
+private fun FloatingSliceDetailsDrawer(
+    slice: SliceDetailUi?,
+    areaSummary: String?,
+    onAskAi: (SliceDetailUi) -> Unit,
+    onCopy: (SliceDetailUi) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember(slice?.id) { mutableStateOf(true) }
+    val consumeClick = remember { MutableInteractionSource() }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        modifier = modifier
+            .then(
+                if (expanded) {
+                    Modifier.heightIn(max = 320.dp)
+                } else {
+                    Modifier
+                }
+            )
+            .clickable(
+                interactionSource = consumeClick,
+                indication = null,
+                onClick = {},
+            )
+            .testTag("details_drawer_panel"),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Drawer Header: Collapse/Expand toggle, one-tap Copy Slice for AI, Ask AI, and 48 dp Close (X).
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .heightIn(min = 48.dp)
+                    .padding(start = 4.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                IconButton(
+                    onClick = { expanded = !expanded },
+                    modifier = Modifier.testTag("toggle_details_expand_button"),
+                ) {
+                    Icon(
+                        imageVector = if (expanded) Icons.Filled.KeyboardArrowDown else Icons.Filled.KeyboardArrowUp,
+                        contentDescription = if (expanded) "Collapse details" else "Expand details",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                Text(
+                    text = slice?.name ?: "Slice Details",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable { expanded = !expanded },
+                )
+                if (slice != null) {
+                    TextButton(
+                        onClick = { onCopy(slice) },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("copy_slice_button"),
+                    ) {
+                        Text("Copy Slice for AI", maxLines = 1)
+                    }
+                    TextButton(
+                        onClick = { onAskAi(slice) },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("ask_ai_slice_button"),
+                    ) {
+                        Text("Ask AI", maxLines = 1)
+                    }
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("close_details_drawer_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Close details panel",
+                        tint = MaterialTheme.colorScheme.onSurface,
                     )
                 }
             }
 
-            if (!isExpanded && state.detailsDrawerVisible) {
+            if (expanded) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                SliceDetailsPane(
-                    slice = state.selectedSlice,
-                    areaSummary = state.areaSummaryText,
-                    onAskAi = onAskAiSlice,
-                    onCopy = onCopySlice,
-                    onDismiss = onDismissDetails,
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 160.dp, max = 230.dp),
-                )
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (slice == null) {
+                        Text(
+                            text = areaSummary
+                                ?: "Tap any slice on the Vulkan timeline to inspect args, duration, thread state, and ask AI for fixes.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Text(
+                            text = "${slice.processName} · ${slice.threadName} (tid=${slice.tid})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "dur=${slice.durMs.format2()} ms · self=${slice.selfDurMs.format2()} ms · depth=${slice.depth} · @ ${(slice.tsNs / 1_000_000.0).format2()} ms",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (slice.args.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 160.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                itemsIndexed(
+                                    items = slice.args,
+                                    key = { idx, arg -> "${idx}_${arg.first}" },
+                                    contentType = { _, _ -> "slice_arg" },
+                                ) { _, (k, v) ->
+                                    Text(
+                                        text = "$k: $v",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -317,6 +675,7 @@ fun TargetAppPickerBar(
         shape = MaterialTheme.shapes.small,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = modifier
             .heightIn(min = 48.dp)
             .clickable(onClick = onClick)
@@ -325,7 +684,7 @@ fun TargetAppPickerBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -378,10 +737,9 @@ fun TargetAppPickerBar(
 }
 
 /**
- * Full-screen-capable searchable modal bottom sheet listing Android apps by full package name
- * (`com.example.app`) with an "Android Apps Only" toggle (default ON) vs "All Processes".
+ * Flat in-window searchable Android App Picker overlay (`Box` + dark scrim `0xB3000000`).
+ * Avoids `ModalBottomSheet` separate Window / `BLASTBufferQueue` creation and Adreno HWUI stalls.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AndroidAppPickerSheet(
     processes: List<ProcessItem>,
@@ -393,7 +751,8 @@ fun AndroidAppPickerSheet(
     onSelectProcess: (Long?) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val consumeClick = remember { MutableInteractionSource() }
+    val scrimClick = remember { MutableInteractionSource() }
     val androidAppCount = remember(processes) { processes.count { it.isAndroidApp } }
     val filtered = remember(processes, query, appsOnly) {
         val needle = query.trim().lowercase(Locale.US)
@@ -408,169 +767,201 @@ fun AndroidAppPickerSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-        tonalElevation = 0.dp,
-        scrimColor = PtSemanticColors.ModalScrim,
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(vertical = 12.dp)
-                    .width(36.dp)
-                    .height(4.dp)
-                    .background(
-                        color = MaterialTheme.colorScheme.outline,
-                        shape = RoundedCornerShape(2.dp),
-                    ),
+    BackHandler(onBack = onDismiss)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(PtSemanticColors.ModalScrim)
+            .clickable(
+                interactionSource = scrimClick,
+                indication = null,
+                onClick = onDismiss,
             )
-        },
-        modifier = Modifier.testTag("android_app_picker_sheet"),
+            .testTag("android_app_picker_sheet"),
+        contentAlignment = Alignment.BottomCenter,
     ) {
-        Column(
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
-                .heightIn(max = 620.dp)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .widthIn(max = 680.dp)
+                .heightIn(max = 640.dp)
+                .clickable(
+                    interactionSource = consumeClick,
+                    indication = null,
+                    onClick = {},
+                ),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Select Target Android App", style = MaterialTheme.typography.titleLarge)
-                TextButton(onClick = onDismiss) {
-                    Text(stringResource(R.string.action_close))
-                }
-            }
-
-            OutlinedTextField(
-                value = query,
-                onValueChange = onQueryChange,
-                placeholder = { Text("Search package, process, PID, UID…", maxLines = 1) },
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                singleLine = true,
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("app_picker_search_input"),
-            )
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(top = 12.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                FilterChip(
-                    selected = appsOnly,
-                    onClick = { onToggleAppsOnly(true) },
-                    label = { Text("Android Apps Only ($androidAppCount)") },
-                    modifier = Modifier.testTag("filter_android_apps_only"),
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .width(36.dp)
+                        .height(4.dp)
+                        .background(
+                            color = MaterialTheme.colorScheme.outline,
+                            shape = RoundedCornerShape(2.dp),
+                        ),
                 )
-                FilterChip(
-                    selected = !appsOnly,
-                    onClick = { onToggleAppsOnly(false) },
-                    label = { Text("All Processes (incl. System/Kernel, ${processes.size})") },
-                    modifier = Modifier.testTag("filter_all_processes"),
-                )
-            }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                item(key = "all_procs_row") {
-                    val isSelected = selectedUpid == null
-                    Surface(
-                        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-                        shape = MaterialTheme.shapes.small,
-                        tonalElevation = 0.dp,
-                        shadowElevation = 0.dp,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 52.dp)
-                            .clickable { onSelectProcess(null) }
-                            .testTag("picker_all_processes_row"),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Select Target Android App", style = MaterialTheme.typography.titleLarge)
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("close_app_picker_button"),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "All Processes (Unfiltered)",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                                )
-                                Text(
-                                    text = "${processes.size} processes across trace",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            if (isSelected) {
-                                Icon(
-                                    Icons.Filled.Check,
-                                    contentDescription = "Selected",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (filtered.isEmpty()) {
-                    item(key = "empty_filter_msg") {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            shape = MaterialTheme.shapes.small,
-                            tonalElevation = 0.dp,
-                            shadowElevation = 0.dp,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = if (appsOnly && androidAppCount == 0) {
-                                        "No Android user app packages detected in this trace."
-                                    } else {
-                                        "No processes match \"$query\"."
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                if (appsOnly) {
-                                    OutlinedButton(onClick = { onToggleAppsOnly(false) }) {
-                                        Text("Show All Processes")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    items(items = filtered, key = { it.upid }) { proc ->
-                        ProcessPickerRow(
-                            proc = proc,
-                            isSelected = selectedUpid == proc.upid,
-                            onClick = { onSelectProcess(proc.upid) },
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.action_close),
                         )
                     }
                 }
 
-                item(key = "bottom_pad") {
-                    Spacer(Modifier.height(20.dp))
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = onQueryChange,
+                    placeholder = { Text("Search package, process, PID, UID…", maxLines = 1) },
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("app_picker_search_input"),
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = appsOnly,
+                        onClick = { onToggleAppsOnly(true) },
+                        label = { Text("Android Apps Only ($androidAppCount)") },
+                        modifier = Modifier.testTag("filter_android_apps_only"),
+                    )
+                    FilterChip(
+                        selected = !appsOnly,
+                        onClick = { onToggleAppsOnly(false) },
+                        label = { Text("All Processes (${processes.size})") },
+                        modifier = Modifier.testTag("filter_all_processes"),
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    item(key = "all_procs_row", contentType = "all_procs") {
+                        val isSelected = selectedUpid == null
+                        Surface(
+                            color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = MaterialTheme.shapes.small,
+                            tonalElevation = 0.dp,
+                            shadowElevation = 0.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .clickable { onSelectProcess(null) }
+                                .testTag("picker_all_processes_row"),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "All Processes (Unfiltered)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = "${processes.size} processes across trace",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (isSelected) {
+                                    Icon(
+                                        Icons.Filled.Check,
+                                        contentDescription = "Selected",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (filtered.isEmpty()) {
+                        item(key = "empty_filter_msg", contentType = "empty") {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                shape = MaterialTheme.shapes.small,
+                                tonalElevation = 0.dp,
+                                shadowElevation = 0.dp,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = if (appsOnly && androidAppCount == 0) {
+                                            "No Android user app packages detected in this trace."
+                                        } else {
+                                            "No processes match \"$query\"."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    if (appsOnly) {
+                                        OutlinedButton(onClick = { onToggleAppsOnly(false) }) {
+                                            Text("Show All Processes")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        items(
+                            items = filtered,
+                            key = { it.upid },
+                            contentType = { "process_row" },
+                        ) { proc ->
+                            ProcessPickerRow(
+                                proc = proc,
+                                isSelected = selectedUpid == proc.upid,
+                                onClick = { onSelectProcess(proc.upid) },
+                            )
+                        }
+                    }
+
+                    item(key = "bottom_pad", contentType = "spacer") {
+                        Spacer(Modifier.height(12.dp))
+                    }
                 }
             }
         }
@@ -661,7 +1052,7 @@ private fun ProcessPickerRow(
 @Composable
 private fun FlatBadge(
     text: String,
-    textColor: androidx.compose.ui.graphics.Color,
+    textColor: Color,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
@@ -732,17 +1123,19 @@ private fun EmptyTraceHero(
 
 @Composable
 private fun TrackSidebarPane(
-    state: MainUiState,
+    processes: List<ProcessItem>,
+    selectedUpid: Long?,
+    appsOnly: Boolean,
     onSelectProcess: (Long?) -> Unit,
     onOpenAppPicker: () -> Unit,
     onToggleAppsOnly: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val visibleProcesses = remember(state.processes, state.processPickerAppsOnly) {
-        if (state.processPickerAppsOnly) {
-            state.processes.filter { it.isAndroidApp }
+    val visibleProcesses = remember(processes, appsOnly) {
+        if (appsOnly) {
+            processes.filter { it.isAndroidApp }
         } else {
-            state.processes
+            processes
         }
     }
 
@@ -768,30 +1161,34 @@ private fun TrackSidebarPane(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 FilterChip(
-                    selected = state.processPickerAppsOnly,
+                    selected = appsOnly,
                     onClick = { onToggleAppsOnly(true) },
                     label = { Text("Apps", maxLines = 1) },
                     modifier = Modifier.weight(1f),
                 )
                 FilterChip(
-                    selected = !state.processPickerAppsOnly,
+                    selected = !appsOnly,
                     onClick = { onToggleAppsOnly(false) },
                     label = { Text("All", maxLines = 1) },
                     modifier = Modifier.weight(1f),
                 )
             }
             LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                item(key = "proc_all") {
+                item(key = "proc_all", contentType = "proc_all") {
                     FilterChip(
-                        selected = state.selectedUpid == null,
+                        selected = selectedUpid == null,
                         onClick = { onSelectProcess(null) },
                         label = { Text("All processes") },
                         modifier = Modifier.fillMaxWidth().testTag("proc_all_chip"),
                     )
                 }
-                items(visibleProcesses, key = { it.upid }) { proc ->
+                items(
+                    items = visibleProcesses,
+                    key = { it.upid },
+                    contentType = { "proc_chip" },
+                ) { proc ->
                     FilterChip(
-                        selected = state.selectedUpid == proc.upid,
+                        selected = selectedUpid == proc.upid,
                         onClick = { onSelectProcess(proc.upid) },
                         label = {
                             Column {
@@ -820,122 +1217,4 @@ private fun TrackSidebarPane(
     }
 }
 
-@Composable
-private fun SliceDetailsPane(
-    slice: SliceDetailUi?,
-    areaSummary: String?,
-    onAskAi: (SliceDetailUi) -> Unit,
-    onCopy: (SliceDetailUi) -> Unit,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        modifier = modifier.testTag("details_drawer_panel"),
-    ) {
-        Column(
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            // Clear drag-handle + Hide tap bar and high-contrast 48.dp Close button.
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .heightIn(min = 48.dp)
-                    .clickable(onClick = onDismiss)
-                    .padding(start = 12.dp, end = 4.dp)
-                    .testTag("hide_details_drawer_bar"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(32.dp)
-                        .height(4.dp)
-                        .background(
-                            color = MaterialTheme.colorScheme.outline,
-                            shape = RoundedCornerShape(2.dp),
-                        ),
-                )
-                Text(
-                    text = if (slice != null) "Details · Hide" else "Inspector · Hide",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.testTag("close_details_drawer_button"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Close,
-                        contentDescription = "Close details panel",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                    )
-                }
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (slice == null) {
-                    Text(
-                        text = areaSummary ?: "Tap any slice on the Vulkan timeline to inspect args, duration, thread state, and ask AI for fixes.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                } else {
-                    Text(slice.name, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        text = "${slice.processName} · ${slice.threadName} (tid=${slice.tid})",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "dur=${slice.durMs.format2()} ms · self=${slice.selfDurMs.format2()} ms · depth=${slice.depth}",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(
-                            onClick = { onAskAi(slice) },
-                            modifier = Modifier.weight(1f).testTag("ask_ai_slice_button"),
-                        ) {
-                            Text(stringResource(R.string.action_ask_ai_slice), maxLines = 1)
-                        }
-                        OutlinedButton(
-                            onClick = { onCopy(slice) },
-                            modifier = Modifier.testTag("copy_slice_button"),
-                        ) {
-                            Text("Copy")
-                        }
-                    }
-                    LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        itemsIndexed(slice.args, key = { idx, arg -> "${idx}_${arg.first}" }) { _, (k, v) ->
-                            Text(
-                                text = "$k: $v",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 private fun Double.format2(): String = String.format(Locale.US, "%.2f", this)
-private fun Float.format1(): String = String.format(Locale.US, "%.1f", this)

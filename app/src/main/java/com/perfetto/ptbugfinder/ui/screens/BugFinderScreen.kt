@@ -1,6 +1,7 @@
 package com.perfetto.ptbugfinder.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,13 +16,17 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -29,17 +34,21 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.perfetto.ptbugfinder.R
 import com.perfetto.ptbugfinder.ui.BugFindingUi
 import com.perfetto.ptbugfinder.ui.MainUiState
+import com.perfetto.ptbugfinder.ui.ProcessItem
 import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
 import java.util.Locale
 
@@ -47,15 +56,23 @@ private val BUG_CATEGORIES = listOf(
     "ANR", "Jank", "Binder", "IO", "Memory", "Startup", "Crash", "CPU",
 )
 
+private val SEVERITY_OPTIONS = listOf(
+    null to "All",
+    "Critical" to "Critical",
+    "High" to "High",
+    "Medium" to "Medium",
+    "Low" to "Low",
+)
+
 @Composable
 fun BugFinderScreen(
     state: MainUiState,
     onRescan: () -> Unit,
     onOpenAppPicker: () -> Unit,
-    onExportAllAppsTxt: () -> Unit,
-    onCopyAllAppsTxt: () -> Unit,
+    onCopySelectedAppTxt: () -> Unit,
     onExportSelectedAppTxt: () -> Unit,
-    onShareAllAppsTxt: () -> Unit,
+    onExportAllAppsTxt: () -> Unit,
+    onShareBugsTxt: () -> Unit,
     onSeverityFilter: (String?) -> Unit,
     onCategoryFilter: (String?) -> Unit,
     onJumpToBug: (BugFindingUi) -> Unit,
@@ -65,10 +82,16 @@ fun BugFinderScreen(
 ) {
     val report = state.report
     val hasTrace = state.summary != null && state.traceHandle > 0L
-    val filtered = report.findings.filter { f ->
-        val sevOk = state.severityFilter == null || f.severity.equals(state.severityFilter, ignoreCase = true)
-        val catOk = state.categoryFilter == null || f.category.contains(state.categoryFilter, ignoreCase = true)
-        sevOk && catOk
+    val selectedProc = state.selectedProcess
+    val filtered = remember(report.findings, state.severityFilter, state.categoryFilter) {
+        report.findings.filter { f ->
+            val sevOk = state.severityFilter == null || f.severity.equals(state.severityFilter, ignoreCase = true)
+            val catOk = state.categoryFilter == null || f.category.contains(state.categoryFilter, ignoreCase = true)
+            sevOk && catOk
+        }
+    }
+    val expandedIds = remember(state.selectedUpid, state.traceHandle) {
+        mutableStateMapOf<String, Boolean>()
     }
 
     val scoreColor = when {
@@ -84,19 +107,16 @@ fun BugFinderScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (state.summary != null || state.processes.isNotEmpty()) {
-            item(key = "target_app_bar") {
+            item(key = "scanning_app_header", contentType = "app_header") {
                 Spacer(Modifier.padding(top = 8.dp))
-                TargetAppPickerBar(
-                    selectedProcess = state.selectedProcess,
-                    totalProcessCount = state.processes.size,
-                    androidAppCount = state.processes.count { it.isAndroidApp },
-                    onClick = onOpenAppPicker,
-                    modifier = Modifier.fillMaxWidth(),
+                ScanningAppHeaderBanner(
+                    selectedProcess = selectedProc,
+                    onSwitchApp = onOpenAppPicker,
                 )
             }
         }
 
-        item(key = "health_score") {
+        item(key = "health_score", contentType = "health_score") {
             if (state.summary == null && state.processes.isEmpty()) {
                 Spacer(Modifier.padding(top = 8.dp))
             }
@@ -107,12 +127,15 @@ fun BugFinderScreen(
                 modifier = Modifier.fillMaxWidth().testTag("health_score_card"),
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(18.dp),
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("App Health Score", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = if (state.isScanningBugs) "Scanning Bugs…" else "App Health Score",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
                         Text(
                             text = "${report.criticalCount} Critical · ${report.highCount} High · ${report.mediumCount} Med · ${report.lowCount} Low",
                             style = MaterialTheme.typography.labelMedium,
@@ -138,7 +161,7 @@ fun BugFinderScreen(
             }
         }
 
-        item(key = "plain_text_export_actions") {
+        item(key = "plain_text_export_actions", contentType = "export_actions") {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                 elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
@@ -150,11 +173,58 @@ fun BugFinderScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "Plain-Text Bug Reports",
+                        text = if (selectedProc != null) {
+                            "AI-Deep Single-App Report (${selectedProc.primaryLabel})"
+                        } else {
+                            "AI-Deep Plain-Text Bug Reports"
+                        },
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Button(
+                        onClick = onCopySelectedAppTxt,
+                        enabled = hasTrace,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("copy_selected_app_txt_button"),
+                    ) {
+                        Text(
+                            text = "Copy App Bugs (AI Detailed .txt)",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = onExportSelectedAppTxt,
+                            enabled = hasTrace,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("export_selected_app_txt_button"),
+                        ) {
+                            Text("Save App Bugs (.txt)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = onShareBugsTxt,
+                            enabled = hasTrace,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("share_bugs_txt_button"),
+                        ) {
+                            Icon(Icons.Filled.Share, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Share (.txt)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    OutlinedButton(
                         onClick = onExportAllAppsTxt,
                         enabled = hasTrace,
                         modifier = Modifier
@@ -162,52 +232,14 @@ fun BugFinderScreen(
                             .heightIn(min = 48.dp)
                             .testTag("export_all_apps_txt_button"),
                     ) {
-                        Text("Export All Apps Bugs (.txt)", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    FilledTonalButton(
-                        onClick = onCopyAllAppsTxt,
-                        enabled = hasTrace,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("copy_all_apps_txt_button"),
-                    ) {
-                        Text("Copy All Apps Bugs (Text)", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    OutlinedButton(
-                        onClick = onShareAllAppsTxt,
-                        enabled = hasTrace,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("share_bugs_txt_button"),
-                    ) {
-                        Icon(Icons.Filled.Share, contentDescription = "Share Bugs (.txt)")
-                        Spacer(Modifier.width(6.dp))
-                        Text("Share Bugs (.txt)", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    OutlinedButton(
-                        onClick = onExportSelectedAppTxt,
-                        enabled = hasTrace,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("export_selected_app_txt_button"),
-                    ) {
-                        val pkgSuffix = state.selectedProcess?.primaryLabel?.let { " — $it" }.orEmpty()
-                        Text(
-                            text = "Export Selected App Bugs (.txt)$pkgSuffix",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Text("Export All Apps (.txt)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
         }
 
         if (report.improvements.isNotEmpty()) {
-            item(key = "top_improvements") {
-                // Opaque flat container color avoids Adreno HWUI alpha-blend & shadow shader churn.
+            item(key = "top_improvements", contentType = "improvements") {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
                     elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
@@ -241,12 +273,12 @@ fun BugFinderScreen(
             }
         }
 
-        item(key = "sev_filters") {
+        item(key = "sev_filters", contentType = "filter_row") {
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                listOf(null to "All", "Critical" to "Critical", "High" to "High", "Medium" to "Medium", "Low" to "Low").forEach { (key, label) ->
+                SEVERITY_OPTIONS.forEach { (key, label) ->
                     FilterChip(
                         selected = state.severityFilter == key,
                         onClick = { onSeverityFilter(key) },
@@ -257,7 +289,7 @@ fun BugFinderScreen(
             }
         }
 
-        item(key = "cat_filters") {
+        item(key = "cat_filters", contentType = "filter_row") {
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -278,7 +310,7 @@ fun BugFinderScreen(
         }
 
         if (filtered.isEmpty()) {
-            item(key = "empty_findings") {
+            item(key = "empty_findings", contentType = "empty") {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
@@ -297,9 +329,16 @@ fun BugFinderScreen(
                 }
             }
         } else {
-            items(filtered, key = { it.id }) { bug ->
+            items(
+                items = filtered,
+                key = { it.id },
+                contentType = { "bug_card" },
+            ) { bug ->
+                val isExpanded = expandedIds[bug.id] == true
                 BugFindingCard(
                     bug = bug,
+                    expanded = isExpanded,
+                    onToggleExpand = { expandedIds[bug.id] = !isExpanded },
                     onJump = { onJumpToBug(bug) },
                     onCopy = { onCopyBug(bug) },
                     onAiFix = { onAiDeepFix(bug) },
@@ -307,13 +346,79 @@ fun BugFinderScreen(
             }
         }
 
-        item(key = "bottom_spacer") { Spacer(Modifier.padding(bottom = 16.dp)) }
+        item(key = "bottom_spacer", contentType = "spacer") {
+            Spacer(Modifier.padding(bottom = 16.dp))
+        }
+    }
+}
+
+@Composable
+private fun ScanningAppHeaderBanner(
+    selectedProcess: ProcessItem?,
+    onSwitchApp: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = MaterialTheme.shapes.small,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("bugs_scanning_app_banner"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = if (selectedProcess != null) {
+                        "Scanning: ${selectedProcess.primaryLabel} (PID ${selectedProcess.pid})"
+                    } else {
+                        "Scanning: All Android Apps"
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontFamily = if (selectedProcess?.isAndroidApp == true) FontFamily.Monospace else FontFamily.Default,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (selectedProcess != null) {
+                        "Strict single-app scope · ${selectedProcess.sliceCount} slices · ${selectedProcess.frameCount} frames"
+                    } else {
+                        "Tap Switch App to isolate one package for AI-deep reports"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            AssistChip(
+                onClick = onSwitchApp,
+                label = { Text("Switch App", maxLines = 1) },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("bugs_switch_app_chip"),
+            )
+        }
     }
 }
 
 @Composable
 private fun BugFindingCard(
     bug: BugFindingUi,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
     onJump: () -> Unit,
     onCopy: () -> Unit,
     onAiFix: () -> Unit,
@@ -329,7 +434,10 @@ private fun BugFindingCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth().testTag("bug_card_${bug.id}"),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onToggleExpand)
+            .testTag("bug_card_${bug.id}"),
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -353,24 +461,68 @@ private fun BugFindingCard(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
-                Text(
-                    text = String.format(Locale.US, "%.2f ms @ %.1f ms", bug.durNs / 1_000_000.0, bug.tsNs / 1_000_000.0),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = String.format(Locale.US, "%.2f ms @ %.1f ms", bug.durNs / 1_000_000.0, bug.tsNs / 1_000_000.0),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Icon(
+                        imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                        contentDescription = if (expanded) "Collapse bug details" else "Expand bug details",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
 
-            Text(bug.title, style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = bug.title,
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = if (expanded) 4 else 2,
+                overflow = TextOverflow.Ellipsis,
+            )
             Text(
                 text = "Thread: ${bug.threadName} (tid=${bug.tid}) — ${bug.rootCause}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = if (expanded) 10 else 2,
+                overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = "Fix: ${bug.improvementAction}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.primary,
-            )
+
+            if (expanded) {
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
+                if (bug.evidenceSummary.isNotBlank()) {
+                    DetailSectionLine(
+                        label = "Call Chain / Evidence",
+                        value = bug.evidenceSummary,
+                        monospace = true,
+                    )
+                }
+                DetailSectionLine(
+                    label = "Thread State / Context",
+                    value = "${bug.threadName} (tid=${bug.tid}) · start=${String.format(Locale.US, "%.3f", bug.tsNs / 1_000_000.0)} ms · dur=${String.format(Locale.US, "%.3f", bug.durNs / 1_000_000.0)} ms",
+                    monospace = true,
+                )
+                DetailSectionLine(
+                    label = "Fix Action",
+                    value = bug.improvementAction,
+                    valueColor = MaterialTheme.colorScheme.primary,
+                )
+            } else {
+                Text(
+                    text = "Fix: ${bug.improvementAction}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
@@ -396,5 +548,27 @@ private fun BugFindingCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DetailSectionLine(
+    label: String,
+    value: String,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface,
+    monospace: Boolean = false,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+            color = valueColor,
+        )
     }
 }
