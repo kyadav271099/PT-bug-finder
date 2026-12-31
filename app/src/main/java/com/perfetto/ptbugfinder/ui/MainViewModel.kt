@@ -439,6 +439,7 @@ class MainViewModel(
     private val appPackageName: String,
     private val keyStore: SecureKeyStore,
     private val shouldRequestLocalNet: (String) -> Boolean,
+    initialDisplayDensity: Float = 2.75f,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(MainUiState())
@@ -468,6 +469,8 @@ class MainViewModel(
     private var viewportWidthPx: Float = 1080f
     @Volatile
     private var viewportHeightPx: Float = 1800f
+    @Volatile
+    private var displayDensity: Float = initialDisplayDensity.coerceIn(1f, 6f)
 
     private var loadPollJob: Job? = null
     private var viewportPumpJob: Job? = null
@@ -1192,6 +1195,7 @@ class MainViewModel(
             val t0 = (baseStart.toDouble() - halfPad).coerceAtLeast(traceStart.toDouble()).toLong()
             val t1 = (baseEnd.toDouble() + halfPad).coerceAtMost(traceEnd.toDouble()).toLong().coerceAtLeast(t0 + 1_000_000L)
 
+            val canonicalTrackHeightPx = (36f * displayDensity).toDouble()
             val req = JSONObject()
                 .put("ts_start_ns", t0)
                 .put("ts_end_ns", t1)
@@ -1199,7 +1203,7 @@ class MainViewModel(
                 .put("include_flamegraph", spec.includeFlamegraph)
                 .put("scroll_y", liveScrollY.toDouble())
                 .put("viewport_height_px", viewportHeightPx.coerceAtLeast(240f).toDouble())
-                .put("track_height_px", 0.0)
+                .put("track_height_px", canonicalTrackHeightPx)
                 .apply {
                     if (upid != null) {
                         put("target_upid", upid)
@@ -2269,6 +2273,7 @@ class MainViewModel(
                         shouldRequestLocalNet = { baseUrl ->
                             LocalNetworkPermissionHelper.shouldRequestPermission(appCtx, baseUrl)
                         },
+                        initialDisplayDensity = appCtx.resources.displayMetrics.density.coerceIn(1f, 6f),
                     ) as T
                 }
             }

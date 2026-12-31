@@ -382,6 +382,7 @@ fn spawn_load_job(display_name: String, source: LoadSource) -> Result<i64, Strin
                                     .store(BUG_SCAN_IDLE, Ordering::Release);
                                 return;
                             }
+                            let scan_started = std::time::Instant::now();
                             match analyze_trace(
                                 &db_path, budget, start_ts, end_ts, None, None, None,
                             ) {
@@ -399,17 +400,19 @@ fn spawn_load_job(display_name: String, source: LoadSource) -> Result<i64, Strin
                                     scan_handle
                                         .bug_scan_state
                                         .store(BUG_SCAN_DONE, Ordering::Release);
+                                    let elapsed_ms = scan_started.elapsed().as_millis();
                                     log::info!(
-                                        "Async bug scan[{handle_id}] '{}' done: findings={total} health={score}",
+                                        "Async bug scan[{handle_id}] '{}' done: findings={total} health={score} ms={elapsed_ms}",
                                         scan_name
                                     );
                                 }
                                 Err(e) => {
+                                    let elapsed_ms = scan_started.elapsed().as_millis();
                                     scan_handle
                                         .bug_scan_state
                                         .store(BUG_SCAN_ERROR, Ordering::Release);
                                     log::warn!(
-                                        "Async bug scan[{handle_id}] '{}' failed: {e}",
+                                        "Async bug scan[{handle_id}] '{}' failed (ms={elapsed_ms}): {e}",
                                         scan_name
                                     );
                                 }

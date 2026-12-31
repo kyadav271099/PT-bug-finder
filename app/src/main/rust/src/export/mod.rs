@@ -17,7 +17,7 @@ use crate::models::{AnalysisReport, EngineError, EngineResult, PivotRequest, Tra
 use crate::query::{compute_pivot, run_sql};
 
 pub const CLIPBOARD_MAX_BYTES: usize = 350_000;
-const ENRICHMENT_BUDGET_MS: u64 = 300;
+const ENRICHMENT_BUDGET_MS: u64 = 400;
 const MAX_ENRICHED_FINDINGS: usize = 25;
 const THREAD_STATE_LOOKBACK_NS: i64 = 2_000_000_000;
 pub const CLIPBOARD_TRUNCATION_FOOTER: &str =
@@ -594,7 +594,7 @@ fn render_csv(
                  FROM frame_timeline
                  WHERE is_expected = 0
                    AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)
-                   AND (is_jank = 1 OR (jank_type & ~2049) != 0 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
+                   AND ((jank_type & ~2049) != 0 OR present_type = 'DROPPED' OR (present_type = 'LATE' AND dur > 16666667))
                  ORDER BY dur DESC LIMIT 2000",
             )?;
             let mut rows = stmt.query([])?;
@@ -1031,7 +1031,7 @@ fn write_app_executive_profile(
     let (total_frames, janky_frames, worst_frame_ns): (i64, i64, i64) = conn
         .query_row(
             "SELECT COUNT(*),
-                    SUM(CASE WHEN is_jank = 1 OR (jank_type & ~2049) != 0 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN (jank_type & ~2049) != 0 OR present_type = 'DROPPED' OR (present_type = 'LATE' AND dur > 16666667) THEN 1 ELSE 0 END),
                     COALESCE(MAX(dur), 0)
              FROM frame_timeline
              WHERE upid = ?1 AND is_expected = 0
@@ -1128,21 +1128,28 @@ fn write_app_executive_profile(
         )
         .unwrap_or(0);
     let mut main_run_ns = 0i64;
+    let mut main_ts_run_ns = 0i64;
     let mut main_runnable_ns = 0i64;
     let mut main_sleep_ns = 0i64;
     let mut main_io_ns = 0i64;
-    if Instant::now() < deadline {
+    let main_utid = resolve_main_utid(conn, upid);
+    if let Some(m_utid) = main_utid {
+        // Prefer kernel sched rows for accurate main-thread Running CPU time.
+        main_run_ns = conn
+            .query_row(
+                "SELECT COALESCE(SUM(dur), 0) FROM sched WHERE utid = ?1 AND dur > 0",
+                params![m_utid],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT ts.state, ts.io_wait, SUM(ts.dur)
-             FROM thread_state ts
-             JOIN thread t ON ts.utid = t.utid
-             WHERE t.upid = ?1
-               AND (t.is_main_thread = 1 OR t.tid = (SELECT pid FROM process WHERE upid = ?1))
-               AND ts.dur > 0
-             GROUP BY ts.state, ts.io_wait
+            "SELECT state, io_wait, COALESCE(SUM(dur), 0)
+             FROM thread_state
+             WHERE utid = ?1 AND dur > 0
+             GROUP BY state, io_wait
              LIMIT 64",
         ) {
-            if let Ok(mut rows) = stmt.query(params![upid]) {
+            if let Ok(mut rows) = stmt.query(params![m_utid]) {
                 while let Ok(Some(r)) = rows.next() {
                     if let (Ok(st), Ok(io_w), Ok(sum_d)) = (
                         r.get::<_, String>(0),
@@ -1150,15 +1157,21 @@ fn write_app_executive_profile(
                         r.get::<_, i64>(2),
                     ) {
                         match st.trim().to_ascii_lowercase().as_str() {
-                            "running" => main_run_ns = main_run_ns.saturating_add(sum_d),
+                            "running" | "run" => {
+                                main_ts_run_ns = main_ts_run_ns.saturating_add(sum_d);
+                            }
                             "r" | "r+" | "runnable" => {
                                 main_runnable_ns = main_runnable_ns.saturating_add(sum_d);
                             }
-                            "d" | "dk" | "uninterruptible" | "uninterruptible_sleep" => {
+                            "d" | "dk" | "uninterruptible" | "uninterruptible sleep"
+                            | "uninterruptible_sleep" => {
                                 main_io_ns = main_io_ns.saturating_add(sum_d);
                             }
                             _ if io_w != 0 => {
                                 main_io_ns = main_io_ns.saturating_add(sum_d);
+                            }
+                            "s" | "sleeping" => {
+                                main_sleep_ns = main_sleep_ns.saturating_add(sum_d);
                             }
                             _ => {
                                 main_sleep_ns = main_sleep_ns.saturating_add(sum_d);
@@ -1168,7 +1181,17 @@ fn write_app_executive_profile(
                 }
             };
         }
+        if main_run_ns == 0 && main_ts_run_ns > 0 {
+            main_run_ns = main_ts_run_ns;
+        }
     }
+    log::info!(
+        "Executive profile upid={upid} main_utid={main_utid:?}: running={:.1}ms runnable={:.1}ms sleeping={:.1}ms io_wait={:.1}ms",
+        main_run_ns as f64 / 1_000_000.0,
+        main_runnable_ns as f64 / 1_000_000.0,
+        main_sleep_ns as f64 / 1_000_000.0,
+        main_io_ns as f64 / 1_000_000.0
+    );
     let (sync_binder_cnt, sync_binder_max_ns): (i64, i64) = if Instant::now() < deadline {
         conn.query_row(
             "SELECT COUNT(*), COALESCE(MAX(b.dur), 0)
@@ -1326,6 +1349,20 @@ fn resolve_real_thread_info_cached(
     (clean, is_main)
 }
 
+fn resolve_main_utid(conn: &Connection, upid: i64) -> Option<i64> {
+    if upid <= 0 {
+        return None;
+    }
+    conn.query_row(
+        "SELECT utid FROM thread
+         WHERE upid = ?1 AND (is_main_thread = 1 OR tid = (SELECT pid FROM process WHERE upid = ?1))
+         ORDER BY is_main_thread DESC LIMIT 1",
+        params![upid],
+        |r| r.get::<_, i64>(0),
+    )
+    .ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_deep_finding(
     out: &mut String,
@@ -1333,6 +1370,7 @@ fn write_deep_finding(
     idx: usize,
     f: &crate::models::BugFinding,
     scope_upid: i64,
+    main_utid: Option<i64>,
     base_ts: i64,
     do_deep_sql: bool,
     deadline: Instant,
@@ -1344,6 +1382,7 @@ fn write_deep_finding(
     let dur_ms = f.dur_ns.max(0) as f64 / 1_000_000.0;
     let within_budget = do_deep_sql && Instant::now() < deadline;
 
+    let mut effective_slice_id = f.slice_id;
     let mut self_dur_ns = f.dur_ns.max(0);
     let mut slice_name = String::new();
     let mut slice_track_id: Option<i64> = None;
@@ -1402,6 +1441,48 @@ fn write_deep_finding(
                 slice_arg_set_id = asid;
                 slice_utid = utid;
             }
+        } else if scope_upid > 0 && f.ts_ns > 0 {
+            // Frame findings lack slice_id: locate best overlapping Choreographer#doFrame / DrawFrame(s)
+            // slice on main or RenderThread within [ts - 5ms, ts + dur + 5ms].
+            let pad = 5_000_000i64;
+            let w0 = f.ts_ns.saturating_sub(pad);
+            let w1 = f.ts_ns.saturating_add(f.dur_ns.max(0)).saturating_add(pad);
+            let frame_slice_res = conn.query_row(
+                "SELECT s.id, s.name, s.ts, s.dur, s.self_dur, s.track_id, s.parent_id, s.arg_set_id, s.utid
+                 FROM slice s
+                 LEFT JOIN thread t ON t.utid = s.utid
+                 WHERE s.upid = ?1 AND COALESCE(s.is_incomplete, 0) = 0
+                   AND s.ts <= ?3 AND (s.ts + MAX(s.dur, 0)) >= ?2
+                   AND (t.is_main_thread = 1 OR t.name LIKE '%RenderThread%')
+                   AND (s.name LIKE '%Choreographer#doFrame%' OR s.name LIKE '%DrawFrame%')
+                 ORDER BY CASE WHEN s.name LIKE '%Choreographer#doFrame%' THEN 0 ELSE 1 END, s.dur DESC
+                 LIMIT 1",
+                params![scope_upid, w0, w1],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                        r.get::<_, Option<i64>>(8)?,
+                    ))
+                },
+            );
+            if let Ok((sid, nm, ts, d, sd, trid, pid_opt, asid, utid)) = frame_slice_res {
+                effective_slice_id = Some(sid);
+                slice_name = nm;
+                slice_ts = ts;
+                slice_dur = d.max(0);
+                self_dur_ns = sd.max(0);
+                slice_track_id = Some(trid);
+                slice_parent_id = pid_opt;
+                slice_arg_set_id = asid;
+                slice_utid = utid;
+            }
         }
     }
 
@@ -1432,7 +1513,7 @@ fn write_deep_finding(
 
     // Call Chain (parents -> current -> top direct children inside [ts, ts+dur] on same track).
     if within_budget {
-        if let (Some(sid), Some(trid)) = (f.slice_id, slice_track_id) {
+        if let (Some(sid), Some(trid)) = (effective_slice_id, slice_track_id) {
         let mut parents: Vec<String> = Vec::new();
         let mut cur_parent = slice_parent_id;
         for _ in 0..4 {
@@ -1498,6 +1579,34 @@ fn write_deep_finding(
                 }
             };
         }
+        // Fallback when parent_id links are absent: inspect largest overlapping slices on same track.
+        if children.is_empty() && slice_dur > 0 {
+            let fb_sql = if scope_upid > 0 {
+                "SELECT name, dur FROM slice
+                 WHERE track_id = ?1 AND upid = ?5 AND id != ?2
+                   AND ts >= ?3 AND ts <= ?4 AND dur > 0 AND COALESCE(is_incomplete, 0) = 0
+                 ORDER BY dur DESC LIMIT 4"
+            } else {
+                "SELECT name, dur FROM slice
+                 WHERE track_id = ?1 AND id != ?2
+                   AND ts >= ?3 AND ts <= ?4 AND dur > 0 AND COALESCE(is_incomplete, 0) = 0
+                 ORDER BY dur DESC LIMIT 4"
+            };
+            if let Ok(mut stmt) = conn.prepare(fb_sql) {
+                let qres = if scope_upid > 0 {
+                    stmt.query(params![trid, sid, slice_ts, end_ts, scope_upid])
+                } else {
+                    stmt.query(params![trid, sid, slice_ts, end_ts])
+                };
+                if let Ok(mut rows) = qres {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let (Ok(cn), Ok(cd)) = (r.get::<_, String>(0), r.get::<_, i64>(1)) {
+                            children.push(format!("{cn} ({:.2}ms)", cd as f64 / 1_000_000.0));
+                        }
+                    }
+                };
+            }
+        }
 
         if !parents.is_empty() || !children.is_empty() {
             let mut chain = String::new();
@@ -1505,7 +1614,7 @@ fn write_deep_finding(
                 chain.push_str(&parents.join(" -> "));
                 chain.push_str(" -> ");
             }
-            chain.push_str(&format!("[{slice_name} ({dur_ms:.2}ms)]"));
+            chain.push_str(&format!("[{slice_name} ({:.2}ms)]", slice_dur as f64 / 1_000_000.0));
             if !children.is_empty() {
                 chain.push_str(" -> { ");
                 chain.push_str(&children.join(", "));
@@ -1516,24 +1625,38 @@ fn write_deep_finding(
         }
     }
 
-    // Thread State Breakdown during [ts, ts+dur] strictly matching same app upid (sargable idx_state_utid_ts seek).
+    // Thread State Breakdown during [ts, ts+dur] strictly matching same app upid
+    // (combines kernel `sched` Running time with `thread_state` Runnable/Sleeping/IO-Wait).
     if within_budget && Instant::now() < deadline {
-        let target_utid = slice_utid.or_else(|| {
-            if scope_upid > 0 && f.tid > 0 {
-                conn.query_row(
-                    "SELECT utid FROM thread WHERE upid = ?1 AND tid = ?2 LIMIT 1",
-                    params![scope_upid, f.tid],
-                    |r| r.get::<_, i64>(0),
-                )
-                .ok()
-            } else {
-                None
-            }
-        });
+        let target_utid = slice_utid
+            .or_else(|| {
+                if scope_upid > 0 && f.tid > 0 {
+                    conn.query_row(
+                        "SELECT utid FROM thread WHERE upid = ?1 AND tid = ?2 LIMIT 1",
+                        params![scope_upid, f.tid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .ok()
+                } else {
+                    None
+                }
+            })
+            .or(if f.slice_id.is_none() { main_utid } else { None });
         if let (Some(utid), true) = (target_utid, slice_ts > 0 && slice_dur > 0) {
             let end_ts = slice_ts.saturating_add(slice_dur);
             let lookback = slice_ts.saturating_sub(THREAD_STATE_LOOKBACK_NS);
-            let mut run_ns = 0i64;
+            let mut run_ns = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(MIN(ts + dur, ?3) - MAX(ts, ?2)), 0)
+                     FROM sched
+                     WHERE utid = ?1 AND dur > 0
+                       AND ts >= ?4 AND ts <= ?3 AND (ts + dur) >= ?2",
+                    params![utid, slice_ts, end_ts, lookback],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0);
+            let mut ts_run_ns = 0i64;
             let mut runnable_ns = 0i64;
             let mut sleep_ns = 0i64;
             let mut d_ns = 0i64;
@@ -1569,9 +1692,10 @@ fn write_deep_finding(
                     ) {
                         let ov = ts.saturating_add(d).min(end_ts).saturating_sub(ts.max(slice_ts)).max(0);
                         match st.trim().to_ascii_lowercase().as_str() {
-                            "running" => run_ns = run_ns.saturating_add(ov),
+                            "running" | "run" => ts_run_ns = ts_run_ns.saturating_add(ov),
                             "r" | "r+" | "runnable" => runnable_ns = runnable_ns.saturating_add(ov),
-                            "d" | "dk" | "uninterruptible" | "uninterruptible_sleep" => {
+                            "d" | "dk" | "uninterruptible" | "uninterruptible sleep"
+                            | "uninterruptible_sleep" => {
                                 d_ns = d_ns.saturating_add(ov);
                             }
                             _ if io_w != 0 => d_ns = d_ns.saturating_add(ov),
@@ -1583,6 +1707,9 @@ fn write_deep_finding(
                     }
                 }
             };
+        }
+        if run_ns == 0 && ts_run_ns > 0 {
+            run_ns = ts_run_ns;
         }
         if run_ns + runnable_ns + sleep_ns + d_ns > 0 {
             let mut bf_vec: Vec<(String, i64)> = blocked_fns.into_iter().collect();
@@ -1609,9 +1736,9 @@ fn write_deep_finding(
         }
     }
 
-    // Slice Args (when present, uses idx_args_set_id).
+    // Slice Args (when present and > 0, uses idx_args_set_id).
     if within_budget && Instant::now() < deadline {
-        if let Some(asid) = slice_arg_set_id {
+        if let Some(asid) = slice_arg_set_id.filter(|&id| id > 0) {
             let mut arg_pairs: Vec<String> = Vec::new();
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT key, COALESCE(string_value, CAST(int_value AS TEXT), CAST(real_value AS TEXT), '')
@@ -1626,7 +1753,7 @@ fn write_deep_finding(
                 };
             }
             if !arg_pairs.is_empty() {
-                out.push_str(&format!("   Slice Args: {}\n", arg_pairs.join("; ")));
+                out.push_str(&format!("   Slice Args: {}\n", arg_pairs.join(", ")));
             }
         }
     }
@@ -1642,7 +1769,7 @@ fn write_deep_finding(
             "SELECT ts, dur, jank_label FROM frame_timeline
              WHERE upid = ?1 AND upid > 0 AND is_expected = 0
                AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)
-               AND (is_jank = 1 OR (jank_type & ~2049) != 0 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
+               AND ((jank_type & ~2049) != 0 OR present_type = 'DROPPED' OR (present_type = 'LATE' AND dur > 16666667))
                AND ts >= ?2 AND ts <= ?3
              ORDER BY dur DESC LIMIT 4",
         ) {
@@ -1991,6 +2118,9 @@ fn render_all_apps_bugs_txt(
         let remaining_enrich = MAX_ENRICHED_FINDINGS.saturating_sub(*enriched_so_far);
         let enrich_set = select_top_enriched_indices(items, remaining_enrich);
         *enriched_so_far = enriched_so_far.saturating_add(enrich_set.len());
+        let main_utid = resolve_main_utid(conn, upid);
+        // Fresh 400 ms post-scan enrichment budget dedicated exclusively to the top-25 deep findings.
+        let enrich_deadline = Instant::now() + Duration::from_millis(ENRICHMENT_BUDGET_MS);
         for (i, f) in items.iter().enumerate() {
             write_deep_finding(
                 buf,
@@ -1998,9 +2128,10 @@ fn render_all_apps_bugs_txt(
                 i,
                 f,
                 upid,
+                main_utid,
                 base_ts,
                 enrich_set.contains(&i),
-                deadline,
+                enrich_deadline,
                 &thread_meta,
                 &app_track_ids,
                 &hotspot_map,
@@ -2126,6 +2257,9 @@ fn render_selected_app_bugs_txt(
     out.push_str("DEEP DETAILED FINDINGS\n");
     out.push_str("------------------------------------------------------------\n");
     let enrich_set = select_top_enriched_indices(&filtered, MAX_ENRICHED_FINDINGS);
+    let main_utid = resolve_main_utid(conn, target_upid);
+    // Fresh 400 ms post-scan enrichment budget dedicated exclusively to the top-25 deep findings.
+    let enrich_deadline = Instant::now() + Duration::from_millis(ENRICHMENT_BUDGET_MS);
     for (i, f) in filtered.iter().enumerate() {
         write_deep_finding(
             &mut out,
@@ -2133,9 +2267,10 @@ fn render_selected_app_bugs_txt(
             i,
             f,
             target_upid,
+            main_utid,
             base_ts,
             enrich_set.contains(&i),
-            deadline,
+            enrich_deadline,
             &thread_meta,
             &app_track_ids,
             &hotspot_map,

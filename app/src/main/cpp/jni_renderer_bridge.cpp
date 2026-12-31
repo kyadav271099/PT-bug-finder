@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/eventfd.h>
 #include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
@@ -84,8 +85,16 @@ jlong float_to_jlong_bits(float v) noexcept {
 /// remain alive across surface detach/attach and mode-switch cycles (tab switches / SAF picker returns).
 class RendererEngine {
 public:
-    RendererEngine() : atlas_(ptbf::font::build_sdf_atlas()) {}
-    ~RendererEngine() noexcept { shutdown(); }
+    RendererEngine() : atlas_(ptbf::font::build_sdf_atlas()) {
+        wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    }
+    ~RendererEngine() noexcept {
+        shutdown();
+        if (wake_fd_ >= 0) {
+            ::close(wake_fd_);
+            wake_fd_ = -1;
+        }
+    }
 
     void init(const std::string& cache_dir, float density) {
         std::lock_guard<std::mutex> lock(state_mu_);
@@ -94,7 +103,10 @@ public:
         if (!thread_running_.load(std::memory_order_acquire)) {
             stop_requested_.store(false, std::memory_order_release);
             thread_running_.store(true, std::memory_order_release);
-            render_thread_ = std::thread([this]() { thread_main(); });
+            render_thread_ = std::thread([this]() {
+                ptbf::vk::VkRenderer::name_current_render_thread();
+                thread_main();
+            });
         }
         wake_locked();
     }
@@ -242,6 +254,13 @@ public:
         }
     }
 
+    void wake_fast() noexcept {
+        if (wake_fd_ >= 0) {
+            const std::uint64_t one = 1u;
+            (void)::write(wake_fd_, &one, sizeof(one));
+        }
+    }
+
     void request_render() {
         std::lock_guard<std::mutex> lock(state_mu_);
         consecutive_acquire_timeouts_ = 0u;
@@ -347,7 +366,24 @@ private:
         return true;
     }
 
+    static int on_wake_fd(int fd, int /*events*/, void* /*data*/) noexcept {
+        std::uint64_t val = 0u;
+        while (::read(fd, &val, sizeof(val)) == static_cast<ssize_t>(sizeof(val))) {
+            // Drain all pending wake tokens.
+        }
+        return 1;
+    }
+
+    void drain_wake_fd() noexcept {
+        if (wake_fd_ >= 0) {
+            std::uint64_t val = 0u;
+            while (::read(wake_fd_, &val, sizeof(val)) == static_cast<ssize_t>(sizeof(val))) {
+            }
+        }
+    }
+
     void wake_locked() noexcept {
+        wake_fast();
         ALooper* looper = render_looper_.load(std::memory_order_acquire);
         if (looper != nullptr) {
             ALooper_wake(looper);
@@ -593,11 +629,15 @@ private:
     void thread_main() {
         ptbf::vk::VkRenderer::name_current_render_thread();
         ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+        if (looper != nullptr && wake_fd_ >= 0) {
+            ALooper_addFd(looper, wake_fd_, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, &RendererEngine::on_wake_fd, this);
+        }
         render_looper_.store(looper, std::memory_order_release);
         start_ns_ = now_monotonic_ns();
         adpf_.init_for_render_thread(current_tid(), 8'333'333LL);
 
         while (!stop_requested_.load(std::memory_order_acquire)) {
+            drain_wake_fd();
             process_surface_ops();
             if (stop_requested_.load(std::memory_order_acquire)) {
                 break;
@@ -624,7 +664,9 @@ private:
                                   vk_ctx_.has_swapchain() &&
                                   renderer_ != nullptr;
             if (attached && !paused) {
-                const bool need_draw = controller_.is_dirty() || controller_.has_active_animation();
+                const bool need_draw = controller_.has_pending_input() ||
+                                       controller_.is_dirty() ||
+                                       controller_.has_active_animation();
                 if (need_draw) {
                     // Anti-wedge guard only if a driver/display drops a Choreographer callback.
                     if (vsync_pending_.load(std::memory_order_acquire) &&
@@ -637,8 +679,9 @@ private:
                         }
                     }
 
-                    // Strict 1-frame-per-vsync gate: never submit back-to-back mid-frame touches.
+                    // Strict 1-frame-per-vsync gate: drain batched wait-free touch inputs ONCE per vsync.
                     if (vsync_fired_.exchange(false, std::memory_order_acq_rel)) {
+                        (void)controller_.drain_pending_inputs();
                         (void)controller_.consume_dirty();
                         const auto status = render_one_frame(now_monotonic_ns());
                         if (status == ptbf::vk::FrameRenderStatus::TimedOut) {
@@ -649,7 +692,9 @@ private:
                                 ALooper_pollOnce(16, nullptr, nullptr, nullptr);
                                 continue;
                             }
-                        } else if ((controller_.has_active_animation() || controller_.is_dirty()) &&
+                        } else if ((controller_.has_pending_input() ||
+                                    controller_.has_active_animation() ||
+                                    controller_.is_dirty()) &&
                                    !render_paused_.load(std::memory_order_acquire) &&
                                    surface_attached_.load(std::memory_order_acquire)) {
                             schedule_vsync_if_needed();
@@ -676,6 +721,9 @@ private:
                     }
                 }
             } else {
+                if (controller_.has_pending_input()) {
+                    (void)controller_.drain_pending_inputs();
+                }
                 vsync_pending_.store(false, std::memory_order_release);
                 vsync_fired_.store(false, std::memory_order_release);
                 vsync_post_time_ns_.store(0, std::memory_order_release);
@@ -685,7 +733,7 @@ private:
                 }
             }
 
-            // Event-driven sleep until next touch, data upload, surface event, or shutdown.
+            // Event-driven sleep until next touch (via eventfd), data upload, surface event, or shutdown.
             ALooper_pollOnce(250, nullptr, nullptr, nullptr);
         }
 
@@ -706,6 +754,9 @@ private:
             active_window_ = nullptr;
         }
         adpf_.shutdown();
+        if (looper != nullptr && wake_fd_ >= 0) {
+            ALooper_removeFd(looper, wake_fd_);
+        }
         render_looper_.store(nullptr, std::memory_order_release);
         ack_cv_.notify_all();
     }
@@ -737,6 +788,7 @@ private:
     std::atomic<bool> vsync_fired_{ false };
     std::atomic<std::int64_t> vsync_post_time_ns_{ 0 };
     std::atomic<std::int32_t> pending_mode_switch_{ -1 };
+    int wake_fd_ = -1;
     std::thread render_thread_;
 
     std::string cache_dir_;
@@ -761,11 +813,17 @@ private:
 
 std::mutex g_engine_mu;
 std::unique_ptr<RendererEngine> g_engine;
+std::atomic<RendererEngine*> g_engine_raw{ nullptr };
 
 RendererEngine& get_engine() {
+    RendererEngine* raw = g_engine_raw.load(std::memory_order_acquire);
+    if (raw != nullptr) {
+        return *raw;
+    }
     std::lock_guard<std::mutex> lock(g_engine_mu);
     if (!g_engine) {
         g_engine = std::make_unique<RendererEngine>();
+        g_engine_raw.store(g_engine.get(), std::memory_order_release);
     }
     return *g_engine;
 }
@@ -931,7 +989,13 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSetInputLo
     JNIEnv* /*env*/, jobject /*thiz*/, jboolean locked
 ) {
     try {
-        get_engine().controller().set_input_locked(locked == JNI_TRUE);
+        RendererEngine* eng = g_engine_raw.load(std::memory_order_acquire);
+        if (eng == nullptr) return;
+        const bool is_locked = (locked == JNI_TRUE);
+        eng->controller().set_input_locked(is_locked);
+        if (is_locked) {
+            eng->wake_fast();
+        }
     } catch (...) {
     }
 }
@@ -941,9 +1005,10 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeOnScroll(
     JNIEnv* /*env*/, jobject /*thiz*/, jfloat dx_px, jfloat dy_px
 ) {
     try {
-        auto& eng = get_engine();
-        if (eng.controller().on_scroll(static_cast<float>(dx_px), static_cast<float>(dy_px))) {
-            eng.request_render();
+        RendererEngine* eng = g_engine_raw.load(std::memory_order_acquire);
+        if (eng == nullptr) return;
+        if (eng->controller().enqueue_scroll(static_cast<float>(dx_px), static_cast<float>(dy_px))) {
+            eng->wake_fast();
         }
     } catch (...) {
     }
@@ -954,9 +1019,10 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeOnPan(
     JNIEnv* /*env*/, jobject /*thiz*/, jfloat dx_px, jfloat dy_px
 ) {
     try {
-        auto& eng = get_engine();
-        if (eng.controller().on_pan(static_cast<float>(dx_px), static_cast<float>(dy_px))) {
-            eng.request_render();
+        RendererEngine* eng = g_engine_raw.load(std::memory_order_acquire);
+        if (eng == nullptr) return;
+        if (eng->controller().enqueue_pan(static_cast<float>(dx_px), static_cast<float>(dy_px))) {
+            eng->wake_fast();
         }
     } catch (...) {
     }
@@ -967,9 +1033,10 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeOnPinchZoo
     JNIEnv* /*env*/, jobject /*thiz*/, jfloat focal_x_px, jfloat scale_factor
 ) {
     try {
-        auto& eng = get_engine();
-        if (eng.controller().on_pinch_zoom(static_cast<float>(focal_x_px), static_cast<float>(scale_factor))) {
-            eng.request_render();
+        RendererEngine* eng = g_engine_raw.load(std::memory_order_acquire);
+        if (eng == nullptr) return;
+        if (eng->controller().enqueue_pinch_zoom(static_cast<float>(focal_x_px), static_cast<float>(scale_factor))) {
+            eng->wake_fast();
         }
     } catch (...) {
     }
@@ -980,9 +1047,10 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeOnFling(
     JNIEnv* /*env*/, jobject /*thiz*/, jfloat velocity_x, jfloat velocity_y
 ) {
     try {
-        auto& eng = get_engine();
-        if (eng.controller().on_fling(static_cast<float>(velocity_x), static_cast<float>(velocity_y))) {
-            eng.request_render();
+        RendererEngine* eng = g_engine_raw.load(std::memory_order_acquire);
+        if (eng == nullptr) return;
+        if (eng->controller().enqueue_fling(static_cast<float>(velocity_x), static_cast<float>(velocity_y))) {
+            eng->wake_fast();
         }
     } catch (...) {
     }
@@ -1111,10 +1179,13 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeGetViewRan
 ) {
     try {
         if (env == nullptr) return nullptr;
-        auto& eng = get_engine();
+        RendererEngine* eng = g_engine_raw.load(std::memory_order_acquire);
+        const auto w = (eng != nullptr)
+            ? eng->controller().get_viewport_window_fast()
+            : ptbf::timeline::ViewportWindow{};
         jlong out[2] = {
-            static_cast<jlong>(eng.controller().view_start_ns()),
-            static_cast<jlong>(eng.controller().view_end_ns()),
+            static_cast<jlong>(w.view_start_ns),
+            static_cast<jlong>(w.view_end_ns),
         };
         jlongArray arr = env->NewLongArray(2);
         if (arr != nullptr) {
@@ -1134,7 +1205,10 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeGetViewpor
         if (env == nullptr || out_bounds == nullptr) return;
         const jsize len = env->GetArrayLength(out_bounds);
         if (len < 6) return;
-        const auto w = get_engine().controller().get_viewport_window();
+        RendererEngine* eng = g_engine_raw.load(std::memory_order_acquire);
+        const auto w = (eng != nullptr)
+            ? eng->controller().get_viewport_window_fast()
+            : ptbf::timeline::ViewportWindow{};
         jlong buf[6] = {
             static_cast<jlong>(w.view_start_ns),
             static_cast<jlong>(w.view_end_ns),
@@ -1153,11 +1227,11 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeNeedsViewp
     JNIEnv* /*env*/, jobject /*thiz*/
 ) {
     try {
-        std::lock_guard<std::mutex> lock(g_engine_mu);
-        if (!g_engine) {
+        RendererEngine* eng = g_engine_raw.load(std::memory_order_acquire);
+        if (eng == nullptr) {
             return JNI_FALSE;
         }
-        return g_engine->controller().needs_viewport_refresh() ? JNI_TRUE : JNI_FALSE;
+        return eng->controller().needs_viewport_refresh_fast() ? JNI_TRUE : JNI_FALSE;
     } catch (...) {
         return JNI_FALSE;
     }
@@ -1215,6 +1289,7 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeDestroy(
         std::unique_ptr<RendererEngine> local;
         {
             std::lock_guard<std::mutex> lock(g_engine_mu);
+            g_engine_raw.store(nullptr, std::memory_order_release);
             local = std::move(g_engine);
         }
         if (local) {

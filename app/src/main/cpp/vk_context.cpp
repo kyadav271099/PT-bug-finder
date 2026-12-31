@@ -379,12 +379,14 @@ bool VkContext::attach_surface(ANativeWindow* window) {
         surface_attached_.store(true, std::memory_order_release);
         __android_log_print(
             ANDROID_LOG_INFO, kTag,
-            "Swapchain attached %ux%u format=%d preTransform=0x%x imgs=%zu in %.2f ms",
+            "Swapchain attached %ux%u format=%d preTransform=0x%x minImgs=%u reqImgs=%u actualImgs=%u in %.2f ms",
             swapchain_extent_.width,
             swapchain_extent_.height,
             static_cast<int>(swapchain_format_),
             static_cast<unsigned>(current_transform_),
-            swapchain_images_.size(),
+            last_min_images_,
+            last_req_images_,
+            last_actual_images_,
             elapsed_ms(t0)
         );
     }
@@ -438,12 +440,14 @@ bool VkContext::recreate_swapchain(std::uint32_t hint_width, std::uint32_t hint_
     if (ok) {
         __android_log_print(
             ANDROID_LOG_INFO, kTag,
-            "Swapchain recreated %ux%u format=%d preTransform=0x%x imgs=%zu in %.2f ms",
+            "Swapchain recreated %ux%u format=%d preTransform=0x%x minImgs=%u reqImgs=%u actualImgs=%u in %.2f ms",
             swapchain_extent_.width,
             swapchain_extent_.height,
             static_cast<int>(swapchain_format_),
             static_cast<unsigned>(current_transform_),
-            swapchain_images_.size(),
+            last_min_images_,
+            last_req_images_,
+            last_actual_images_,
             elapsed_ms(t0)
         );
     }
@@ -495,10 +499,12 @@ bool VkContext::create_swapchain_internal(
         return false;
     }
 
-    // Prefer 3 swapchain images (never over-allocating 4+ when 3 suffices) to avoid SurfaceFlinger BufferStuffing.
-    std::uint32_t img_count = std::max(caps.minImageCount, 3u);
+    // Prefer 3 swapchain images (never minImageCount + 1 when minImageCount >= 3) to avoid
+    // SurfaceFlinger BufferStuffing and backpressure stalls.
+    const std::uint32_t min_images = caps.minImageCount;
+    std::uint32_t req_images = (min_images >= 3u) ? min_images : 3u;
     if (caps.maxImageCount > 0u) {
-        img_count = std::min(caps.maxImageCount, img_count);
+        req_images = std::min(caps.maxImageCount, req_images);
     }
 
     VkCompositeAlphaFlagBitsKHR comp_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -511,7 +517,7 @@ bool VkContext::create_swapchain_internal(
     VkSwapchainCreateInfoKHR ci{};
     ci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     ci.surface = surface_;
-    ci.minImageCount = img_count;
+    ci.minImageCount = req_images;
     ci.imageFormat = swapchain_format_;
     ci.imageColorSpace = swapchain_color_space_;
     ci.imageExtent = swapchain_extent_;
@@ -538,6 +544,9 @@ bool VkContext::create_swapchain_internal(
     vk_.vkGetSwapchainImagesKHR(device_, swapchain_, &actual_imgs, nullptr);
     swapchain_images_.resize(actual_imgs);
     vk_.vkGetSwapchainImagesKHR(device_, swapchain_, &actual_imgs, swapchain_images_.data());
+    last_min_images_ = min_images;
+    last_req_images_ = req_images;
+    last_actual_images_ = actual_imgs;
 
     swapchain_image_views_.resize(actual_imgs, VK_NULL_HANDLE);
     for (std::uint32_t i = 0; i < actual_imgs; ++i) {

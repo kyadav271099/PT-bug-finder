@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstring>
 #include <pthread.h>
+#include <sys/prctl.h>
 
 namespace ptbf::vk {
 
@@ -74,6 +75,7 @@ bool VkRenderer::init() {
 }
 
 void VkRenderer::name_current_render_thread() noexcept {
+    (void)::prctl(PR_SET_NAME, "ptbf-vk-render", 0, 0, 0);
     (void)::pthread_setname_np(::pthread_self(), "ptbf-vk-render");
 }
 

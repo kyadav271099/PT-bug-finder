@@ -23,6 +23,14 @@ constexpr float kGutterMaxPx = 260.0f;
 constexpr float kGutterFraction = 0.24f;
 constexpr std::uint32_t kHeaderFlagFlamegraphOnly = 1u;
 
+constexpr double kPxFixedScale = 1024.0;
+constexpr double kLogZoomFixedScale = 1'048'576.0;
+
+inline std::int64_t to_fixed_i64(double value, double scale) noexcept {
+    const double clamped = std::clamp(value * scale, -1.0e15, 1.0e15);
+    return static_cast<std::int64_t>(std::llround(clamped));
+}
+
 inline std::uint32_t accent_color_abgr(std::uint8_t accent_code) noexcept {
     switch (accent_code) {
         case 1: return proto::argb_to_abgr(0xFF3B82F6u); // Blue: CPU Sched
@@ -232,7 +240,8 @@ void TimelineController::set_viewport_size(float width_px, float height_px, floa
     jank_strip_h_ = kJankStripHeightDp * density_;
     sched_strip_h_ = compute_sched_strip_height_locked();
     clamp_vertical_scroll_locked();
-    dirty_ = true;
+    publish_window_snapshot_locked();
+    dirty_.store(true, std::memory_order_release);
 }
 
 void TimelineController::set_view_mode(std::int32_t mode) noexcept {
@@ -244,7 +253,8 @@ void TimelineController::set_view_mode(std::int32_t mode) noexcept {
         vel_x_px_s_ = 0.0f;
         vel_y_px_s_ = 0.0f;
         clamp_vertical_scroll_locked();
-        dirty_ = true;
+        publish_window_snapshot_locked();
+        dirty_.store(true, std::memory_order_release);
     }
 }
 
@@ -256,7 +266,7 @@ void TimelineController::set_selected_item(std::int32_t item_type, std::int64_t 
         if (item_type == proto::kHitNone) {
             selected_ts_ns_ = -1;
         }
-        dirty_ = true;
+        dirty_.store(true, std::memory_order_release);
     }
 }
 
@@ -267,13 +277,13 @@ void TimelineController::set_selected_item_at(
     selected_type_ = item_type;
     selected_id_ = item_id;
     selected_ts_ns_ = (item_type == proto::kHitNone) ? -1 : ts_ns;
-    dirty_ = true;
+    dirty_.store(true, std::memory_order_release);
 }
 
 void TimelineController::set_search_highlight_slice_id(std::int64_t slice_id) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     search_slice_id_ = slice_id;
-    dirty_ = true;
+    dirty_.store(true, std::memory_order_release);
 }
 
 void TimelineController::set_track_gutter_visible(bool visible) noexcept {
@@ -281,7 +291,8 @@ void TimelineController::set_track_gutter_visible(bool visible) noexcept {
     if (track_gutter_visible_ == visible) return;
     track_gutter_visible_ = visible;
     update_gutter_width_locked();
-    dirty_ = true;
+    publish_window_snapshot_locked();
+    dirty_.store(true, std::memory_order_release);
 }
 
 bool TimelineController::is_track_gutter_visible() const noexcept {
@@ -292,11 +303,15 @@ bool TimelineController::is_track_gutter_visible() const noexcept {
 void TimelineController::set_input_locked(bool locked) noexcept {
     input_locked_.store(locked, std::memory_order_release);
     if (locked) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        flinging_ = false;
-        vel_x_px_s_ = 0.0f;
-        vel_y_px_s_ = 0.0f;
-        area_dragging_ = false;
+        // Strictly lock-free: cancel active fling/drag on the next render tick without blocking main.
+        pending_scroll_dx_fp_.store(0, std::memory_order_relaxed);
+        pending_scroll_dy_fp_.store(0, std::memory_order_relaxed);
+        pending_zoom_log_fp_.store(0, std::memory_order_relaxed);
+        pending_has_zoom_.store(false, std::memory_order_release);
+        pending_has_fling_.store(false, std::memory_order_release);
+        pending_cancel_input_.store(true, std::memory_order_release);
+        needs_refresh_cached_.store(false, std::memory_order_release);
+        input_dirty_.store(true, std::memory_order_release);
     }
 }
 
@@ -329,6 +344,7 @@ bool TimelineController::upload_viewport_buffer_checked(
         total_content_h_ = 0.0f;
         total_track_count_ = 0u;
         flame_content_h_ = 0.0f;
+        publish_window_snapshot_locked();
         return false;
     }
 
@@ -337,7 +353,8 @@ bool TimelineController::upload_viewport_buffer_checked(
     if (flame_only) {
         rebuild_layout_locked();
         clamp_vertical_scroll_locked();
-        dirty_ = true;
+        publish_window_snapshot_locked();
+        dirty_.store(true, std::memory_order_release);
         return true;
     }
 
@@ -365,7 +382,8 @@ bool TimelineController::upload_viewport_buffer_checked(
     uploaded_ref_span_ns_ = std::max<std::int64_t>(kMinZoomSpanNs, view_end_ns_ - view_start_ns_);
     uploaded_scroll_y_ = scroll_y_;
     has_cached_window_ = true;
-    dirty_ = true;
+    publish_window_snapshot_locked();
+    dirty_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -508,7 +526,9 @@ void TimelineController::rebuild_layout_locked() {
     const float header_total_h =
         (std::isfinite(view_.header.total_content_height_px) && view_.header.total_content_height_px > 0.0f)
             ? view_.header.total_content_height_px : 0.0f;
-    total_content_h_ = std::max({ y, header_total_h, static_cast<float>(total_track_count_) * (min_h + gap) });
+    // Match Rust viewport_bridge.rs content height 1:1 when provided so scrollY can never
+    // overshoot past totalTracks into an empty page (tracks=0).
+    total_content_h_ = (header_total_h > 0.0f) ? header_total_h : std::max(0.0f, y);
 }
 
 void TimelineController::clamp_horizontal_view_locked() noexcept {
@@ -525,10 +545,12 @@ void TimelineController::clamp_horizontal_view_locked() noexcept {
 
 float TimelineController::max_vertical_scroll_locked() const noexcept {
     const bool flame_mode = is_flamegraph_active_locked();
-    const float content_viewport_h = flame_mode
-        ? std::max(1.0f, viewport_h_ - ruler_h_)
-        : std::max(1.0f, viewport_h_ - ruler_h_ - jank_strip_h_ - sched_strip_h_);
-    return std::max(0.0f, (flame_mode ? flame_content_h_ : total_content_h_) - content_viewport_h);
+    if (!flame_mode && total_track_count_ == 0u) {
+        return 0.0f;
+    }
+    const float canvas_height_px = std::max(1.0f, viewport_h_ - ruler_h_);
+    const float content_h = flame_mode ? flame_content_h_ : total_content_h_;
+    return std::max(0.0f, content_h - canvas_height_px);
 }
 
 void TimelineController::clamp_vertical_scroll_locked() noexcept {
@@ -539,6 +561,27 @@ void TimelineController::clamp_vertical_scroll_locked() noexcept {
 void TimelineController::clamp_view_locked() noexcept {
     clamp_horizontal_view_locked();
     clamp_vertical_scroll_locked();
+}
+
+void TimelineController::publish_window_snapshot_locked() noexcept {
+    const std::uint64_t seq = window_seq_.load(std::memory_order_relaxed);
+    window_seq_.store(seq + 1u, std::memory_order_release);
+    std::uint32_t scroll_bits = 0u;
+    std::memcpy(&scroll_bits, &scroll_y_, sizeof(scroll_bits));
+    const bool need_ref = !input_locked_.load(std::memory_order_acquire) && needs_viewport_refresh_locked();
+    snap_view_start_ns_.store(view_start_ns_, std::memory_order_relaxed);
+    snap_view_end_ns_.store(view_end_ns_, std::memory_order_relaxed);
+    snap_scroll_y_bits_.store(scroll_bits, std::memory_order_relaxed);
+    if (area_active_) {
+        snap_area_start_ns_.store(x_to_time_locked(std::min(area_x0_, area_x1_)), std::memory_order_relaxed);
+        snap_area_end_ns_.store(x_to_time_locked(std::max(area_x0_, area_x1_)), std::memory_order_relaxed);
+    } else {
+        snap_area_start_ns_.store(0, std::memory_order_relaxed);
+        snap_area_end_ns_.store(0, std::memory_order_relaxed);
+    }
+    snap_needs_refresh_.store(need_ref, std::memory_order_relaxed);
+    needs_refresh_cached_.store(need_ref, std::memory_order_release);
+    window_seq_.store(seq + 2u, std::memory_order_release);
 }
 
 float TimelineController::time_to_x_locked(std::int64_t ts_ns) const noexcept {
@@ -575,7 +618,8 @@ bool TimelineController::on_scroll(float dx_px, float dy_px) noexcept {
     }
     scroll_y_ += dy_px;
     clamp_vertical_scroll_locked();
-    dirty_ = true;
+    publish_window_snapshot_locked();
+    dirty_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -603,7 +647,8 @@ bool TimelineController::on_pinch_zoom(float focal_x_px, float scale_factor) noe
     view_start_ns_ = focal_ts - static_cast<std::int64_t>(norm * static_cast<double>(new_span));
     view_end_ns_ = view_start_ns_ + new_span;
     clamp_horizontal_view_locked();
-    dirty_ = true;
+    publish_window_snapshot_locked();
+    dirty_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -623,7 +668,8 @@ bool TimelineController::zoom_by_factor(float factor) noexcept {
     view_start_ns_ = center_ts - (new_span / 2);
     view_end_ns_ = view_start_ns_ + new_span;
     clamp_horizontal_view_locked();
-    dirty_ = true;
+    publish_window_snapshot_locked();
+    dirty_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -639,7 +685,8 @@ void TimelineController::reset_viewport() noexcept {
     }
     scroll_y_ = 0.0f;
     clamp_view_locked();
-    dirty_ = true;
+    publish_window_snapshot_locked();
+    dirty_.store(true, std::memory_order_release);
 }
 
 void TimelineController::focus_bug(std::int64_t ts_ns, std::int64_t dur_ns, std::int64_t track_id) noexcept {
@@ -691,7 +738,8 @@ void TimelineController::focus_bug(std::int64_t ts_ns, std::int64_t dur_ns, std:
             }
         }
     }
-    dirty_ = true;
+    publish_window_snapshot_locked();
+    dirty_.store(true, std::memory_order_release);
 }
 
 bool TimelineController::on_fling(float velocity_x_px_s, float velocity_y_px_s) noexcept {
@@ -701,11 +749,169 @@ bool TimelineController::on_fling(float velocity_x_px_s, float velocity_y_px_s) 
     }
     std::lock_guard<std::mutex> lock(mutex_);
     focusing_ = false;
+    clamp_vertical_scroll_locked();
+    const float max_scroll = max_vertical_scroll_locked();
     vel_x_px_s_ = is_flamegraph_active_locked() ? 0.0f : std::clamp(velocity_x_px_s, -12000.0f, 12000.0f);
     vel_y_px_s_ = std::clamp(velocity_y_px_s, -12000.0f, 12000.0f);
+    if ((vel_y_px_s_ > 0.0f && scroll_y_ <= 0.0f) || (vel_y_px_s_ < 0.0f && scroll_y_ >= max_scroll)) {
+        vel_y_px_s_ = 0.0f;
+    }
     flinging_ = (std::fabs(vel_x_px_s_) > 40.0f || std::fabs(vel_y_px_s_) > 40.0f);
-    if (flinging_) dirty_ = true;
+    if (flinging_) dirty_.store(true, std::memory_order_release);
     return flinging_;
+}
+
+bool TimelineController::enqueue_scroll(float dx_px, float dy_px) noexcept {
+    if (input_locked_.load(std::memory_order_acquire) || !std::isfinite(dx_px) || !std::isfinite(dy_px)) {
+        return false;
+    }
+    // Wait-free fixed-point accumulation: ZERO mutex locks on Android's main thread.
+    pending_scroll_dx_fp_.fetch_add(to_fixed_i64(static_cast<double>(dx_px), kPxFixedScale), std::memory_order_relaxed);
+    pending_scroll_dy_fp_.fetch_add(to_fixed_i64(static_cast<double>(dy_px), kPxFixedScale), std::memory_order_relaxed);
+    pending_has_fling_.store(false, std::memory_order_relaxed);
+    input_dirty_.store(true, std::memory_order_release);
+    return true;
+}
+
+bool TimelineController::enqueue_pan(float dx_px, float dy_px) noexcept {
+    return enqueue_scroll(-dx_px, -dy_px);
+}
+
+bool TimelineController::enqueue_pinch_zoom(float focal_x_px, float scale_factor) noexcept {
+    if (input_locked_.load(std::memory_order_acquire) ||
+        scale_factor <= 0.01f ||
+        !std::isfinite(scale_factor) ||
+        !std::isfinite(focal_x_px)) {
+        return false;
+    }
+    const double log_scale = std::log(std::clamp(static_cast<double>(scale_factor), 0.05, 20.0));
+    pending_zoom_log_fp_.fetch_add(to_fixed_i64(log_scale, kLogZoomFixedScale), std::memory_order_relaxed);
+    pending_zoom_focus_x_fp_.store(to_fixed_i64(static_cast<double>(focal_x_px), kPxFixedScale), std::memory_order_relaxed);
+    pending_has_zoom_.store(true, std::memory_order_release);
+    pending_has_fling_.store(false, std::memory_order_relaxed);
+    input_dirty_.store(true, std::memory_order_release);
+    return true;
+}
+
+bool TimelineController::enqueue_fling(float velocity_x_px_s, float velocity_y_px_s) noexcept {
+    if (input_locked_.load(std::memory_order_acquire) ||
+        !std::isfinite(velocity_x_px_s) ||
+        !std::isfinite(velocity_y_px_s)) {
+        return false;
+    }
+    const double vx = std::clamp(static_cast<double>(velocity_x_px_s), -12000.0, 12000.0);
+    const double vy = std::clamp(static_cast<double>(velocity_y_px_s), -12000.0, 12000.0);
+    pending_fling_vx_fp_.store(to_fixed_i64(vx, kPxFixedScale), std::memory_order_relaxed);
+    pending_fling_vy_fp_.store(to_fixed_i64(vy, kPxFixedScale), std::memory_order_relaxed);
+    pending_has_fling_.store(true, std::memory_order_release);
+    input_dirty_.store(true, std::memory_order_release);
+    return true;
+}
+
+bool TimelineController::has_pending_input() const noexcept {
+    return input_dirty_.load(std::memory_order_acquire);
+}
+
+bool TimelineController::drain_pending_inputs() noexcept {
+    if (!input_dirty_.exchange(false, std::memory_order_acq_rel)) {
+        return false;
+    }
+    const bool cancel_req = pending_cancel_input_.exchange(false, std::memory_order_acq_rel);
+    const std::int64_t dx_fp = pending_scroll_dx_fp_.exchange(0, std::memory_order_relaxed);
+    const std::int64_t dy_fp = pending_scroll_dy_fp_.exchange(0, std::memory_order_relaxed);
+    const bool has_zoom = pending_has_zoom_.exchange(false, std::memory_order_acq_rel);
+    const std::int64_t zoom_log_fp = has_zoom ? pending_zoom_log_fp_.exchange(0, std::memory_order_relaxed) : 0;
+    const std::int64_t zoom_fx_fp = has_zoom ? pending_zoom_focus_x_fp_.load(std::memory_order_relaxed) : 0;
+    const bool has_fling = pending_has_fling_.exchange(false, std::memory_order_acq_rel);
+    const std::int64_t fling_vx_fp = has_fling ? pending_fling_vx_fp_.load(std::memory_order_relaxed) : 0;
+    const std::int64_t fling_vy_fp = has_fling ? pending_fling_vy_fp_.load(std::memory_order_relaxed) : 0;
+    const bool locked = input_locked_.load(std::memory_order_acquire);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool mutated = false;
+
+    if (cancel_req || locked) {
+        flinging_ = false;
+        vel_x_px_s_ = 0.0f;
+        vel_y_px_s_ = 0.0f;
+        area_dragging_ = false;
+        publish_window_snapshot_locked();
+        if (locked) {
+            return false;
+        }
+    }
+
+    const bool flame_mode = is_flamegraph_active_locked();
+    if (dx_fp != 0 || dy_fp != 0) {
+        const float dx_px = static_cast<float>(static_cast<double>(dx_fp) / kPxFixedScale);
+        const float dy_px = static_cast<float>(static_cast<double>(dy_fp) / kPxFixedScale);
+        flinging_ = false;
+        focusing_ = false;
+        if (!flame_mode && dx_px != 0.0f) {
+            const float chart_w = std::max(1.0f, viewport_w_ - header_w_);
+            const std::int64_t trace_span = has_timeline_bounds_
+                ? std::max<std::int64_t>(kMinZoomSpanNs, trace_end_ns_ - trace_start_ns_)
+                : std::max<std::int64_t>(kMinZoomSpanNs, view_end_ns_ - view_start_ns_);
+            const std::int64_t span = std::clamp(view_end_ns_ - view_start_ns_, kMinZoomSpanNs, trace_span);
+            const auto dt_ns = static_cast<std::int64_t>(
+                (static_cast<double>(dx_px) / static_cast<double>(chart_w)) * static_cast<double>(span)
+            );
+            const std::int64_t max_start = std::max(trace_start_ns_, trace_end_ns_ - span);
+            view_start_ns_ = std::clamp(view_start_ns_ + dt_ns, trace_start_ns_, max_start);
+            view_end_ns_ = view_start_ns_ + span;
+        }
+        if (dy_px != 0.0f) {
+            scroll_y_ += dy_px;
+            clamp_vertical_scroll_locked();
+        }
+        mutated = true;
+    }
+
+    if (has_zoom && zoom_log_fp != 0 && !flame_mode) {
+        const double log_scale = static_cast<double>(zoom_log_fp) / kLogZoomFixedScale;
+        const double scale_factor = std::exp(std::clamp(log_scale, -4.0, 4.0));
+        const float focal_x_px = static_cast<float>(static_cast<double>(zoom_fx_fp) / kPxFixedScale);
+        if (std::isfinite(scale_factor) && scale_factor > 0.01) {
+            flinging_ = false;
+            focusing_ = false;
+            const std::int64_t focal_ts = x_to_time_locked(focal_x_px);
+            const float chart_w = std::max(1.0f, viewport_w_ - header_w_);
+            const double norm = std::clamp(
+                static_cast<double>(focal_x_px - header_w_) / static_cast<double>(chart_w), 0.0, 1.0
+            );
+            const std::int64_t cur_span = std::max<std::int64_t>(kMinZoomSpanNs, view_end_ns_ - view_start_ns_);
+            const std::int64_t trace_span = std::max<std::int64_t>(kMinZoomSpanNs, trace_end_ns_ - trace_start_ns_);
+            const auto new_span = std::clamp(
+                static_cast<std::int64_t>(static_cast<double>(cur_span) / scale_factor),
+                kMinZoomSpanNs, trace_span
+            );
+            view_start_ns_ = focal_ts - static_cast<std::int64_t>(norm * static_cast<double>(new_span));
+            view_end_ns_ = view_start_ns_ + new_span;
+            clamp_horizontal_view_locked();
+            mutated = true;
+        }
+    }
+
+    if (has_fling) {
+        focusing_ = false;
+        clamp_vertical_scroll_locked();
+        const float max_scroll = max_vertical_scroll_locked();
+        const float vx = static_cast<float>(static_cast<double>(fling_vx_fp) / kPxFixedScale);
+        const float vy = static_cast<float>(static_cast<double>(fling_vy_fp) / kPxFixedScale);
+        vel_x_px_s_ = flame_mode ? 0.0f : std::clamp(vx, -12000.0f, 12000.0f);
+        vel_y_px_s_ = std::clamp(vy, -12000.0f, 12000.0f);
+        if ((vel_y_px_s_ > 0.0f && scroll_y_ <= 0.0f) || (vel_y_px_s_ < 0.0f && scroll_y_ >= max_scroll)) {
+            vel_y_px_s_ = 0.0f;
+        }
+        flinging_ = (std::fabs(vel_x_px_s_) > 40.0f || std::fabs(vel_y_px_s_) > 40.0f);
+        if (flinging_) mutated = true;
+    }
+
+    if (mutated) {
+        publish_window_snapshot_locked();
+        dirty_.store(true, std::memory_order_release);
+    }
+    return mutated;
 }
 
 bool TimelineController::step_physics(float dt_sec) noexcept {
@@ -713,6 +919,7 @@ bool TimelineController::step_physics(float dt_sec) noexcept {
     const bool locked = input_locked_.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lock(mutex_);
     bool animating = false;
+    bool camera_changed = false;
 
     if (focusing_) {
         focus_progress_ = std::min(1.0f, focus_progress_ + dt * 4.5f);
@@ -722,7 +929,8 @@ bool TimelineController::step_physics(float dt_sec) noexcept {
         view_end_ns_ = focus_from_end_ + static_cast<std::int64_t>(static_cast<double>(focus_to_end_ - focus_from_end_) * t);
         scroll_y_ = focus_from_y_ + (focus_to_y_ - focus_from_y_) * t;
         clamp_view_locked();
-        dirty_ = true;
+        camera_changed = true;
+        dirty_.store(true, std::memory_order_release);
         if (focus_progress_ >= 1.0f) focusing_ = false; else animating = true;
     }
 
@@ -730,6 +938,9 @@ bool TimelineController::step_physics(float dt_sec) noexcept {
         flinging_ = false;
         vel_x_px_s_ = 0.0f;
         vel_y_px_s_ = 0.0f;
+        if (camera_changed) {
+            publish_window_snapshot_locked();
+        }
         return animating;
     }
 
@@ -753,17 +964,22 @@ bool TimelineController::step_physics(float dt_sec) noexcept {
         } else {
             vel_x_px_s_ = 0.0f;
         }
-        const float prev_scroll_y = scroll_y_;
         const float max_scroll = max_vertical_scroll_locked();
-        scroll_y_ = std::clamp(scroll_y_ - vel_y_px_s_ * dt, 0.0f, max_scroll);
-        if (std::fabs(scroll_y_ - prev_scroll_y) < 0.001f &&
-            ((vel_y_px_s_ > 0.0f && scroll_y_ <= 0.0f) || (vel_y_px_s_ < 0.0f && scroll_y_ >= max_scroll))) {
+        const float next_scroll = scroll_y_ - vel_y_px_s_ * dt;
+        if (next_scroll <= 0.0f) {
+            scroll_y_ = 0.0f;
             vel_y_px_s_ = 0.0f;
+        } else if (next_scroll >= max_scroll) {
+            scroll_y_ = max_scroll;
+            vel_y_px_s_ = 0.0f;
+        } else {
+            scroll_y_ = next_scroll;
         }
         const float decay = std::exp(-5.5f * dt);
         vel_x_px_s_ *= decay;
         vel_y_px_s_ *= decay;
-        dirty_ = true;
+        camera_changed = true;
+        dirty_.store(true, std::memory_order_release);
         if (std::fabs(vel_x_px_s_) < 18.0f && std::fabs(vel_y_px_s_) < 18.0f) {
             flinging_ = false;
             vel_x_px_s_ = 0.0f;
@@ -771,6 +987,9 @@ bool TimelineController::step_physics(float dt_sec) noexcept {
         } else {
             animating = true;
         }
+    }
+    if (camera_changed) {
+        publish_window_snapshot_locked();
     }
     return animating;
 }
@@ -784,7 +1003,8 @@ void TimelineController::start_area_select(float x_px, float y_px) noexcept {
     area_dragging_ = true;
     area_x0_ = cx; area_x1_ = cx;
     area_y0_ = y_px; area_y1_ = y_px;
-    dirty_ = true;
+    publish_window_snapshot_locked();
+    dirty_.store(true, std::memory_order_release);
 }
 
 void TimelineController::update_area_select(float x_px, float y_px) noexcept {
@@ -793,21 +1013,24 @@ void TimelineController::update_area_select(float x_px, float y_px) noexcept {
     if (!area_dragging_) return;
     area_x1_ = std::clamp(x_px, header_w_, viewport_w_);
     area_y1_ = y_px;
-    dirty_ = true;
+    publish_window_snapshot_locked();
+    dirty_.store(true, std::memory_order_release);
 }
 
 void TimelineController::finish_area_select() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     area_dragging_ = false;
     if (std::fabs(area_x1_ - area_x0_) < 6.0f) area_active_ = false;
-    dirty_ = true;
+    publish_window_snapshot_locked();
+    dirty_.store(true, std::memory_order_release);
 }
 
 void TimelineController::clear_area_select() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     area_active_ = false;
     area_dragging_ = false;
-    dirty_ = true;
+    publish_window_snapshot_locked();
+    dirty_.store(true, std::memory_order_release);
 }
 
 void TimelineController::focus_range(std::int64_t ts_start_ns, std::int64_t ts_end_ns, std::int64_t track_id) noexcept {
@@ -848,7 +1071,8 @@ void TimelineController::focus_range(std::int64_t ts_start_ns, std::int64_t ts_e
             }
         }
     }
-    dirty_ = true;
+    publish_window_snapshot_locked();
+    dirty_.store(true, std::memory_order_release);
 }
 
 HitResult TimelineController::hit_test(float x_px, float y_px) const {
@@ -1668,14 +1892,19 @@ bool TimelineController::needs_viewport_refresh_locked() const noexcept {
     const double ratio = static_cast<double>(cur_span) / static_cast<double>(std::max<std::int64_t>(kMinZoomSpanNs, uploaded_ref_span_ns_));
     const bool covers_full_trace = (uploaded_start_ns_ <= trace_start_ns_) && (uploaded_end_ns_ >= trace_end_ns_);
     if (ratio < 0.77 || (ratio > 1.30 && !covers_full_trace)) return true;
-    const float content_h = std::max(1.0f, viewport_h_ - ruler_h_ - jank_strip_h_ - sched_strip_h_);
-    return total_content_h_ > content_h && std::fabs(scroll_y_ - uploaded_scroll_y_) > 0.35f * viewport_h_;
+    const float canvas_h = std::max(1.0f, viewport_h_ - ruler_h_);
+    return total_content_h_ > canvas_h && std::fabs(scroll_y_ - uploaded_scroll_y_) > 0.35f * viewport_h_;
 }
 
 bool TimelineController::needs_viewport_refresh() const noexcept {
     if (input_locked_.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     return needs_viewport_refresh_locked();
+}
+
+bool TimelineController::needs_viewport_refresh_fast() const noexcept {
+    if (input_locked_.load(std::memory_order_acquire)) return false;
+    return needs_refresh_cached_.load(std::memory_order_acquire);
 }
 
 ViewportWindow TimelineController::get_viewport_window() const noexcept {
@@ -1692,6 +1921,42 @@ ViewportWindow TimelineController::get_viewport_window() const noexcept {
     return w;
 }
 
+ViewportWindow TimelineController::get_viewport_window_fast() const noexcept {
+    ViewportWindow w{};
+    const bool locked = input_locked_.load(std::memory_order_acquire);
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const std::uint64_t seq0 = window_seq_.load(std::memory_order_acquire);
+        if ((seq0 & 1u) != 0u) {
+            continue;
+        }
+        const std::int64_t vs = snap_view_start_ns_.load(std::memory_order_relaxed);
+        const std::int64_t ve = snap_view_end_ns_.load(std::memory_order_relaxed);
+        const std::uint32_t sb = snap_scroll_y_bits_.load(std::memory_order_relaxed);
+        const std::int64_t as = snap_area_start_ns_.load(std::memory_order_relaxed);
+        const std::int64_t ae = snap_area_end_ns_.load(std::memory_order_relaxed);
+        const bool nr = snap_needs_refresh_.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const std::uint64_t seq1 = window_seq_.load(std::memory_order_relaxed);
+        if (seq0 == seq1) {
+            w.view_start_ns = vs;
+            w.view_end_ns = ve;
+            std::memcpy(&w.scroll_y_px, &sb, sizeof(w.scroll_y_px));
+            w.area_start_ns = as;
+            w.area_end_ns = ae;
+            w.needs_refresh = !locked && nr;
+            return w;
+        }
+    }
+    w.view_start_ns = snap_view_start_ns_.load(std::memory_order_relaxed);
+    w.view_end_ns = snap_view_end_ns_.load(std::memory_order_relaxed);
+    const std::uint32_t sb = snap_scroll_y_bits_.load(std::memory_order_relaxed);
+    std::memcpy(&w.scroll_y_px, &sb, sizeof(w.scroll_y_px));
+    w.area_start_ns = snap_area_start_ns_.load(std::memory_order_relaxed);
+    w.area_end_ns = snap_area_end_ns_.load(std::memory_order_relaxed);
+    w.needs_refresh = !locked && needs_refresh_cached_.load(std::memory_order_acquire);
+    return w;
+}
+
 std::int64_t TimelineController::view_start_ns() const noexcept { std::lock_guard<std::mutex> lock(mutex_); return view_start_ns_; }
 std::int64_t TimelineController::view_end_ns() const noexcept { std::lock_guard<std::mutex> lock(mutex_); return view_end_ns_; }
 float TimelineController::scroll_y_px() const noexcept { std::lock_guard<std::mutex> lock(mutex_); return scroll_y_; }
@@ -1700,8 +1965,8 @@ std::int32_t TimelineController::view_mode() const noexcept { std::lock_guard<st
 std::uint32_t TimelineController::track_count() const noexcept { std::lock_guard<std::mutex> lock(mutex_); return view_.valid() ? view_.header.track_count : 0u; }
 std::uint32_t TimelineController::slice_count() const noexcept { std::lock_guard<std::mutex> lock(mutex_); return view_.valid() ? view_.header.slice_count : 0u; }
 std::uint32_t TimelineController::flame_count() const noexcept { std::lock_guard<std::mutex> lock(mutex_); return view_.valid() ? view_.header.flame_count : 0u; }
-bool TimelineController::is_dirty() const noexcept { std::lock_guard<std::mutex> lock(mutex_); return dirty_; }
-bool TimelineController::consume_dirty() noexcept { std::lock_guard<std::mutex> lock(mutex_); const bool d = dirty_; dirty_ = false; return d; }
-void TimelineController::mark_dirty() noexcept { std::lock_guard<std::mutex> lock(mutex_); dirty_ = true; }
+bool TimelineController::is_dirty() const noexcept { return dirty_.load(std::memory_order_acquire); }
+bool TimelineController::consume_dirty() noexcept { return dirty_.exchange(false, std::memory_order_acq_rel); }
+void TimelineController::mark_dirty() noexcept { dirty_.store(true, std::memory_order_release); }
 
 } // namespace ptbf::timeline

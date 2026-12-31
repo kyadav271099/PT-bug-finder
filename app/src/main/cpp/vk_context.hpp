@@ -132,6 +132,9 @@ private:
     float timestamp_period_ns_ = 0.0f;
 
     std::uint32_t negotiated_version_ = 0;
+    std::uint32_t last_min_images_ = 0;
+    std::uint32_t last_req_images_ = 0;
+    std::uint32_t last_actual_images_ = 0;
     bool use_dynamic_rendering_ = false;
     bool use_sync2_ = false;
     bool use_host_image_copy_ = false;

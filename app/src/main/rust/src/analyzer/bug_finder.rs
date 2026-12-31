@@ -9,8 +9,8 @@ use rusqlite::Connection;
 
 use crate::db::open_readonly_at;
 use crate::models::{
-    decode_jank_type_label, is_non_animating_only, AnalysisReport, AppHealthScore, BugFinding,
-    EngineResult, ImprovementItem, RuntimeMemoryBudget, Severity,
+    decode_jank_type_label, is_effective_frame_jank, is_real_jank_type, AnalysisReport,
+    AppHealthScore, BugFinding, EngineResult, ImprovementItem, RuntimeMemoryBudget, Severity,
 };
 
 #[derive(Clone, Copy)]
@@ -610,7 +610,11 @@ fn detect_jank_compose_and_gpu(
          LEFT JOIN process p ON p.upid = f.upid
          WHERE f.is_expected = 0
            AND NOT ((f.jank_type & 2048) != 0 AND (f.jank_type & ~2049) = 0)
-           AND (f.is_jank = 1 OR (f.jank_type & ~2049) != 0 OR f.present_type IN ('LATE', 'DROPPED'))
+           AND (
+               (f.jank_type & ~2049) != 0
+               OR f.present_type = 'DROPPED'
+               OR (f.present_type = 'LATE' AND f.dur > 16666667)
+           )
            {ff_extra}
          ORDER BY f.dur DESC LIMIT 200"
     );
@@ -653,16 +657,20 @@ fn detect_jank_compose_and_gpu(
         let surface_token: i64 = r.get(10)?;
         let _is_jank_i: i32 = r.get(11)?;
 
-        // Always exclude NonAnimating-only frames (0x0800 / 0x0801).
-        if is_non_animating_only(jank_type) {
+        // Always exclude NonAnimating-only (0x0800 / 0x0801), JANK_NONE (0x1), and Unspecified (0x0)
+        // unless present_type is DROPPED or LATE with dur > 16.67 ms.
+        if !is_effective_frame_jank(jank_type, &ptype, dur) {
             continue;
         }
-        let jank = if jank_type != 0 && jank_type != 1 {
+        let jank = if is_real_jank_type(jank_type) {
             decode_jank_type_label(jank_type)
-        } else if !raw_jank_label.is_empty() {
-            raw_jank_label
+        } else if ptype == "DROPPED" {
+            String::from("DroppedFrame")
+        } else if ptype == "LATE" && dur > 16_666_667 {
+            String::from("LatePresent")
         } else {
-            decode_jank_type_label(jank_type)
+            let _ = raw_jank_label;
+            continue;
         };
         let ms = dur as f64 / 1_000_000.0;
         let sev = if (jank.contains("AppDeadlineMissed") || jank.contains("FrameDropped"))
@@ -765,11 +773,25 @@ fn detect_jank_compose_and_gpu(
             OR s.name LIKE '%ANGLE%'
             OR s.name LIKE '%rx::%'
          ) AND COALESCE(s.is_incomplete, 0) = 0
-           AND s.dur >= 4000000 AND s.dur <= {max_dur} {sf_extra}
-         ORDER BY s.dur DESC LIMIT 60"
+           AND s.dur <= {max_dur}
+           AND (
+               (
+                   (s.name LIKE '%DrawFrame%' OR COALESCE(t.name, '') LIKE '%RenderThread%')
+                   AND s.dur >= 12000000
+               )
+               OR (
+                   s.name NOT LIKE '%DrawFrame%'
+                   AND COALESCE(t.name, '') NOT LIKE '%RenderThread%'
+                   AND s.dur >= 4000000
+               )
+           ) {sf_extra}
+         ORDER BY s.dur DESC LIMIT 120"
     );
     let mut sstmt = conn.prepare(&sql)?;
     let mut srows = sstmt.query([])?;
+    let mut drawframe_bursts: AHashMap<(Option<i64>, String, i64), (BugFinding, usize)> =
+        AHashMap::new();
+    let mut burst_order: Vec<(Option<i64>, String, i64)> = Vec::new();
     while let Some(r) = srows.next()? {
         let sid: i64 = r.get(0)?;
         let ts: i64 = r.get(1)?;
@@ -780,11 +802,18 @@ fn detect_jank_compose_and_gpu(
         let upid: Option<i64> = r.get::<_, Option<i64>>(6)?.filter(|&u| u > 0);
         let package_name: String = r.get(7)?;
         let ms = dur as f64 / 1_000_000.0;
+        let is_drawframe = name.contains("DrawFrame");
+        let is_render_thread = tname.contains("RenderThread");
+        if (is_drawframe || is_render_thread) && ms < 12.0 {
+            continue;
+        }
         let is_angle = name.contains("ANGLE") || name.contains("rx::");
         let is_compose = name.contains("Recompose") || name.contains("Compose:");
-        let sev = if ms >= 24.0 {
+        let sev = if ms >= 100.0 {
+            Severity::Critical
+        } else if ms >= 33.3 {
             Severity::High
-        } else if ms >= 10.0 {
+        } else if ms >= 16.6 {
             Severity::Medium
         } else {
             Severity::Low
@@ -811,14 +840,14 @@ fn detect_jank_compose_and_gpu(
             )
         };
         let evidence_summary = format!("Slice '{name}' took {ms:.2} ms on '{tname}'.");
-        out.push(BugFinding {
+        let finding = BugFinding {
             id: String::new(),
             severity: sev,
             category: String::from("Frame Jank & Rendering"),
             title: format!("Slow render slice '{name}' ({ms:.1} ms)"),
             ts_ns: ts,
             dur_ns: dur,
-            thread_name: tname,
+            thread_name: tname.clone(),
             tid,
             slice_id: Some(sid),
             upid,
@@ -826,7 +855,32 @@ fn detect_jank_compose_and_gpu(
             evidence_summary,
             root_cause: cause.into(),
             improvement_action: action.into(),
-        });
+        };
+        if is_drawframe {
+            // Coalesce consecutive DrawFrame spikes within the same 500 ms burst.
+            let bkey = (upid, tname, ts / 500_000_000);
+            if let Some((best, extra_cnt)) = drawframe_bursts.get_mut(&bkey) {
+                *extra_cnt += 1;
+                if finding.dur_ns > best.dur_ns {
+                    *best = finding;
+                }
+            } else {
+                burst_order.push(bkey.clone());
+                drawframe_bursts.insert(bkey, (finding, 0));
+            }
+        } else {
+            out.push(finding);
+        }
+    }
+    for bkey in burst_order {
+        if let Some((mut finding, extra_cnt)) = drawframe_bursts.remove(&bkey) {
+            if extra_cnt > 0 {
+                finding.evidence_summary.push_str(&format!(
+                    " (+{extra_cnt} similar DrawFrames spikes in same 500 ms burst)"
+                ));
+            }
+            out.push(finding);
+        }
     }
 
     Ok(out)

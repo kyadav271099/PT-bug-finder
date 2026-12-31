@@ -110,6 +110,7 @@ fun TimelineScreen(
 ) {
     val hasTrace = state.summary != null
     val bugCount = state.report.findings.size
+    val androidAppCount = remember(state.processes) { state.processes.count { it.isAndroidApp } }
 
     BackHandler(enabled = state.detailsDrawerVisible, onBack = onDismissDetails)
 
@@ -141,7 +142,8 @@ fun TimelineScreen(
                 )
             }
 
-            // Bottom overlay stack keeps the top Vulkan time ruler & native live HUD pill 100% uncovered.
+            // Bottom overlay stack keeps the top Vulkan time ruler & native live HUD pill 100% uncovered
+            // and prevents TargetAppPickerBar from resizing the permanent Vulkan SurfaceView on load.
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -149,6 +151,27 @@ fun TimelineScreen(
                     .padding(start = if (sidebarOpen) 248.dp else 0.dp),
                 verticalArrangement = Arrangement.Bottom,
             ) {
+                if (hasTrace || state.processes.isNotEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            TargetAppPickerBar(
+                                selectedProcess = state.selectedProcess,
+                                totalProcessCount = state.processes.size,
+                                androidAppCount = androidAppCount,
+                                onClick = onOpenAppPicker,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
                 TimelineFloatingActionStrip(
                     hasTrace = hasTrace,
                     trackGutterVisible = state.trackGutterVisible,
@@ -633,7 +656,7 @@ private fun FloatingSliceDetailsDrawer(
 }
 
 /**
- * Flat, zero-shadow top picker bar highlighting the full Android package name, PID badge,
+ * Flat, zero-shadow picker bar highlighting the full Android package name, PID badge,
  * slice/frame counts, and debuggable warning badge. Opens the searchable [AndroidAppPickerSheet].
  */
 @Composable
@@ -1147,7 +1170,12 @@ private fun TrackSidebarPane(
                     modifier = Modifier.weight(1f),
                 )
             }
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 item(key = "proc_all", contentType = "proc_all") {
                     FilterChip(
                         selected = selectedUpid == null,

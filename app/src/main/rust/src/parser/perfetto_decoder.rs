@@ -10,8 +10,8 @@ use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 
 use crate::db::IngestSink;
 use crate::models::{
-    clean_proto_str, decode_jank_type_label, is_kernel_thread_name, is_non_animating_only,
-    is_real_jank_type,
+    clean_proto_str, decode_jank_type_label, is_effective_frame_jank, is_kernel_thread_name,
+    is_non_animating_only, is_real_jank_type,
     AndroidLogRecord, ArgRecord, BinderTxnRecord, CallstackSampleRecord, CounterRecord,
     EngineError, EngineResult, FlowRecord, FrameTimelineRecord, HeapGraphObjectRecord,
     HeapGraphReferenceRecord, PackageRecord, ParseProgress, SchedRecord, SliceRecord,
@@ -1275,7 +1275,7 @@ impl PerfettoDecoder {
             let _tcpu = waking_target_cpu.get(i).copied().unwrap_or(cpu);
             let _prio = waking_prio.get(i).copied().unwrap_or(120);
             sink.observe_ts(ts_ns);
-            let (_upid, utid) = sink.ensure_thread_unmapped(pid, "");
+            let (_upid, utid) = sink.ensure_thread_sched(pid, "");
             if !comm.is_empty() {
                 sink.update_thread_name_prio(utid, comm, THREAD_NAME_PRIO_WAKING);
             }
@@ -1317,7 +1317,7 @@ impl PerfettoDecoder {
 
             sink.observe_ts(ts_ns);
             let next_utid = if next_pid > 0 {
-                let (_n_upid, n_utid) = sink.ensure_thread_unmapped(next_pid, "");
+                let (_n_upid, n_utid) = sink.ensure_thread_sched(next_pid, "");
                 if !next_comm.is_empty() {
                     sink.update_thread_name_prio(n_utid, next_comm, THREAD_NAME_PRIO_SCHED_SWITCH);
                 }
@@ -1744,7 +1744,7 @@ impl PerfettoDecoder {
         }
 
         let prev_utid = if prev_pid > 0 {
-            let (_p_upid, p_utid) = sink.ensure_thread_unmapped(prev_pid, "");
+            let (_p_upid, p_utid) = sink.ensure_thread_sched(prev_pid, "");
             if !prev_comm.is_empty() {
                 sink.update_thread_name_prio(p_utid, &prev_comm, THREAD_NAME_PRIO_SCHED_SWITCH);
             }
@@ -1753,7 +1753,7 @@ impl PerfettoDecoder {
             0
         };
         let next_utid = if next_pid > 0 {
-            let (_n_upid, n_utid) = sink.ensure_thread_unmapped(next_pid, "");
+            let (_n_upid, n_utid) = sink.ensure_thread_sched(next_pid, "");
             if !next_comm.is_empty() {
                 sink.update_thread_name_prio(n_utid, &next_comm, THREAD_NAME_PRIO_SCHED_SWITCH);
             }
@@ -1799,12 +1799,12 @@ impl PerfettoDecoder {
             }
         }
         if wakee_pid > 0 {
-            let (_w_upid, w_utid) = sink.ensure_thread_unmapped(wakee_pid, "");
+            let (_w_upid, w_utid) = sink.ensure_thread_sched(wakee_pid, "");
             if !wakee_comm.is_empty() {
                 sink.update_thread_name_prio(w_utid, &wakee_comm, THREAD_NAME_PRIO_WAKING);
             }
             let src_utid = if waker_pid > 0 {
-                sink.ensure_thread_unmapped(waker_pid, "").1
+                sink.ensure_thread_sched(waker_pid, "").1
             } else {
                 0
             };
@@ -2050,28 +2050,20 @@ impl PerfettoDecoder {
                             None
                         };
                         let dur = (ts_ns - ev.ts).max(0);
-                        let non_animating_only = is_non_animating_only(ev.jank_type);
                         let is_jank = !ev.is_expected
-                            && !non_animating_only
-                            && (is_real_jank_type(ev.jank_type)
-                                || ev.present_type == "LATE"
-                                || ev.present_type == "DROPPED"
-                                || !ev.on_time_finish
-                                || dur > 16_666_667);
-                        let jank_label = if ev.jank_type != 0 && ev.jank_type != 1 {
+                            && is_effective_frame_jank(ev.jank_type, &ev.present_type, dur);
+                        let jank_label = if is_real_jank_type(ev.jank_type) {
                             decode_jank_type_label(ev.jank_type)
-                        } else if is_jank {
-                            if ev.present_type == "DROPPED" {
-                                String::from("DroppedFrame")
-                            } else if ev.present_type == "LATE" {
-                                String::from("LatePresent")
-                            } else if !ev.on_time_finish {
-                                String::from("MissedFinish")
-                            } else {
-                                String::from("SlowFrame")
-                            }
+                        } else if ev.present_type == "DROPPED" {
+                            String::from("DroppedFrame")
+                        } else if ev.present_type == "LATE" && dur > 16_666_667 {
+                            String::from("LatePresent")
+                        } else if is_non_animating_only(ev.jank_type) {
+                            String::from("NonAnimating")
+                        } else if ev.jank_type == 1 {
+                            String::from("None")
                         } else {
-                            decode_jank_type_label(ev.jank_type)
+                            String::from("Unspecified")
                         };
                         sink.push_frame(FrameTimelineRecord {
                             ts: ev.ts,

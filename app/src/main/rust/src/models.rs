@@ -121,7 +121,22 @@ pub fn is_real_jank_type(mask: i32) -> bool {
     (mask & !JANK_TYPE_NON_ANIMATING_OR_NONE_MASK) != 0
 }
 
+/// Returns true only when a `frame_timeline` event represents real user-visible jank.
+/// `Unspecified (0)`, `JANK_NONE (0x1)`, and `NonAnimating (0x800)` are NOT jank unless
+/// `present_type == "DROPPED"` or `present_type == "LATE"` with `dur_ns > 16_666_667`.
+#[inline]
+pub fn is_effective_frame_jank(jank_type: i32, present_type: &str, dur_ns: i64) -> bool {
+    if is_real_jank_type(jank_type) {
+        return true;
+    }
+    if is_non_animating_only(jank_type) {
+        return false;
+    }
+    present_type == "DROPPED" || (present_type == "LATE" && dur_ns > 16_666_667)
+}
+
 /// Decodes a Perfetto Android 14–17 `JankType` bitmask into a canonical `|`-joined label string.
+/// Strips `JANK_NONE (0x0001)` and `NonAnimating (0x0800)` when formatting real jank flags.
 pub fn decode_jank_type_label(mask: i32) -> String {
     if mask == 0 {
         return String::from("Unspecified");
@@ -129,7 +144,10 @@ pub fn decode_jank_type_label(mask: i32) -> String {
     if mask == JANK_TYPE_NONE {
         return String::from("None");
     }
-    let bits = mask & !JANK_TYPE_NONE;
+    if is_non_animating_only(mask) {
+        return String::from("NonAnimating");
+    }
+    let bits = mask & !JANK_TYPE_NON_ANIMATING_OR_NONE_MASK;
     let mut flags = Vec::with_capacity(4);
     if (bits & JANK_TYPE_SF_SCHEDULING) != 0 {
         flags.push("SfScheduling");
@@ -163,9 +181,6 @@ pub fn decode_jank_type_label(mask: i32) -> String {
     }
     if (bits & JANK_TYPE_FRAME_DROPPED) != 0 {
         flags.push("FrameDropped");
-    }
-    if (bits & JANK_TYPE_NON_ANIMATING) != 0 {
-        flags.push("NonAnimating");
     }
     if flags.is_empty() {
         format!("Jank(0x{mask:x})")

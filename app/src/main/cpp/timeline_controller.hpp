@@ -125,6 +125,17 @@ public:
     bool on_pan(float dx_px, float dy_px) noexcept;
     bool on_pinch_zoom(float focal_x_px, float scale_factor) noexcept;
     bool on_fling(float velocity_x_px_s, float velocity_y_px_s) noexcept;
+
+    /// Wait-free main-thread touch enqueue APIs (ZERO mutex locks, ZERO contention with Vulkan).
+    /// Returns true if an input event was queued and the render thread should be woken.
+    bool enqueue_scroll(float dx_px, float dy_px) noexcept;
+    bool enqueue_pan(float dx_px, float dy_px) noexcept;
+    bool enqueue_pinch_zoom(float focal_x_px, float scale_factor) noexcept;
+    bool enqueue_fling(float velocity_x_px_s, float velocity_y_px_s) noexcept;
+    /// Called strictly on the render thread once per vsync tick to apply batched touch deltas.
+    bool drain_pending_inputs() noexcept;
+    [[nodiscard]] bool has_pending_input() const noexcept;
+
     bool step_physics(float dt_sec) noexcept;
 
     /// Precision navigation helpers for mobile toolbar controls & Bug Finder jump-to-trace.
@@ -160,7 +171,9 @@ public:
 
     [[nodiscard]] bool has_active_animation() const noexcept;
     [[nodiscard]] bool needs_viewport_refresh() const noexcept;
+    [[nodiscard]] bool needs_viewport_refresh_fast() const noexcept;
     [[nodiscard]] ViewportWindow get_viewport_window() const noexcept;
+    [[nodiscard]] ViewportWindow get_viewport_window_fast() const noexcept;
     [[nodiscard]] std::int64_t view_start_ns() const noexcept;
     [[nodiscard]] std::int64_t view_end_ns() const noexcept;
     [[nodiscard]] float scroll_y_px() const noexcept;
@@ -203,6 +216,7 @@ private:
     float max_vertical_scroll_locked() const noexcept;
     void clamp_vertical_scroll_locked() noexcept;
     void clamp_view_locked() noexcept;
+    void publish_window_snapshot_locked() noexcept;
     [[nodiscard]] bool needs_viewport_refresh_locked() const noexcept;
     [[nodiscard]] bool is_flamegraph_buffer_locked() const noexcept;
     [[nodiscard]] bool is_flamegraph_active_locked() const noexcept;
@@ -307,6 +321,28 @@ private:
     // Input lock flag (e.g., active search keyboard focus).
     std::atomic<bool> input_locked_{ false };
 
+    // Wait-free fixed-point atomic touch input queue (main thread writes, render thread drains/vsync).
+    std::atomic<std::int64_t> pending_scroll_dx_fp_{ 0 };
+    std::atomic<std::int64_t> pending_scroll_dy_fp_{ 0 };
+    std::atomic<std::int64_t> pending_zoom_log_fp_{ 0 };
+    std::atomic<std::int64_t> pending_zoom_focus_x_fp_{ 0 };
+    std::atomic<std::int64_t> pending_fling_vx_fp_{ 0 };
+    std::atomic<std::int64_t> pending_fling_vy_fp_{ 0 };
+    std::atomic<bool> pending_has_zoom_{ false };
+    std::atomic<bool> pending_has_fling_{ false };
+    std::atomic<bool> pending_cancel_input_{ false };
+    std::atomic<bool> input_dirty_{ false };
+
+    // Lock-free seqlock viewport snapshot for zero-contention main-thread polling.
+    std::atomic<std::uint64_t> window_seq_{ 0 };
+    std::atomic<std::int64_t> snap_view_start_ns_{ 0 };
+    std::atomic<std::int64_t> snap_view_end_ns_{ 1'000'000'000LL };
+    std::atomic<std::uint32_t> snap_scroll_y_bits_{ 0u };
+    std::atomic<std::int64_t> snap_area_start_ns_{ 0 };
+    std::atomic<std::int64_t> snap_area_end_ns_{ 0 };
+    std::atomic<bool> snap_needs_refresh_{ false };
+    std::atomic<bool> needs_refresh_cached_{ false };
+
     // Fling inertia state.
     float vel_x_px_s_ = 0.0f;
     float vel_y_px_s_ = 0.0f;
@@ -341,7 +377,7 @@ private:
     std::vector<float> scratch_x1_;
     std::vector<std::uint32_t> scratch_visible_;
 
-    bool dirty_ = true;
+    std::atomic<bool> dirty_{ true };
 };
 
 } // namespace ptbf::timeline

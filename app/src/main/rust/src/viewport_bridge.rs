@@ -849,9 +849,17 @@ pub fn export_viewport_culled(
         total_track_count = ordered_tracks.len() as u32;
         total_content_height_px = total_track_count as f32 * eff_trk_h;
 
+        // Clamp scroll_y strictly inside [0, max_scroll_y] so vertical overscroll never yields tracks=0.
+        let max_scroll_y = (total_content_height_px - eff_vp_h).max(0.0);
+        let eff_scroll_y = if filter.scroll_y.is_finite() {
+            filter.scroll_y.clamp(0.0, max_scroll_y)
+        } else {
+            0.0
+        };
+
         // Vertical track culling window (1 viewport above + 2 viewports below, strictly capped at 60).
-        let y_lo = (filter.scroll_y - eff_vp_h).max(0.0);
-        let y_hi = filter.scroll_y + 2.0 * eff_vp_h;
+        let y_lo = (eff_scroll_y - eff_vp_h).max(0.0);
+        let y_hi = eff_scroll_y + 2.0 * eff_vp_h;
         let first = (y_lo / eff_trk_h).floor().max(0.0) as usize;
         let last = (y_hi / eff_trk_h).ceil().max(first as f32) as usize;
 
@@ -872,6 +880,13 @@ pub fn export_viewport_culled(
                 if selected_set.insert(idx) {
                     selected_indices.push(idx);
                 }
+            }
+        }
+        // Defensive fallback: never return 0 tracks when ordered_tracks is non-empty.
+        if selected_indices.is_empty() && !ordered_tracks.is_empty() {
+            let start_idx = ordered_tracks.len().saturating_sub(MAX_VISIBLE_TRACKS);
+            for idx in start_idx..ordered_tracks.len() {
+                selected_indices.push(idx);
             }
         }
         selected_indices.sort_unstable();
@@ -1100,7 +1115,7 @@ pub fn export_viewport_culled(
                  FROM frame_timeline
                  WHERE is_expected = 0
                    AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)
-                   AND (is_jank = 1 OR (jank_type & ~2049) != 0 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
+                   AND ((jank_type & ~2049) != 0 OR present_type = 'DROPPED' OR (present_type = 'LATE' AND dur > 16666667))
                    AND upid = ?3
                    AND (ts + dur) >= ?1 AND ts <= ?2
                  LIMIT ?4",
@@ -1121,7 +1136,7 @@ pub fn export_viewport_culled(
                  FROM frame_timeline
                  WHERE is_expected = 0
                    AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)
-                   AND (is_jank = 1 OR (jank_type & ~2049) != 0 OR present_type IN ('LATE', 'DROPPED') OR on_time_finish = 0 OR dur > 16666667)
+                   AND ((jank_type & ~2049) != 0 OR present_type = 'DROPPED' OR (present_type = 'LATE' AND dur > 16666667))
                    AND (ts + dur) >= ?1 AND ts <= ?2
                  LIMIT ?3",
             )?;

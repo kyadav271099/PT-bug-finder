@@ -10,8 +10,8 @@ use rusqlite::{params, Connection};
 
 use crate::models::{
     clean_proto_str, decode_jank_type_label, extract_package_from_cmdline,
-    extract_package_from_layer, is_android_package_name, is_kernel_thread_name,
-    is_non_animating_only, is_real_jank_type,
+    extract_package_from_layer, is_android_package_name, is_effective_frame_jank,
+    is_kernel_thread_name, is_non_animating_only, is_real_jank_type,
     purge_allocator_pages, AndroidLogRecord, ArgRecord, BinderTxnRecord, CallstackSampleRecord,
     CounterRecord, EngineResult, FlowRecord, FrameTimelineRecord, HeapGraphObjectRecord,
     HeapGraphReferenceRecord, PackageRecord, ProcessOverviewItem, ProcessRecord,
@@ -390,11 +390,12 @@ fn init_schema(conn: &Connection) -> EngineResult<()> {
 }
 
 fn create_secondary_indexes(conn: &Connection) -> EngineResult<()> {
-    // Lean 6-index set covering viewport, bug scanner, and sub-200ms export queries
-    // without triggering Scudo size-class-64 spikes or long post-parse indexing stalls.
+    // Lean covering B-Tree index set for viewport, bug scanner, call-chain parent lookup,
+    // and sub-200ms export queries without triggering Scudo size-class-64 spikes.
     conn.execute_batch(
         "
         CREATE INDEX IF NOT EXISTS idx_slice_track_ts ON slice(track_id, ts, dur);
+        CREATE INDEX IF NOT EXISTS idx_slice_parent ON slice(parent_id);
         CREATE INDEX IF NOT EXISTS idx_sched_cpu_ts ON sched(cpu, ts, dur);
         CREATE INDEX IF NOT EXISTS idx_state_utid_ts ON thread_state(utid, ts);
         CREATE INDEX IF NOT EXISTS idx_counter_track_ts ON counter(track_id, ts);
@@ -1178,6 +1179,31 @@ impl<'a> IngestSink<'a> {
     /// Looks up or creates a thread WITHOUT inventing a fake `process` row when `tgid` is unknown.
     /// Unmapped threads stay under synthetic `upid = 0` (`"Kernel / Unmapped"`) until `ProcessTree`
     /// or `TrackDescriptor` links `tid -> pid`. Returns `(upid, utid)`.
+    /// Looks up or creates a thread for `sched_switch` / `sched_waking`.
+    /// Never infers `upid` from `pid_to_upid` when `tid` has not yet been explicitly mapped
+    /// by `ProcessTree`, `TrackDescriptor`, or an `atrace` event with verified `tgid`.
+    /// Unknown threads always stay at `upid = 0` (`"Kernel / Unmapped"`).
+    pub fn ensure_thread_sched(&mut self, tid: i32, name: &str) -> (i64, i64) {
+        if tid <= 0 {
+            let utid = self.ensure_thread(0, 0, name);
+            return (0, utid);
+        }
+        if let Some(&utid) = self.tid_to_utid.get(&tid) {
+            let clean = clean_proto_str(name);
+            if !clean.is_empty() {
+                self.update_thread_name(utid, clean);
+            }
+            let upid = self
+                .threads
+                .get((utid - 1) as usize)
+                .map(|t| t.upid)
+                .unwrap_or(0);
+            return (upid, utid);
+        }
+        let utid = self.ensure_thread(tid, 0, name);
+        (0, utid)
+    }
+
     pub fn ensure_thread_unmapped(&mut self, tid: i32, name: &str) -> (i64, i64) {
         if tid <= 0 {
             let utid = self.ensure_thread(0, 0, name);
@@ -1195,8 +1221,19 @@ impl<'a> IngestSink<'a> {
                 .unwrap_or(0);
             return (upid, utid);
         }
-        // Only link to a real process if ProcessTree / TrackDescriptor explicitly created `pid == tid`.
-        let upid = self.pid_to_upid.get(&tid).copied().unwrap_or(0);
+        // Only link to a real process when `pid == tid` and it is not a kernel/kthreadd process.
+        let upid = self
+            .pid_to_upid
+            .get(&tid)
+            .copied()
+            .filter(|&u| {
+                u > 0
+                    && self
+                        .proc_ref(u)
+                        .map(|p| p.pid == tid && p.pid != 2 && p.ppid != 2)
+                        .unwrap_or(false)
+            })
+            .unwrap_or(0);
         let utid = self.ensure_thread(tid, upid, name);
         (upid, utid)
     }
@@ -1751,16 +1788,20 @@ impl<'a> IngestSink<'a> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
             for r in self.frames.drain(..) {
-                let non_animating_only = is_non_animating_only(r.jank_type);
                 let is_jank = !r.is_expected
-                    && !non_animating_only
-                    && (is_real_jank_type(r.jank_type)
-                        || r.present_type == "LATE"
-                        || r.present_type == "DROPPED"
-                        || !r.on_time_finish
-                        || r.dur > 16_666_667);
-                let jank_label = if r.jank_type != 0 && r.jank_type != 1 {
+                    && is_effective_frame_jank(r.jank_type, &r.present_type, r.dur);
+                let jank_label = if is_real_jank_type(r.jank_type) {
                     decode_jank_type_label(r.jank_type)
+                } else if r.present_type == "DROPPED" {
+                    String::from("DroppedFrame")
+                } else if r.present_type == "LATE" && r.dur > 16_666_667 {
+                    String::from("LatePresent")
+                } else if is_non_animating_only(r.jank_type) {
+                    String::from("NonAnimating")
+                } else if r.jank_type == 1 {
+                    String::from("None")
+                } else if r.jank_type == 0 {
+                    String::from("Unspecified")
                 } else {
                     r.jank_label
                 };
@@ -2280,8 +2321,8 @@ impl<'a> IngestSink<'a> {
 
         // Restore concurrent WAL read mode and release EXCLUSIVE lock for read-only workers.
         // Avoid slow full-table ANALYZE over millions of rows; use lightweight optimize + shrink_memory.
-        // Shrink post-ingest SQLite page cache to 4 MiB and reclaim allocator pages for low steady-state RSS.
-        let post_ingest_cache_kb: i64 = -(4 * 1024);
+        // Shrink post-ingest SQLite page cache to 2 MiB and reclaim allocator pages for low steady-state RSS.
+        let post_ingest_cache_kb: i64 = -(2 * 1024);
         let post_pragmas = format!(
             "PRAGMA locking_mode = NORMAL;
              PRAGMA journal_mode = WAL;

@@ -99,7 +99,6 @@ import com.perfetto.ptbugfinder.ui.screens.AndroidAppPickerSheet
 import com.perfetto.ptbugfinder.ui.screens.BugFinderScreen
 import com.perfetto.ptbugfinder.ui.screens.FlamegraphInfoScreen
 import com.perfetto.ptbugfinder.ui.screens.SqlPivotScreen
-import com.perfetto.ptbugfinder.ui.screens.TargetAppPickerBar
 import com.perfetto.ptbugfinder.ui.screens.TimelineScreen
 import com.perfetto.ptbugfinder.ui.theme.PTBugFinderTheme
 import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
@@ -201,7 +200,6 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
     // Zero-overhead sw>=600dp check avoids WindowExtensionsImpl / UiContextUtils warnings on Android 17.
     val isExpanded = LocalConfiguration.current.screenWidthDp >= 600
     val hasTrace = state.summary != null
-    val androidAppCount = remember(state.processes) { state.processes.count { it.isAndroidApp } }
     val isCanvasTab = state.activeTab == AppTab.TIMELINE || state.activeTab == AppTab.FLAMEGRAPH
 
     DisposableEffect(viewModel) {
@@ -363,52 +361,30 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                 }
             },
             topBar = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.surfaceContainer),
-                ) {
-                    WorkspaceOmnibox(
-                        state = state,
-                        onOpenTrace = openTracePicker,
-                        onSearchChange = viewModel::searchTrace,
-                        onSearchFocusChanged = viewModel::setSearchFocused,
-                        onClearSearch = dismissSearch,
-                        onOpenAppPicker = {
-                            focusManager.clearFocus(force = true)
-                            viewModel.setSearchFocused(false)
-                            viewModel.setShowProcessPickerSheet(true)
-                        },
-                        onOpenCommands = {
-                            focusManager.clearFocus(force = true)
-                            viewModel.setSearchFocused(false)
-                            viewModel.setShowCommandPalette(true)
-                        },
-                        onOpenExport = {
-                            focusManager.clearFocus(force = true)
-                            viewModel.setSearchFocused(false)
-                            viewModel.setShowCopyExportSheet(true)
-                        },
-                    )
-                    // Keep TargetAppPickerBar pinned in the top bar whenever a trace is loaded so
-                    // switching tabs never resizes or recreates the permanent Vulkan SurfaceView.
-                    if (hasTrace || state.processes.isNotEmpty()) {
-                        TargetAppPickerBar(
-                            selectedProcess = state.selectedProcess,
-                            totalProcessCount = state.processes.size,
-                            androidAppCount = androidAppCount,
-                            onClick = {
-                                focusManager.clearFocus(force = true)
-                                viewModel.setSearchFocused(false)
-                                viewModel.setShowProcessPickerSheet(true)
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                        )
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    }
-                }
+                // Strictly constant top bar height (WorkspaceOmnibox only) so loading a trace
+                // never shrinks or rebuilds the permanent Vulkan SurfaceView swapchain.
+                WorkspaceOmnibox(
+                    state = state,
+                    onOpenTrace = openTracePicker,
+                    onSearchChange = viewModel::searchTrace,
+                    onSearchFocusChanged = viewModel::setSearchFocused,
+                    onClearSearch = dismissSearch,
+                    onOpenAppPicker = {
+                        focusManager.clearFocus(force = true)
+                        viewModel.setSearchFocused(false)
+                        viewModel.setShowProcessPickerSheet(true)
+                    },
+                    onOpenCommands = {
+                        focusManager.clearFocus(force = true)
+                        viewModel.setSearchFocused(false)
+                        viewModel.setShowCommandPalette(true)
+                    },
+                    onOpenExport = {
+                        focusManager.clearFocus(force = true)
+                        viewModel.setSearchFocused(false)
+                        viewModel.setShowCopyExportSheet(true)
+                    },
+                )
             },
             bottomBar = {
                 if (!isExpanded) {
@@ -494,15 +470,18 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                             .weight(if (showDetailPane) 1.4f else 1f)
                             .fillMaxHeight(),
                     ) {
+                        val onCanvasTapHitTest: (Float, Float) -> Unit = remember(viewModel) {
+                            { x, y ->
+                                if (viewModel.state.value.activeTab == AppTab.TIMELINE) {
+                                    viewModel.onVulkanHitTest(x, y)
+                                }
+                            }
+                        }
                         VulkanTimelineSurfaceView(
                             modifier = Modifier.fillMaxSize(),
                             inputLocked = surfaceInputLocked,
                             onSurfaceReady = viewModel::resubmitCurrentViewport,
-                            onTapHitTest = { x, y ->
-                                if (state.activeTab == AppTab.TIMELINE) {
-                                    viewModel.onVulkanHitTest(x, y)
-                                }
-                            },
+                            onTapHitTest = onCanvasTapHitTest,
                             onViewportChanged = viewModel::onViewportGestureMoved,
                             onViewportSizeChanged = viewModel::updateViewportSizePx,
                         )
