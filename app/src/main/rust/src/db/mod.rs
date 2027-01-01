@@ -206,10 +206,11 @@ pub fn open_export_readonly_at(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let cache_kb: i64 = -(4 * 1024);
+    let cache_kb: i64 = -2048;
     let pragmas = format!(
         "PRAGMA query_only = ON;
          PRAGMA cache_size = {cache_kb};
+         PRAGMA mmap_size = 0;
          PRAGMA temp_store = FILE;
          PRAGMA busy_timeout = 3000;"
     );
@@ -413,7 +414,7 @@ fn create_secondary_indexes(conn: &Connection) -> EngineResult<()> {
     // (children use `idx_slice_track_ts` and parent hops use O(1) ROWID lookup).
     // Shrink SQLite cache and purge allocator pages after each large index.
     let t0 = std::time::Instant::now();
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_slice_track_ts ON slice(track_id, ts, dur);")?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_slice_track_ts ON slice(track_id, ts);")?;
     let _ = conn.execute_batch("PRAGMA shrink_memory;");
     purge_allocator_pages();
     log::info!("Index idx_slice_track_ts built in {} ms", t0.elapsed().as_millis());
@@ -2434,13 +2435,16 @@ impl<'a> IngestSink<'a> {
                  PRAGMA cache_size = -2048;
                  PRAGMA temp_store = FILE;
                  PRAGMA mmap_size = 0;
-                 PRAGMA busy_timeout = 5000;",
+                 PRAGMA busy_timeout = 5000;
+                 PRAGMA shrink_memory;",
             )?;
             register_custom_functions(&ro_conn, ro_start, ro_end)?;
             self.db.conn = ro_conn;
         } else {
+            let _ = self.db.conn.execute_batch("PRAGMA shrink_memory;");
             register_custom_functions(&self.db.conn, ro_start, ro_end)?;
         }
+        let _ = self.db.conn.execute_batch("PRAGMA shrink_memory;");
         purge_allocator_pages();
 
         let count = |table: &str| -> i64 {

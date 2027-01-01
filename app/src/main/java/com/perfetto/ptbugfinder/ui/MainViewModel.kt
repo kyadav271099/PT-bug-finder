@@ -544,6 +544,10 @@ class MainViewModel(
         }
     }
 
+    fun restoreSavedTab(tab: AppTab) {
+        _state.update { it.copy(activeTab = tab) }
+    }
+
     fun selectTab(tab: AppTab) {
         _state.update {
             it.copy(
@@ -1214,10 +1218,13 @@ class MainViewModel(
                 lastUploadedIncludeFlame == spec.includeFlamegraph &&
                 lastUploadedBytes > 0
 
-            if (spec.reuploadOnly && cacheMatches) {
-                viewportBuffer.position(0)
-                viewportBuffer.limit(lastUploadedBytes)
-                NativeRendererBridge.nativeUploadViewportBuffer(viewportBuffer, lastUploadedBytes)
+            if (spec.reuploadOnly) {
+                // Never trigger a fresh Rust viewport/flamegraph query from surfaceChanged/WindowInsets.
+                if (cacheMatches) {
+                    viewportBuffer.position(0)
+                    viewportBuffer.limit(lastUploadedBytes)
+                    NativeRendererBridge.nativeUploadViewportBuffer(viewportBuffer, lastUploadedBytes)
+                }
                 return
             }
 
@@ -1374,12 +1381,14 @@ class MainViewModel(
     }
 
     fun updateViewportSizePx(widthPx: Float, heightPx: Float) {
-        if (widthPx > 1f && widthPx.isFinite()) {
-            viewportWidthPx = widthPx
-        }
-        if (heightPx > 1f && heightPx.isFinite()) {
-            viewportHeightPx = heightPx
-        }
+        val validW = widthPx > 1f && widthPx.isFinite()
+        val validH = heightPx > 1f && heightPx.isFinite()
+        if (!validW && !validH) return
+        val dW = if (validW) kotlin.math.abs(widthPx - viewportWidthPx) else 0f
+        val dH = if (validH) kotlin.math.abs(heightPx - viewportHeightPx) else 0f
+        if (dW < 4f && dH < 4f) return
+        if (validW) viewportWidthPx = widthPx
+        if (validH) viewportHeightPx = heightPx
     }
 
     fun dismissDetailsDrawer() {
@@ -1701,6 +1710,13 @@ class MainViewModel(
             query = trimmedQuery,
         )
         if (flameKey == lastFlameConfigKey) {
+            if (lastUploadedHandle == handle &&
+                lastUploadedUpid == upid &&
+                lastUploadedIncludeFlame &&
+                lastUploadedBytes > 0
+            ) {
+                return
+            }
             refreshViewportBuffer(includeFlamegraph = true, forceReload = false)
             return
         }

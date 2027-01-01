@@ -4,17 +4,19 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.TransactionTooLargeException
 import android.util.Log
+import android.view.MotionEvent
 import android.view.View
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -79,7 +81,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -117,6 +123,7 @@ import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 private val FlatOverlayShape = RoundedCornerShape(8.dp)
 
@@ -142,14 +149,133 @@ private data class CopyExportSlice(
     val isExporting: Boolean,
 )
 
+/**
+ * Native sibling host placing `VulkanTimelineSurfaceView` (Child 0) directly underneath a
+ * transparent `ComposeView` (Child 1) with ZERO Compose `AndroidView` wrapper.
+ *
+ * Touch events falling inside [canvasInteractiveRect] while [canvasInteractive] is true are
+ * dispatched straight to `VulkanTimelineSurfaceView` via in-place coordinate translation,
+ * bypassing `AndroidComposeView` completely with zero per-event allocations.
+ */
+internal class RootCanvasHostLayout(context: Context) : FrameLayout(context) {
+    val surfaceView = VulkanTimelineSurfaceView(context)
+    val composeView = ComposeView(context).apply {
+        setBackgroundColor(android.graphics.Color.TRANSPARENT)
+    }
+
+    private val surfaceFrameRect = Rect()
+    private val pendingSurfaceFrameRect = Rect()
+    private val canvasInteractiveRect = Rect()
+    private var canvasInteractive: Boolean = false
+    private var dispatchingToCanvas: Boolean = false
+
+    private val applyPendingFrameRunnable = Runnable {
+        applySurfaceFrameLayout(
+            pendingSurfaceFrameRect.left,
+            pendingSurfaceFrameRect.top,
+            pendingSurfaceFrameRect.right,
+            pendingSurfaceFrameRect.bottom,
+        )
+    }
+
+    init {
+        setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        addView(
+            surfaceView,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
+        )
+        addView(
+            composeView,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
+        )
+    }
+
+    fun setCanvasInteractive(interactive: Boolean) {
+        if (canvasInteractive == interactive) return
+        canvasInteractive = interactive
+        surfaceView.setInputLocked(!interactive)
+    }
+
+    fun updateCanvasInteractiveRect(left: Int, top: Int, right: Int, bottom: Int) {
+        canvasInteractiveRect.set(left, top, right, bottom)
+    }
+
+    fun updateSurfaceFrame(left: Int, top: Int, right: Int, bottom: Int) {
+        val w = right - left
+        val h = bottom - top
+        if (w <= 1 || h <= 1) return
+        if (!surfaceFrameRect.isEmpty &&
+            abs(left - surfaceFrameRect.left) <= 2 &&
+            abs(top - surfaceFrameRect.top) <= 2 &&
+            abs(right - surfaceFrameRect.right) <= 2 &&
+            abs(bottom - surfaceFrameRect.bottom) <= 2
+        ) {
+            return
+        }
+        surfaceFrameRect.set(left, top, right, bottom)
+        pendingSurfaceFrameRect.set(left, top, right, bottom)
+        if (isInLayout) {
+            removeCallbacks(applyPendingFrameRunnable)
+            post(applyPendingFrameRunnable)
+        } else {
+            applySurfaceFrameLayout(left, top, right, bottom)
+        }
+    }
+
+    private fun applySurfaceFrameLayout(left: Int, top: Int, right: Int, bottom: Int) {
+        val w = right - left
+        val h = bottom - top
+        if (w <= 1 || h <= 1) return
+        val lp = (surfaceView.layoutParams as? LayoutParams)
+            ?: LayoutParams(w, h)
+        if (lp.leftMargin == left && lp.topMargin == top && lp.width == w && lp.height == h) {
+            return
+        }
+        lp.width = w
+        lp.height = h
+        lp.leftMargin = left
+        lp.topMargin = top
+        surfaceView.layoutParams = lp
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val action = ev.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            dispatchingToCanvas = canvasInteractive &&
+                !canvasInteractiveRect.isEmpty &&
+                canvasInteractiveRect.contains(ev.x.toInt(), ev.y.toInt())
+        }
+        if (dispatchingToCanvas) {
+            val ox = -surfaceView.left.toFloat()
+            val oy = -surfaceView.top.toFloat()
+            ev.offsetLocation(ox, oy)
+            val handled = surfaceView.dispatchTouchEvent(ev)
+            ev.offsetLocation(-ox, -oy)
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                dispatchingToCanvas = false
+            }
+            return handled
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+}
+
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels {
         MainViewModel.provideFactory(application)
     }
 
+    private lateinit var rootHost: RootCanvasHostLayout
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            val savedOrdinal = savedInstanceState.getInt(KEY_ACTIVE_TAB, AppTab.TIMELINE.ordinal)
+            AppTab.entries.getOrNull(savedOrdinal)?.let { tab ->
+                viewModel.restoreSavedTab(tab)
+            }
+        }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -170,9 +296,21 @@ class MainActivity : ComponentActivity() {
             }
         }
         handleIncomingIntent(intent)
-        setContent {
+
+        rootHost = RootCanvasHostLayout(this).apply {
+            surfaceView.onSurfaceReady = viewModel::resubmitCurrentViewport
+            surfaceView.onViewportChanged = viewModel::onViewportGestureMoved
+            surfaceView.onViewportSizeChanged = viewModel::updateViewportSizePx
+            surfaceView.onTapHitTest = { x, y ->
+                if (viewModel.state.value.activeTab == AppTab.TIMELINE) {
+                    viewModel.onVulkanHitTest(x, y)
+                }
+            }
+        }
+        setContentView(rootHost)
+        rootHost.composeView.setContent {
             PTBugFinderTheme {
-                PTBugFinderWorkspace(viewModel = viewModel)
+                PTBugFinderWorkspace(viewModel = viewModel, rootHost = rootHost)
             }
         }
     }
@@ -200,7 +338,29 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        // Strictly lock-free: zero I/O, zero SharedPreferences, zero KeyStore, zero locks.
+        if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeSetRenderPaused(true)
+        }
+        super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        // Primitive scalars only — zero heavy serialization or disk I/O during activityStop.
+        val snap = viewModel.state.value
+        outState.putInt(KEY_ACTIVE_TAB, snap.activeTab.ordinal)
+        outState.putLong(KEY_SELECTED_UPID, snap.selectedUpid ?: -1L)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onDestroy() {
+        if (::rootHost.isInitialized) {
+            rootHost.surfaceView.stopFlingPoll()
+            if (isFinishing) {
+                rootHost.surfaceView.release()
+            }
+        }
         if (NativeRendererBridge.isLoaded) {
             NativeRendererBridge.nativeSetRenderPaused(true)
             if (isFinishing) {
@@ -208,6 +368,11 @@ class MainActivity : ComponentActivity() {
             }
         }
         super.onDestroy()
+    }
+
+    companion object {
+        private const val KEY_ACTIVE_TAB = "ptbf_active_tab"
+        private const val KEY_SELECTED_UPID = "ptbf_selected_upid"
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -243,7 +408,10 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
+private fun PTBugFinderWorkspace(
+    viewModel: MainViewModel,
+    rootHost: RootCanvasHostLayout,
+) {
     val snackbarHost = remember { SnackbarHostState() }
     val uiContext = LocalContext.current
     val rootView = LocalView.current
@@ -306,7 +474,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
             }
         }
         previousTab = activeTab
-        if (NativeRendererBridge.isLoaded) {
+        if (prev != null && prev != activeTab && NativeRendererBridge.isLoaded) {
             when (activeTab) {
                 AppTab.TIMELINE -> {
                     NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
@@ -507,13 +675,39 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
 
     val opaqueCoverInteraction = remember { MutableInteractionSource() }
 
+    DisposableEffect(rootHost, onCanvasActionDown) {
+        rootHost.surfaceView.onCanvasActionDown = onCanvasActionDown
+        onDispose {
+            rootHost.surfaceView.onCanvasActionDown = {}
+        }
+    }
+
+    val canvasInteractiveFlow = remember(viewModel) {
+        viewModel.state.map { s ->
+            val isCanvasTab = s.activeTab == AppTab.TIMELINE || s.activeTab == AppTab.FLAMEGRAPH
+            val hasTrace = s.summary != null
+            isCanvasTab &&
+                !s.isSearchFocused &&
+                !s.showProcessPickerSheet &&
+                !s.showCopyExportSheet &&
+                !s.showCommandPalette &&
+                (hasTrace || s.isLoadingTrace)
+        }.distinctUntilChanged()
+    }
+    val canvasInteractive by canvasInteractiveFlow.collectAsStateWithLifecycle(initialValue = false)
+    LaunchedEffect(rootHost, canvasInteractive) {
+        rootHost.setCanvasInteractive(canvasInteractive)
+    }
+
+    val isTransparentCanvasTab = activeTab == AppTab.TIMELINE || activeTab == AppTab.FLAMEGRAPH
+
     SnackbarStatusEffect(viewModel = viewModel, snackbarHost = snackbarHost)
     SearchBackHandler(viewModel = viewModel, onDismissSearch = dismissSearch)
 
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
-            containerColor = MaterialTheme.colorScheme.background,
+            containerColor = if (isTransparentCanvasTab) Color.Transparent else MaterialTheme.colorScheme.background,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             snackbarHost = {
                 SnackbarHost(
@@ -573,18 +767,22 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                     )
                     val showDetailPane = isExpanded && activeTab == AppTab.TIMELINE && hasTrace
 
-                    // Single permanent VulkanTimelineSurfaceView container — NEVER inside an `if`,
-                    // NEVER `View.GONE`, NEVER destroyed or recreated across tab switches.
+                    // Transparent viewport pane: aligns the native VulkanTimelineSurfaceView sibling
+                    // mounted underneath ComposeView in RootCanvasHostLayout (zero AndroidView).
                     Box(
                         modifier = Modifier
                             .weight(if (showDetailPane) 1.4f else 1f)
-                            .fillMaxHeight(),
+                            .fillMaxHeight()
+                            .onGloballyPositioned { coords ->
+                                val b = coords.boundsInRoot()
+                                rootHost.updateSurfaceFrame(
+                                    b.left.toInt(),
+                                    b.top.toInt(),
+                                    b.right.toInt(),
+                                    b.bottom.toInt(),
+                                )
+                            },
                     ) {
-                        VulkanSurfaceHost(
-                            viewModel = viewModel,
-                            onCanvasActionDown = onCanvasActionDown,
-                        )
-
                         ActiveTabOverlayHost(
                             activeTab = activeTab,
                             viewModel = viewModel,
@@ -594,6 +792,7 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                             onOpenTrace = openTracePicker,
                             onOpenAppPicker = openAppPicker,
                             onCanvasActionDown = onCanvasActionDown,
+                            onCanvasRectChanged = rootHost::updateCanvasInteractiveRect,
                             onClearFocusAndHideKeyboard = clearFocusAndHideKeyboard,
                             onTriggerSave = triggerSave,
                             onCopySelectedAppTxt = onCopySelectedAppTxt,
@@ -775,42 +974,6 @@ private fun WorkspaceNavRail(
 }
 
 @Composable
-private fun VulkanSurfaceHost(
-    viewModel: MainViewModel,
-    onCanvasActionDown: () -> Unit,
-) {
-    val lockedFlow = remember(viewModel) {
-        viewModel.state.map { s ->
-            val isCanvasTab = s.activeTab == AppTab.TIMELINE || s.activeTab == AppTab.FLAMEGRAPH
-            val hasTrace = s.summary != null
-            !isCanvasTab ||
-                s.isSearchFocused ||
-                s.showProcessPickerSheet ||
-                s.showCopyExportSheet ||
-                s.showCommandPalette ||
-                (!hasTrace && !s.isLoadingTrace)
-        }.distinctUntilChanged()
-    }
-    val surfaceInputLocked by lockedFlow.collectAsStateWithLifecycle(initialValue = true)
-    val onCanvasTapHitTest: (Float, Float) -> Unit = remember(viewModel) {
-        { x, y ->
-            if (viewModel.state.value.activeTab == AppTab.TIMELINE) {
-                viewModel.onVulkanHitTest(x, y)
-            }
-        }
-    }
-    VulkanTimelineSurfaceView(
-        modifier = Modifier.fillMaxSize(),
-        inputLocked = surfaceInputLocked,
-        onCanvasActionDown = onCanvasActionDown,
-        onSurfaceReady = viewModel::resubmitCurrentViewport,
-        onTapHitTest = onCanvasTapHitTest,
-        onViewportChanged = viewModel::onViewportGestureMoved,
-        onViewportSizeChanged = viewModel::updateViewportSizePx,
-    )
-}
-
-@Composable
 private fun ActiveTabOverlayHost(
     activeTab: AppTab,
     viewModel: MainViewModel,
@@ -820,6 +983,7 @@ private fun ActiveTabOverlayHost(
     onOpenTrace: () -> Unit,
     onOpenAppPicker: () -> Unit,
     onCanvasActionDown: () -> Unit,
+    onCanvasRectChanged: (left: Int, top: Int, right: Int, bottom: Int) -> Unit,
     onClearFocusAndHideKeyboard: () -> Unit,
     onTriggerSave: (ExportFormatSpec, String) -> Unit,
     onCopySelectedAppTxt: () -> Unit,
@@ -859,6 +1023,7 @@ private fun ActiveTabOverlayHost(
                 onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
                 onAskAiSlice = onAskAiSlice,
                 onCopySlice = viewModel::copySliceContext,
+                onCanvasRectChanged = onCanvasRectChanged,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -871,6 +1036,7 @@ private fun ActiveTabOverlayHost(
                 onPivotQueryChange = viewModel::setFlamePivotQuery,
                 onApplyPivot = onApplyFlamePivot,
                 onFilterFocusChanged = viewModel::setSearchFocused,
+                onCanvasRectChanged = onCanvasRectChanged,
                 modifier = Modifier.fillMaxSize(),
             )
         }

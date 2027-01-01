@@ -3,6 +3,7 @@
 #include <android/log.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 
@@ -334,17 +335,33 @@ void VkContext::save_pipeline_cache() const {
     if (device_ == VK_NULL_HANDLE || pipeline_cache_ == VK_NULL_HANDLE || pipeline_cache_path_.empty()) {
         return;
     }
+    bool expected = false;
+    if (!pipeline_cache_saved_once_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
     std::size_t sz = 0;
     if (vk_.vkGetPipelineCacheData(device_, pipeline_cache_, &sz, nullptr) != VK_SUCCESS || sz == 0) {
+        pipeline_cache_saved_once_.store(false, std::memory_order_release);
         return;
     }
     std::vector<char> bytes(sz);
-    if (vk_.vkGetPipelineCacheData(device_, pipeline_cache_, &sz, bytes.data()) != VK_SUCCESS) {
+    if (vk_.vkGetPipelineCacheData(device_, pipeline_cache_, &sz, bytes.data()) != VK_SUCCESS || sz == 0) {
+        pipeline_cache_saved_once_.store(false, std::memory_order_release);
         return;
     }
-    std::ofstream ofs(pipeline_cache_path_, std::ios::binary | std::ios::trunc);
-    if (ofs.is_open()) {
-        ofs.write(bytes.data(), static_cast<std::streamsize>(sz));
+    const std::string tmp_path = pipeline_cache_path_ + ".tmp";
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        pipeline_cache_saved_once_.store(false, std::memory_order_release);
+        return;
+    }
+    ofs.write(bytes.data(), static_cast<std::streamsize>(sz));
+    ofs.flush();
+    const bool ok = ofs.good();
+    ofs.close();
+    if (!ok || std::rename(tmp_path.c_str(), pipeline_cache_path_.c_str()) != 0) {
+        (void)std::remove(tmp_path.c_str());
+        pipeline_cache_saved_once_.store(false, std::memory_order_release);
     }
 }
 
@@ -710,7 +727,6 @@ void VkContext::shutdown() noexcept {
     if (device_ != VK_NULL_HANDLE && vk_.vkDeviceWaitIdle != nullptr) {
         vk_.vkDeviceWaitIdle(device_);
     }
-    save_pipeline_cache();
     detach_surface();
     if (timestamp_pool_ != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE) {
         vk_.vkDestroyQueryPool(device_, timestamp_pool_, nullptr);

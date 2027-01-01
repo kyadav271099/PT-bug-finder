@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -34,6 +35,8 @@ import androidx.compose.ui.unit.dp
 import com.perfetto.ptbugfinder.R
 import com.perfetto.ptbugfinder.ui.ExportFormatSpec
 import com.perfetto.ptbugfinder.ui.MainUiState
+
+private val FlatCardShape = RoundedCornerShape(8.dp)
 
 @Composable
 fun SqlPivotScreen(
@@ -138,8 +141,12 @@ fun SqlPivotScreen(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    item {
-                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
+                    item(key = "sql_hdr", contentType = "hdr") {
+                        Card(
+                            shape = FlatCardShape,
+                            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                        ) {
                             Text(
                                 text = state.sqlResult.columns.joinToString(" | "),
                                 style = MaterialTheme.typography.labelMedium,
@@ -194,8 +201,16 @@ fun SqlPivotScreen(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                items(state.pivotRows) { row ->
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+                items(
+                    items = state.pivotRows,
+                    key = { it.groupKey },
+                    contentType = { "pivot_row" },
+                ) { row ->
+                    Card(
+                        shape = FlatCardShape,
+                        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                    ) {
                         Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
                             Text(row.groupKey, style = MaterialTheme.typography.titleSmall, maxLines = 1)
                             Text(

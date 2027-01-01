@@ -44,6 +44,7 @@ const BUG_SCAN_DONE: u8 = 2;
 const BUG_SCAN_ERROR: u8 = 3;
 
 static LOGGER_INIT: Once = Once::new();
+static SQLITE_HEAP_LIMIT_INIT: Once = Once::new();
 static CACHE_DIR: OnceLock<Mutex<PathBuf>> = OnceLock::new();
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 static HANDLES: OnceLock<Mutex<AHashMap<i64, Arc<TraceHandle>>>> = OnceLock::new();
@@ -283,6 +284,7 @@ fn ensure_report(
                 .bug_scan_state
                 .store(BUG_SCAN_DONE, Ordering::Release);
         }
+        purge_allocator_pages();
     }
     Ok(report)
 }
@@ -446,6 +448,7 @@ fn spawn_load_job(display_name: String, source: LoadSource) -> Result<i64, Strin
                                     );
                                 }
                             }
+                            purge_allocator_pages();
                         });
                     if let Err(e) = scan_spawn {
                         handle
@@ -623,6 +626,12 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
                 *guard = base;
             }
         }
+        SQLITE_HEAP_LIMIT_INIT.call_once(|| {
+            // Softly cap SQLite heap to 16 MiB so large index sorters spill to SQLITE_TMPDIR
+            // before Scudo size-class-64 exhausts pages.
+            let prev = unsafe { rusqlite::ffi::sqlite3_soft_heap_limit64(16 * 1024 * 1024) };
+            log::info!("Configured sqlite3_soft_heap_limit64(16 MiB) (prev={prev})");
+        });
         let budget = RuntimeMemoryBudget::detect();
         log::info!(
             "PT bug finder Rust engine initialized: page={}B ram={}B sqlite_tmp={}",

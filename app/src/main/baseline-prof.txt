@@ -1,20 +1,27 @@
 # Baseline Profile for PT bug finder (com.perfetto.ptbugfinder).
 # Covers cold startup, JNI native bridge loading, ViewModel trace orchestration,
-# Vulkan SurfaceView attachment, gesture hot paths, and Compose UI lambdas.
+# native FrameLayout + Vulkan SurfaceView host, gesture hot paths, and Compose UI lambdas.
 
 # Broad hot-path wildcard rules so ART AOT-compiles app & Compose UI lambdas at install time.
 HSPLcom/perfetto/ptbugfinder/PTBugFinderApp;->**(**)**
 HSPLcom/perfetto/ptbugfinder/MainActivity**;->**(**)**
+HSPLcom/perfetto/ptbugfinder/RootCanvasHostLayout**;->**(**)**
 HSPLcom/perfetto/ptbugfinder/nativebridge/**;->**(**)**
 HSPLcom/perfetto/ptbugfinder/ui/**;->**(**)**
 HSPLcom/perfetto/ptbugfinder/storage/**;->**(**)**
 HSPLcom/perfetto/ptbugfinder/compat/**;->**(**)**
+
+# Compose text measurement, layout, and rendering hot paths to eliminate Baseline JIT spikes.
+HSPLandroidx/compose/foundation/text/**;->**(**)**
+HSPLandroidx/compose/ui/text/**;->**(**)**
+HSPLandroidx/compose/material3/Text**;->**(**)**
 
 # Explicit class descriptors for fast startup class loading / pre-initialization.
 Lcom/perfetto/ptbugfinder/PTBugFinderApp;
 Lcom/perfetto/ptbugfinder/PTBugFinderApp$Companion;
 Lcom/perfetto/ptbugfinder/MainActivity;
 Lcom/perfetto/ptbugfinder/MainActivityKt;
+Lcom/perfetto/ptbugfinder/RootCanvasHostLayout;
 Lcom/perfetto/ptbugfinder/nativebridge/NativeRustBridge;
 Lcom/perfetto/ptbugfinder/nativebridge/NativeRendererBridge;
 Lcom/perfetto/ptbugfinder/nativebridge/AiStreamCallback;
@@ -26,7 +33,7 @@ Lcom/perfetto/ptbugfinder/ui/ProcessItem;
 Lcom/perfetto/ptbugfinder/ui/BugFindingUi;
 Lcom/perfetto/ptbugfinder/ui/AnalysisReportUi;
 Lcom/perfetto/ptbugfinder/ui/PerfHudUi;
-Lcom/perfetto/ptbugfinder/ui/components/VulkanTimelineSurfaceViewKt;
+Lcom/perfetto/ptbugfinder/ui/components/VulkanTimelineSurfaceView;
 Lcom/perfetto/ptbugfinder/ui/components/CopyExportSheetKt;
 Lcom/perfetto/ptbugfinder/ui/screens/TimelineScreenKt;
 Lcom/perfetto/ptbugfinder/ui/screens/BugFinderScreenKt;

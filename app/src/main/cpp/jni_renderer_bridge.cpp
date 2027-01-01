@@ -234,11 +234,12 @@ public:
     bool upload_viewport(const void* data, std::size_t len) {
         std::shared_ptr<ptbf::vk::VkRenderer> local_renderer;
         {
-            std::lock_guard<std::mutex> lock(renderer_ptr_mu_);
-            local_renderer = renderer_;
+            std::unique_lock<std::mutex> lock(renderer_ptr_mu_, std::try_to_lock);
+            if (lock.owns_lock()) {
+                local_renderer = renderer_;
+            }
         }
 
-        const std::uint64_t gen_before = controller_.scene_generation();
         bool ok = false;
         if (local_renderer != nullptr) {
             ok = local_renderer->submit_viewport_buffer(data, len, controller_);
@@ -246,10 +247,8 @@ public:
             ok = submit_viewport_fallback(data, len);
         }
 
-        if (ok && controller_.scene_generation() != gen_before) {
-            std::lock_guard<std::mutex> lock(state_mu_);
-            consecutive_acquire_timeouts_ = 0u;
-            wake_render_thread(true);
+        if (ok) {
+            wake_fast();
         }
         return ok;
     }
@@ -267,15 +266,9 @@ public:
 
     void set_render_paused(bool paused) noexcept {
         render_paused_.store(paused, std::memory_order_release);
-        if (paused) {
-            reset_vsync_pacing();
-            std::lock_guard<std::mutex> lock(state_mu_);
-            wake_render_thread(true);
-        } else {
-            std::lock_guard<std::mutex> lock(state_mu_);
-            consecutive_acquire_timeouts_ = 0u;
-            controller_.bump_scene_generation();
-            wake_render_thread(true);
+        if (!paused) {
+            resume_needs_redraw_.store(true, std::memory_order_release);
+            wake_fast();
         }
     }
 
@@ -329,10 +322,25 @@ public:
         }
         controller_.trim_memory(level);
         {
-            std::lock_guard<std::mutex> lock(fallback_upload_mutex_);
-            for (auto& buf : fallback_staging_) {
-                if (buf.capacity() > ptbf::proto::kMaxViewportBufferBytes) {
-                    std::vector<std::uint8_t>().swap(buf);
+            std::unique_lock<std::mutex> lock(fallback_upload_mutex_, std::try_to_lock);
+            if (lock.owns_lock()) {
+                std::uint32_t active = kNoFallbackSlot;
+                std::uint32_t draining = kNoFallbackSlot;
+                std::uint32_t pending = kNoFallbackSlot;
+                {
+                    std::lock_guard<std::mutex> slot_lock(fallback_slot_mutex_);
+                    active = fallback_active_slot_;
+                    draining = fallback_draining_slot_;
+                    pending = fallback_pending_slot_;
+                }
+                for (std::uint32_t i = 0; i < kFallbackSlotCount; ++i) {
+                    if (i == active || i == draining || i == pending) {
+                        continue;
+                    }
+                    auto& buf = fallback_staging_[i];
+                    if (buf.capacity() > ptbf::proto::kMaxViewportBufferBytes) {
+                        std::vector<std::uint8_t>().swap(buf);
+                    }
                 }
             }
         }
@@ -352,7 +360,10 @@ private:
     enum class SurfaceOp { None, Attach, Resize, Detach };
 
     bool submit_viewport_fallback(const void* data, std::size_t byte_len) {
-        std::lock_guard<std::mutex> lock(fallback_upload_mutex_);
+        std::unique_lock<std::mutex> lock(fallback_upload_mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            return false;
+        }
 
         auto log_reject = [data, byte_len](ptbf::proto::ParseStatus status, const char* detail) {
             std::uint32_t magic = 0u;
@@ -385,16 +396,37 @@ private:
             return false;
         }
 
-        const std::size_t next_idx = fallback_staging_index_ ^ 1u;
-        auto& stage = fallback_staging_[next_idx];
-        stage.resize(pre_view.size);
-        std::memcpy(stage.data(), data, pre_view.size);
-
-        if (!controller_.upload_viewport_buffer_checked(stage.data(), stage.size(), &status, &detail)) {
-            log_reject(status, detail);
+        std::uint32_t write_idx = kNoFallbackSlot;
+        {
+            std::lock_guard<std::mutex> slot_lock(fallback_slot_mutex_);
+            for (std::uint32_t i = 0; i < kFallbackSlotCount; ++i) {
+                if (i != fallback_active_slot_ && i != fallback_draining_slot_ && i != fallback_pending_slot_) {
+                    write_idx = i;
+                    break;
+                }
+            }
+            if (write_idx == kNoFallbackSlot && fallback_pending_slot_ != kNoFallbackSlot &&
+                fallback_pending_slot_ != fallback_active_slot_ &&
+                fallback_pending_slot_ != fallback_draining_slot_) {
+                write_idx = fallback_pending_slot_;
+                fallback_pending_slot_ = kNoFallbackSlot;
+                has_fallback_pending_.store(false, std::memory_order_release);
+            }
+        }
+        if (write_idx == kNoFallbackSlot) {
             return false;
         }
-        fallback_staging_index_ = next_idx;
+
+        auto& stage = fallback_staging_[write_idx];
+        stage.resize(pre_view.size);
+        std::memcpy(stage.data(), data, pre_view.size);
+        fallback_sizes_[write_idx] = pre_view.size;
+
+        {
+            std::lock_guard<std::mutex> slot_lock(fallback_slot_mutex_);
+            fallback_pending_slot_ = write_idx;
+            has_fallback_pending_.store(true, std::memory_order_release);
+        }
 
         const auto now = std::chrono::steady_clock::now();
         const bool is_flame_buf = is_flamegraph_packet(pre_view.header);
@@ -407,7 +439,7 @@ private:
             fallback_last_logged_flame_mode_ = is_flame_buf;
             __android_log_print(
                 ANDROID_LOG_INFO, kRendTag,
-                "Viewport uploaded (staged pre-surface): mode=%s tracks=%u totalTracks=%u slices=%u flames=%u bytes=%zu",
+                "Viewport staged (pre-surface): mode=%s tracks=%u totalTracks=%u slices=%u flames=%u bytes=%zu",
                 is_flame_buf ? "flamegraph" : "timeline",
                 pre_view.header.track_count,
                 pre_view.header.total_track_count,
@@ -417,6 +449,38 @@ private:
             );
         }
         return true;
+    }
+
+    bool drain_fallback_viewport() {
+        if (!has_fallback_pending_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::uint32_t slot = kNoFallbackSlot;
+        std::size_t byte_len = 0u;
+        {
+            std::lock_guard<std::mutex> slot_lock(fallback_slot_mutex_);
+            if (fallback_pending_slot_ == kNoFallbackSlot) {
+                has_fallback_pending_.store(false, std::memory_order_release);
+                return false;
+            }
+            slot = fallback_pending_slot_;
+            fallback_pending_slot_ = kNoFallbackSlot;
+            fallback_draining_slot_ = slot;
+            byte_len = fallback_sizes_[slot];
+            has_fallback_pending_.store(false, std::memory_order_release);
+        }
+        ptbf::proto::ParseStatus status = ptbf::proto::ParseStatus::Ok;
+        const char* detail = "ok";
+        const bool ok = (byte_len > 0u && slot < kFallbackSlotCount &&
+                         controller_.upload_viewport_buffer_checked(fallback_staging_[slot].data(), byte_len, &status, &detail));
+        {
+            std::lock_guard<std::mutex> slot_lock(fallback_slot_mutex_);
+            if (ok) {
+                fallback_active_slot_ = slot;
+            }
+            fallback_draining_slot_ = kNoFallbackSlot;
+        }
+        return ok;
     }
 
     static int on_wake_fd(int fd, int /*events*/, void* /*data*/) noexcept {
@@ -513,10 +577,10 @@ private:
             cache_dir = cache_dir_;
         }
 
-        // Only shrink oversized SSBOs / flush pipeline cache under genuine memory pressure (level >= 40).
+        // Only shrink oversized SSBOs under genuine memory pressure (level >= 40).
+        // Pipeline cache is saved strictly once on ptbf-vk-render right after initial pipeline creation.
         if (trim_lvl >= 40 && renderer_ != nullptr) {
             renderer_->trim_buffers();
-            vk_ctx_.save_pipeline_cache();
         }
 
         if (op == SurfaceOp::Attach && new_win != nullptr) {
@@ -540,7 +604,10 @@ private:
                 }
                 if (local_renderer == nullptr) {
                     local_renderer = std::make_shared<ptbf::vk::VkRenderer>(vk_ctx_, atlas_);
-                    local_renderer->init();
+                    if (local_renderer->init()) {
+                        // Persist VkPipelineCache ONCE asynchronously on ptbf-vk-render (never on main/detach/pause).
+                        vk_ctx_.save_pipeline_cache();
+                    }
                     ptbf::vk::VkRenderer::verify_and_log_render_thread_name("init");
                     std::lock_guard<std::mutex> lock(renderer_ptr_mu_);
                     renderer_ = local_renderer;
@@ -723,6 +790,15 @@ private:
                 break;
             }
 
+            // Drain staged viewport buffers strictly on ptbf-vk-render (pre-surface fallback first
+            // to preserve chronological order across initial surface attach).
+            const bool drained_fb = drain_fallback_viewport();
+            const bool drained_vk = (renderer_ != nullptr) &&
+                                    renderer_->drain_pending_viewport_buffer(controller_);
+            if (drained_fb || drained_vk) {
+                consecutive_acquire_timeouts_ = 0u;
+            }
+
             // Seamless Timeline <-> Flamegraph switch: clear only transient CPU draw lists,
             // preserving swapchain, pipelines, SSBOs, and font atlas (zero stall).
             const std::int32_t switched_mode = pending_mode_switch_.exchange(-1, std::memory_order_acq_rel);
@@ -740,6 +816,11 @@ private:
             }
 
             const bool paused = render_paused_.load(std::memory_order_acquire);
+            if (!paused && resume_needs_redraw_.exchange(false, std::memory_order_acq_rel)) {
+                consecutive_acquire_timeouts_ = 0u;
+                reset_vsync_pacing();
+                controller_.bump_scene_generation();
+            }
             const bool attached = surface_attached_.load(std::memory_order_acquire) &&
                                   !detach_requested_.load(std::memory_order_acquire) &&
                                   vk_ctx_.has_swapchain() &&
@@ -942,9 +1023,17 @@ private:
     std::shared_ptr<ptbf::vk::VkRenderer> renderer_;
     ptbf::pacing::AdpfArrManager adpf_;
 
+    static constexpr std::uint32_t kFallbackSlotCount = 3u;
+    static constexpr std::uint32_t kNoFallbackSlot = 0xFFFFFFFFu;
+
     mutable std::mutex fallback_upload_mutex_;
-    std::array<std::vector<std::uint8_t>, 2> fallback_staging_{};
-    std::size_t fallback_staging_index_ = 0;
+    mutable std::mutex fallback_slot_mutex_;
+    std::array<std::vector<std::uint8_t>, kFallbackSlotCount> fallback_staging_{};
+    std::array<std::size_t, kFallbackSlotCount> fallback_sizes_{};
+    std::uint32_t fallback_active_slot_ = kNoFallbackSlot;
+    std::uint32_t fallback_draining_slot_ = kNoFallbackSlot;
+    std::uint32_t fallback_pending_slot_ = kNoFallbackSlot;
+    std::atomic<bool> has_fallback_pending_{ false };
     std::chrono::steady_clock::time_point fallback_last_log_time_{};
     bool fallback_has_logged_ = false;
     bool fallback_last_logged_flame_mode_ = false;
@@ -958,6 +1047,7 @@ private:
     std::atomic<bool> detach_requested_{ false };
     std::atomic<bool> surface_attached_{ false };
     std::atomic<bool> render_paused_{ false };
+    std::atomic<bool> resume_needs_redraw_{ false };
     std::atomic<bool> vsync_pending_{ false };
     std::atomic<bool> vsync_fired_{ false };
     std::atomic<std::int64_t> vsync_post_time_ns_{ 0 };
@@ -1165,7 +1255,11 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSetRenderP
     JNIEnv* /*env*/, jobject /*thiz*/, jboolean paused
 ) {
     try {
-        get_engine().set_render_paused(paused == JNI_TRUE);
+        RendererEngine* eng = g_engine_raw.load(std::memory_order_acquire);
+        if (eng == nullptr) {
+            return;
+        }
+        eng->set_render_paused(paused == JNI_TRUE);
     } catch (...) {
     }
 }

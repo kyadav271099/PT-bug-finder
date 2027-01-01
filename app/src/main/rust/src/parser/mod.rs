@@ -419,6 +419,10 @@ fn ingest_file(
                 )));
             }
             parse_chrome_trace_json(&buf, &mut sink, progress)?;
+            buf.clear();
+            buf.shrink_to(0);
+            drop(buf);
+            crate::models::purge_allocator_pages();
         }
         TraceFormat::Unknown => {
             let preview_hex: String = head

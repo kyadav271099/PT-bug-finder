@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -52,6 +53,8 @@ import com.perfetto.ptbugfinder.ui.BugFindingUi
 import com.perfetto.ptbugfinder.ui.MainUiState
 import com.perfetto.ptbugfinder.ui.ProcessItem
 import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
+
+private val FlatCardShape = RoundedCornerShape(8.dp)
 
 private val BUG_CATEGORIES = listOf(
     "ANR", "Jank", "Binder", "IO", "Memory", "Startup", "Crash", "CPU",
@@ -125,6 +128,7 @@ fun BugFinderScreen(
             }
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                shape = FlatCardShape,
                 elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.fillMaxWidth().testTag("health_score_card"),
@@ -167,6 +171,7 @@ fun BugFinderScreen(
         item(key = "plain_text_export_actions", contentType = "export_actions") {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                shape = FlatCardShape,
                 elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.fillMaxWidth().testTag("bug_export_actions_card"),
@@ -195,6 +200,7 @@ fun BugFinderScreen(
                             onCopySelectedAppTxt()
                         },
                         enabled = hasTrace && !state.isExporting,
+                        shape = FlatCardShape,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
@@ -219,6 +225,7 @@ fun BugFinderScreen(
                                 onExportSelectedAppTxt()
                             },
                             enabled = hasTrace && !state.isExporting,
+                            shape = FlatCardShape,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
@@ -235,6 +242,7 @@ fun BugFinderScreen(
                                 onShareBugsTxt()
                             },
                             enabled = hasTrace && !state.isExporting,
+                            shape = FlatCardShape,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
@@ -254,6 +262,7 @@ fun BugFinderScreen(
                             onExportAllAppsTxt()
                         },
                         enabled = hasTrace && !state.isExporting,
+                        shape = FlatCardShape,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
@@ -269,6 +278,7 @@ fun BugFinderScreen(
             item(key = "top_improvements", contentType = "improvements") {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                    shape = FlatCardShape,
                     elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                     modifier = Modifier.fillMaxWidth().testTag("top_improvements_card"),
                 ) {
@@ -313,6 +323,7 @@ fun BugFinderScreen(
                     FilterChip(
                         selected = state.severityFilter == key,
                         onClick = { onSeverityFilter(key) },
+                        shape = FlatCardShape,
                         label = { Text(label) },
                         modifier = Modifier
                             .heightIn(min = 48.dp)
@@ -330,6 +341,7 @@ fun BugFinderScreen(
                 FilterChip(
                     selected = state.categoryFilter == null,
                     onClick = { onCategoryFilter(null) },
+                    shape = FlatCardShape,
                     label = { Text("All Categories") },
                     modifier = Modifier.heightIn(min = 48.dp),
                 )
@@ -337,6 +349,7 @@ fun BugFinderScreen(
                     FilterChip(
                         selected = state.categoryFilter == cat,
                         onClick = { onCategoryFilter(if (state.categoryFilter == cat) null else cat) },
+                        shape = FlatCardShape,
                         label = { Text(cat) },
                         modifier = Modifier.heightIn(min = 48.dp),
                     )
@@ -348,6 +361,7 @@ fun BugFinderScreen(
             item(key = "empty_findings", contentType = "empty") {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                    shape = FlatCardShape,
                     elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -400,7 +414,7 @@ private fun ScanningAppHeaderBanner(
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = MaterialTheme.shapes.small,
+        shape = FlatCardShape,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -446,6 +460,7 @@ private fun ScanningAppHeaderBanner(
             }
             AssistChip(
                 onClick = onSwitchApp,
+                shape = FlatCardShape,
                 label = { Text("Switch App", maxLines = 1) },
                 modifier = Modifier
                     .heightIn(min = 48.dp)
@@ -483,6 +498,7 @@ private fun BugFindingCard(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        shape = FlatCardShape,
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier
@@ -503,7 +519,7 @@ private fun BugFindingCard(
             ) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    shape = MaterialTheme.shapes.small,
+                    shape = FlatCardShape,
                     tonalElevation = 0.dp,
                     shadowElevation = 0.dp,
                     modifier = Modifier.widthIn(min = 72.dp, max = 180.dp),
@@ -609,18 +625,21 @@ private fun BugFindingCard(
             ) {
                 FilledTonalButton(
                     onClick = onJump,
+                    shape = FlatCardShape,
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 ) {
                     Text(stringResource(R.string.action_jump_timeline), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 OutlinedButton(
                     onClick = onCopy,
+                    shape = FlatCardShape,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text("Copy", maxLines = 1)
                 }
                 OutlinedButton(
                     onClick = onAiFix,
+                    shape = FlatCardShape,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text("AI Fix", maxLines = 1)

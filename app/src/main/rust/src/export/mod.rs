@@ -17,7 +17,7 @@ use crate::models::{AnalysisReport, EngineError, EngineResult, PivotRequest, Tra
 use crate::query::{compute_pivot, run_sql};
 
 pub const CLIPBOARD_MAX_BYTES: usize = 350_000;
-const ENRICHMENT_BUDGET_MS: u64 = 800;
+const ENRICHMENT_BUDGET_MS: u64 = 1_000;
 const PER_FINDING_BUDGET_MS: u64 = 35;
 const MAX_ENRICHED_FINDINGS: usize = 25;
 const THREAD_STATE_LOOKBACK_NS: i64 = 2_000_000_000;
@@ -921,17 +921,63 @@ fn query_counter_stats_for_name(conn: &Connection, upid: i64, name: &str) -> (f6
     (first_val, peak_val, last_val)
 }
 
+/// Selects up to `max_count` findings stratified evenly across ALL categories so no single
+/// category can monopolize the deep enrichment budget.
 fn select_top_enriched_indices(
     items: &[&crate::models::BugFinding],
     max_count: usize,
 ) -> HashSet<usize> {
-    let mut ranked: Vec<(usize, crate::models::Severity, i64)> = items
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (i, f.severity, f.dur_ns.max(0)))
+    if max_count == 0 || items.is_empty() {
+        return HashSet::new();
+    }
+    if items.len() <= max_count {
+        return (0..items.len()).collect();
+    }
+    let mut by_cat: BTreeMap<&str, Vec<(usize, crate::models::Severity, i64)>> = BTreeMap::new();
+    for (i, f) in items.iter().enumerate() {
+        by_cat
+            .entry(f.category.as_str())
+            .or_default()
+            .push((i, f.severity, f.dur_ns.max(0)));
+    }
+    let mut buckets: Vec<Vec<(usize, crate::models::Severity, i64)>> = by_cat
+        .into_values()
+        .map(|mut list| {
+            list.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            list
+        })
         .collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
-    ranked.into_iter().take(max_count).map(|(i, _, _)| i).collect()
+    // Order category buckets by their highest-severity, longest-duration finding first.
+    buckets.sort_by(|a, b| {
+        b[0].1
+            .cmp(&a[0].1)
+            .then_with(|| b[0].2.cmp(&a[0].2))
+            .then_with(|| a[0].0.cmp(&b[0].0))
+    });
+
+    let mut selected: HashSet<usize> = HashSet::with_capacity(max_count);
+    let mut round = 0usize;
+    while selected.len() < max_count {
+        let mut picked_any = false;
+        for bucket in &buckets {
+            if let Some(&(idx, _, _)) = bucket.get(round) {
+                selected.insert(idx);
+                picked_any = true;
+                if selected.len() >= max_count {
+                    break;
+                }
+            }
+        }
+        if !picked_any {
+            break;
+        }
+        round += 1;
+    }
+    selected
 }
 
 /// Automatically picks the top active Android app `upid` when `target_upid` is absent or `<= 0`.
@@ -2528,7 +2574,6 @@ fn render_all_apps_bugs_txt(
         *enriched_so_far = enriched_so_far.saturating_add(enrich_set.len());
         let main_utid = resolve_main_utid(conn, upid);
         let mut stmts = EnrichmentStmts::prepare(conn, upid, &app_track_ids, presence);
-        let enrich_deadline = Instant::now() + Duration::from_millis(ENRICHMENT_BUDGET_MS);
         for (i, f) in items.iter().enumerate() {
             write_deep_finding(
                 buf,
@@ -2538,7 +2583,7 @@ fn render_all_apps_bugs_txt(
                 main_utid,
                 base_ts,
                 enrich_set.contains(&i),
-                enrich_deadline,
+                deadline,
                 &thread_meta,
                 &hotspot_map,
             );
@@ -2801,7 +2846,7 @@ mod tests {
                  INSERT INTO android_logs(ts, upid, utid, pid, tid, prio, tag, msg) VALUES
                     (1020000000, 1, 1, 1001, 1001, 6, 'AlphaTag', 'Alpha frame deadline missed'),
                     (1020000000, 2, 2, 2002, 2002, 6, 'BetaTag', 'BetaSecretCrashMessage');
-                 CREATE INDEX IF NOT EXISTS idx_slice_track_ts ON slice(track_id, ts, dur);
+                 CREATE INDEX IF NOT EXISTS idx_slice_track_ts ON slice(track_id, ts);
                  CREATE INDEX IF NOT EXISTS idx_state_utid_ts ON thread_state(utid, ts);
                  CREATE INDEX IF NOT EXISTS idx_counter_track_ts ON counter(track_id, ts);
                  CREATE INDEX IF NOT EXISTS idx_frame_upid_ts ON frame_timeline(upid, ts);

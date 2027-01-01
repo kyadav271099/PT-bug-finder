@@ -1,23 +1,19 @@
 package com.perfetto.ptbugfinder.ui.components
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.os.SystemClock
+import android.util.AttributeSet
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.viewinterop.AndroidView
 import com.perfetto.ptbugfinder.PTBugFinderApp
 import com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -30,365 +26,357 @@ private const val VIEWPORT_REFRESH_THROTTLE_MS = 32L
 private const val FLING_POLL_INTERVAL_MS = 48L
 private const val FLING_POLL_MAX_TICKS = 31 // ~1.5 s max momentum polling off the main thread.
 private const val FLING_STABLE_TICKS_TO_STOP = 3
+private const val SURFACE_SIZE_JITTER_PX = 2
 
 /**
- * Single permanent pure-Vulkan `SurfaceView` wrapper bound strictly to `NativeRendererBridge`.
+ * Plain pure-Vulkan `SurfaceView` hosted directly inside `RootCanvasHostLayout` (`FrameLayout`)
+ * as a native sibling underneath `ComposeView` — ZERO Compose `AndroidView` wrapper.
  *
- * Mounted unconditionally once in `MainActivity` across all tabs (`setZOrderOnTop(false)` and
- * `setZOrderMediaOverlay(false)`) so opaque Compose tab containers cleanly cover it without
- * destroying the underlying `Surface` or rebuilding the swapchain.
- *
- * Gesture deltas (`onScroll`, `onScale`, `onDoubleTap`, `onFling`) forward straight to lock-free
- * C++20 atomics with zero per-event allocations and throttle viewport refresh signals to at most
- * once every 32 ms. Inertial fling polling runs exclusively on the shared bounded compute
- * dispatcher (zero main-thread `postDelayed` loops) and cancels cleanly on touch, lock, or detach.
+ * Touch gestures (`onScroll`, `onScale`, `onDoubleTap`, `onFling`, `onLongPress`) are dispatched
+ * straight from `RootCanvasHostLayout.dispatchTouchEvent` into lock-free C++20 atomics,
+ * bypassing `AndroidComposeView` completely with zero per-event allocations.
  */
 @SuppressLint("ClickableViewAccessibility")
-@Composable
-fun VulkanTimelineSurfaceView(
-    modifier: Modifier = Modifier,
-    rendererKey: Long = 1L,
-    inputLocked: Boolean = false,
-    onCanvasActionDown: () -> Unit = {},
-    onSurfaceReady: () -> Unit = {},
-    onTapHitTest: (xPx: Float, yPx: Float) -> Unit = { _, _ -> },
-    onViewportChanged: () -> Unit = {},
-    onViewportSizeChanged: (widthPx: Float, heightPx: Float) -> Unit = { _, _ -> },
-) {
-    val currentInputLocked by rememberUpdatedState(inputLocked)
-    val currentOnCanvasActionDown by rememberUpdatedState(onCanvasActionDown)
-    val currentOnSurfaceReady by rememberUpdatedState(onSurfaceReady)
-    val currentOnTapHitTest by rememberUpdatedState(onTapHitTest)
-    val currentOnViewportChanged by rememberUpdatedState(onViewportChanged)
-    val currentOnViewportSizeChanged by rememberUpdatedState(onViewportSizeChanged)
+class VulkanTimelineSurfaceView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0,
+) : SurfaceView(context, attrs, defStyleAttr),
+    SurfaceHolder.Callback,
+    View.OnAttachStateChangeListener {
 
-    key(rendererKey, NativeRendererBridge.isLoaded) {
-        AndroidView(
-            modifier = modifier.testTag("vulkan_timeline_surface"),
-            factory = { context ->
-                val uiDensity = context.resources.displayMetrics.density.coerceIn(1f, 6f)
-                SurfaceView(context).apply {
-                    setWillNotDraw(true)
-                    setZOrderMediaOverlay(false)
-                    setZOrderOnTop(false)
+    var onCanvasActionDown: () -> Unit = {}
+    var onSurfaceReady: () -> Unit = {}
+    var onTapHitTest: (xPx: Float, yPx: Float) -> Unit = { _, _ -> }
+    var onViewportChanged: () -> Unit = {}
+    var onViewportSizeChanged: (widthPx: Float, heightPx: Float) -> Unit = { _, _ -> }
 
-                    val holderState = SurfaceViewState()
-                    var lastReportedW = -1
-                    var lastReportedH = -1
-                    var lastReportedDensity = -1f
-                    var surfaceAttached = false
+    private val flingScope: CoroutineScope =
+        CoroutineScope(SupervisorJob() + PTBugFinderApp.boundedComputeDispatcher)
+    private val lastRefreshSignalMs: AtomicLong = AtomicLong(0L)
+    private var flingJob: Job? = null
+    private val flingBounds = LongArray(6)
 
-                    fun signalViewportRefreshIfDue(alreadyConfirmed: Boolean = false) {
-                        val now = SystemClock.uptimeMillis()
-                        val prev = holderState.lastRefreshSignalMs.get()
-                        if (now - prev < VIEWPORT_REFRESH_THROTTLE_MS) {
-                            return
-                        }
-                        if (alreadyConfirmed || NativeRendererBridge.nativeNeedsViewportRefresh()) {
-                            if (holderState.lastRefreshSignalMs.compareAndSet(prev, now)) {
-                                currentOnViewportChanged()
-                            }
-                        }
-                    }
+    private var inputLocked: Boolean = true
+    private var areaSelectActive: Boolean = false
+    private var surfaceAttached: Boolean = false
+    private var lastReportedW: Int = -1
+    private var lastReportedH: Int = -1
+    private var lastReportedDensity: Float = -1f
+    private var released: Boolean = false
 
-                    fun cancelFlingPoll() {
-                        holderState.cancelFlingPoll()
-                    }
+    private val scaleDetector: ScaleGestureDetector
+    private val gestureDetector: GestureDetector
 
-                    fun startFlingPoll() {
-                        holderState.cancelFlingPoll()
-                        val bounds = LongArray(6)
-                        holderState.flingJob = holderState.flingScope.launch {
-                            var stableTicks = 0
-                            var lastStartNs = Long.MIN_VALUE
-                            var lastEndNs = Long.MIN_VALUE
-                            var lastScrollBits = Long.MIN_VALUE
-                            repeat(FLING_POLL_MAX_TICKS) {
-                                delay(FLING_POLL_INTERVAL_MS)
-                                if (!isActive || !isAttachedToWindow || !NativeRendererBridge.isLoaded || currentInputLocked) {
-                                    return@launch
-                                }
-                                NativeRendererBridge.nativeGetViewportWindow(bounds)
-                                val startNs = bounds[0]
-                                val endNs = bounds[1]
-                                val scrollBits = bounds[2]
-                                if (bounds[5] != 0L) {
-                                    signalViewportRefreshIfDue(alreadyConfirmed = true)
-                                }
-                                if (startNs == lastStartNs && endNs == lastEndNs && scrollBits == lastScrollBits) {
-                                    stableTicks++
-                                    if (stableTicks >= FLING_STABLE_TICKS_TO_STOP) {
-                                        return@launch
-                                    }
-                                } else {
-                                    stableTicks = 0
-                                    lastStartNs = startNs
-                                    lastEndNs = endNs
-                                    lastScrollBits = scrollBits
-                                }
-                            }
-                        }
-                    }
+    init {
+        setWillNotDraw(true)
+        setZOrderMediaOverlay(false)
+        setZOrderOnTop(false)
+        isEnabled = !inputLocked
 
-                    val attachListener = object : View.OnAttachStateChangeListener {
-                        override fun onViewAttachedToWindow(v: View) = Unit
-
-                        override fun onViewDetachedFromWindow(v: View) {
-                            cancelFlingPoll()
-                        }
-                    }
-
-                    val callback = object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(holder: SurfaceHolder) {
-                            if (!NativeRendererBridge.isLoaded) return
-                            val w = width.coerceAtLeast(1)
-                            val h = height.coerceAtLeast(1)
-                            if (w > 1 && h > 1) {
-                                currentOnViewportSizeChanged(w.toFloat(), h.toFloat())
-                                lastReportedW = w
-                                lastReportedH = h
-                                lastReportedDensity = resources.displayMetrics.density.coerceIn(1f, 6f)
-                            }
-                            if (!surfaceAttached && holder.surface != null && holder.surface.isValid) {
-                                surfaceAttached = true
-                                NativeRendererBridge.nativeSurfaceCreated(holder.surface, w, h)
-                                currentOnSurfaceReady()
-                            }
-                        }
-
-                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                            if (!NativeRendererBridge.isLoaded) return
-                            if (width <= 1 || height <= 1) return
-                            val d = resources.displayMetrics.density.coerceIn(1f, 6f)
-                            if (surfaceAttached && width == lastReportedW && height == lastReportedH && d == lastReportedDensity) {
-                                return
-                            }
-                            lastReportedW = width
-                            lastReportedH = height
-                            lastReportedDensity = d
-                            currentOnViewportSizeChanged(width.toFloat(), height.toFloat())
-                            if (!surfaceAttached && holder.surface != null && holder.surface.isValid) {
-                                surfaceAttached = true
-                                NativeRendererBridge.nativeSurfaceCreated(holder.surface, width, height)
-                            } else {
-                                NativeRendererBridge.nativeSurfaceChanged(width, height, d)
-                            }
-                            currentOnSurfaceReady()
-                        }
-
-                        override fun surfaceDestroyed(holder: SurfaceHolder) {
-                            cancelFlingPoll()
-                            surfaceAttached = false
-                            lastReportedW = -1
-                            lastReportedH = -1
-                            lastReportedDensity = -1f
-                            holderState.lastRefreshSignalMs.set(0L)
-                            if (NativeRendererBridge.isLoaded) {
-                                NativeRendererBridge.nativeSurfaceDestroyed()
-                            }
-                        }
-                    }
-
-                    holderState.callback = callback
-                    holderState.attachListener = attachListener
-                    holderState.lastInputLocked = currentInputLocked
-                    tag = holderState
-                    addOnAttachStateChangeListener(attachListener)
-                    holder.addCallback(callback)
-
-                    // Attach immediately if a valid surface already exists when the factory executes.
-                    if (holder.surface != null && holder.surface.isValid && width > 1 && height > 1 && NativeRendererBridge.isLoaded) {
-                        surfaceAttached = true
-                        lastReportedW = width
-                        lastReportedH = height
-                        lastReportedDensity = uiDensity
-                        currentOnViewportSizeChanged(width.toFloat(), height.toFloat())
-                        NativeRendererBridge.nativeSurfaceCreated(holder.surface, width, height)
-                        currentOnSurfaceReady()
-                    }
-
-                    var areaSelectActive = false
-                    val scaleDetector = ScaleGestureDetector(
-                        context,
-                        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                            override fun onScale(detector: ScaleGestureDetector): Boolean {
-                                if (currentInputLocked || !NativeRendererBridge.isLoaded) return false
-                                cancelFlingPoll()
-                                NativeRendererBridge.nativeOnPinchZoom(detector.focusX, detector.scaleFactor)
-                                signalViewportRefreshIfDue()
-                                return true
-                            }
-                        },
-                    )
-                    val gestureDetector = GestureDetector(
-                        context,
-                        object : GestureDetector.SimpleOnGestureListener() {
-                            override fun onDown(e: MotionEvent): Boolean {
-                                if (!currentInputLocked) {
-                                    cancelFlingPoll()
-                                    return true
-                                }
-                                return false
-                            }
-
-                            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                                if (currentInputLocked) return false
-                                currentOnTapHitTest(e.x, e.y)
-                                return true
-                            }
-
-                            override fun onDoubleTap(e: MotionEvent): Boolean {
-                                if (currentInputLocked || !NativeRendererBridge.isLoaded) return false
-                                cancelFlingPoll()
-                                NativeRendererBridge.nativeOnPinchZoom(e.x, 2.0f)
-                                signalViewportRefreshIfDue()
-                                return true
-                            }
-
-                            override fun onLongPress(e: MotionEvent) {
-                                if (!currentInputLocked && NativeRendererBridge.isLoaded) {
-                                    cancelFlingPoll()
-                                    areaSelectActive = true
-                                    NativeRendererBridge.nativeAreaSelect(
-                                        NativeRendererBridge.AREA_SELECT_START,
-                                        e.x,
-                                        e.y,
-                                    )
-                                }
-                            }
-
-                            override fun onScroll(
-                                e1: MotionEvent?,
-                                e2: MotionEvent,
-                                distanceX: Float,
-                                distanceY: Float,
-                            ): Boolean {
-                                if (currentInputLocked || !NativeRendererBridge.isLoaded) return false
-                                if (areaSelectActive) {
-                                    NativeRendererBridge.nativeAreaSelect(
-                                        NativeRendererBridge.AREA_SELECT_UPDATE,
-                                        e2.x,
-                                        e2.y,
-                                    )
-                                } else {
-                                    // Android distanceX/distanceY is opposite finger delta; nativeOnPan expects (dx, dy).
-                                    NativeRendererBridge.nativeOnPan(-distanceX, -distanceY)
-                                    signalViewportRefreshIfDue()
-                                }
-                                return true
-                            }
-
-                            override fun onFling(
-                                e1: MotionEvent?,
-                                e2: MotionEvent,
-                                velocityX: Float,
-                                velocityY: Float,
-                            ): Boolean {
-                                if (!currentInputLocked && NativeRendererBridge.isLoaded && !areaSelectActive) {
-                                    NativeRendererBridge.nativeOnFling(velocityX, velocityY)
-                                    signalViewportRefreshIfDue()
-                                    startFlingPoll()
-                                }
-                                return true
-                            }
-                        },
-                    )
-
-                    setOnTouchListener { v, event ->
-                        val action = event.actionMasked
-                        if (action == MotionEvent.ACTION_DOWN) {
-                            // Dismiss lingering search/filter focus & cursor popup even when input is locked.
-                            currentOnCanvasActionDown()
-                        }
-                        if (currentInputLocked) {
-                            cancelFlingPoll()
-                            v.parent?.requestDisallowInterceptTouchEvent(false)
-                            if (areaSelectActive) {
-                                areaSelectActive = false
-                                if (NativeRendererBridge.isLoaded) {
-                                    NativeRendererBridge.nativeAreaSelect(
-                                        NativeRendererBridge.AREA_SELECT_CLEAR,
-                                        event.x,
-                                        event.y,
-                                    )
-                                }
-                            }
-                            return@setOnTouchListener false
-                        }
-                        when (action) {
-                            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                                v.parent?.requestDisallowInterceptTouchEvent(true)
-                            }
-                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                v.parent?.requestDisallowInterceptTouchEvent(false)
-                            }
-                        }
-                        scaleDetector.onTouchEvent(event)
-                        if (!scaleDetector.isInProgress) {
-                            gestureDetector.onTouchEvent(event)
-                        }
-                        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                            if (areaSelectActive) {
-                                areaSelectActive = false
-                                if (NativeRendererBridge.isLoaded) {
-                                    NativeRendererBridge.nativeAreaSelect(
-                                        NativeRendererBridge.AREA_SELECT_FINISH,
-                                        event.x,
-                                        event.y,
-                                    )
-                                }
-                            } else if (NativeRendererBridge.isLoaded && NativeRendererBridge.nativeNeedsViewportRefresh()) {
-                                // Flush any trailing refresh that fell inside the 32 ms drag throttle window.
-                                holderState.lastRefreshSignalMs.set(SystemClock.uptimeMillis())
-                                currentOnViewportChanged()
-                            }
-                        }
-                        true
-                    }
-                }
-            },
-            update = { view ->
-                val stateTag = view.tag as? SurfaceViewState
-                val locked = currentInputLocked
-                if (stateTag == null || stateTag.lastInputLocked != locked) {
-                    stateTag?.lastInputLocked = locked
-                    if (locked) {
-                        stateTag?.cancelFlingPoll()
-                    }
-                    if (NativeRendererBridge.isLoaded) {
-                        NativeRendererBridge.nativeSetInputLocked(locked)
-                    }
-                    view.isEnabled = !locked
-                }
-            },
-            onRelease = { view ->
-                val stateTag = view.tag as? SurfaceViewState
-                stateTag?.cancelFlingPoll()
-                stateTag?.flingScope?.cancel()
-                stateTag?.attachListener?.let { view.removeOnAttachStateChangeListener(it) }
-                stateTag?.callback?.let { view.holder.removeCallback(it) }
-                view.tag = null
-                view.parent?.requestDisallowInterceptTouchEvent(false)
-                view.setOnTouchListener(null)
-                if (NativeRendererBridge.isLoaded) {
-                    NativeRendererBridge.nativeSetInputLocked(false)
-                    NativeRendererBridge.nativeDetachSurface()
+        scaleDetector = ScaleGestureDetector(
+            context,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    if (inputLocked || !NativeRendererBridge.isLoaded) return false
+                    stopFlingPoll()
+                    NativeRendererBridge.nativeOnPinchZoom(detector.focusX, detector.scaleFactor)
+                    signalViewportRefreshIfDue()
+                    return true
                 }
             },
         )
+
+        gestureDetector = GestureDetector(
+            context,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean {
+                    if (!inputLocked) {
+                        stopFlingPoll()
+                        return true
+                    }
+                    return false
+                }
+
+                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    if (inputLocked) return false
+                    performClick()
+                    onTapHitTest(e.x, e.y)
+                    return true
+                }
+
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    if (inputLocked || !NativeRendererBridge.isLoaded) return false
+                    stopFlingPoll()
+                    NativeRendererBridge.nativeOnPinchZoom(e.x, 2.0f)
+                    signalViewportRefreshIfDue()
+                    return true
+                }
+
+                override fun onLongPress(e: MotionEvent) {
+                    if (!inputLocked && NativeRendererBridge.isLoaded) {
+                        stopFlingPoll()
+                        areaSelectActive = true
+                        NativeRendererBridge.nativeAreaSelect(
+                            NativeRendererBridge.AREA_SELECT_START,
+                            e.x,
+                            e.y,
+                        )
+                    }
+                }
+
+                override fun onScroll(
+                    e1: MotionEvent?,
+                    e2: MotionEvent,
+                    distanceX: Float,
+                    distanceY: Float,
+                ): Boolean {
+                    if (inputLocked || !NativeRendererBridge.isLoaded) return false
+                    if (areaSelectActive) {
+                        NativeRendererBridge.nativeAreaSelect(
+                            NativeRendererBridge.AREA_SELECT_UPDATE,
+                            e2.x,
+                            e2.y,
+                        )
+                    } else {
+                        // Android distanceX/distanceY is opposite finger delta; nativeOnPan expects (dx, dy).
+                        NativeRendererBridge.nativeOnPan(-distanceX, -distanceY)
+                        signalViewportRefreshIfDue()
+                    }
+                    return true
+                }
+
+                override fun onFling(
+                    e1: MotionEvent?,
+                    e2: MotionEvent,
+                    velocityX: Float,
+                    velocityY: Float,
+                ): Boolean {
+                    if (!inputLocked && NativeRendererBridge.isLoaded && !areaSelectActive) {
+                        NativeRendererBridge.nativeOnFling(velocityX, velocityY)
+                        signalViewportRefreshIfDue()
+                        startFlingPoll()
+                    }
+                    return true
+                }
+            },
+        )
+
+        addOnAttachStateChangeListener(this)
+        holder.addCallback(this)
+
+        if (holder.surface != null && holder.surface.isValid && width > 1 && height > 1 && NativeRendererBridge.isLoaded) {
+            attachCurrentSurface(holder, width, height)
+        }
     }
-}
 
-private class SurfaceViewState {
-    val flingScope: CoroutineScope = CoroutineScope(SupervisorJob() + PTBugFinderApp.boundedComputeDispatcher)
-    val lastRefreshSignalMs: AtomicLong = AtomicLong(0L)
-    var flingJob: Job? = null
-    var callback: SurfaceHolder.Callback? = null
-    var attachListener: View.OnAttachStateChangeListener? = null
-    var lastInputLocked: Boolean = false
+    fun setInputLocked(locked: Boolean) {
+        if (inputLocked == locked) return
+        inputLocked = locked
+        if (locked) {
+            stopFlingPoll()
+            if (areaSelectActive) {
+                areaSelectActive = false
+                if (NativeRendererBridge.isLoaded) {
+                    NativeRendererBridge.nativeAreaSelect(
+                        NativeRendererBridge.AREA_SELECT_CLEAR,
+                        0f,
+                        0f,
+                    )
+                }
+            }
+        }
+        if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeSetInputLocked(locked)
+        }
+        isEnabled = !locked
+    }
 
-    fun cancelFlingPoll() {
+    fun stopFlingPoll() {
         flingJob?.cancel()
         flingJob = null
+    }
+
+    fun release() {
+        if (released) return
+        released = true
+        stopFlingPoll()
+        flingScope.cancel()
+        removeOnAttachStateChangeListener(this)
+        holder.removeCallback(this)
+        parent?.requestDisallowInterceptTouchEvent(false)
+        if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeSetInputLocked(false)
+            NativeRendererBridge.nativeDetachSurface()
+        }
+        surfaceAttached = false
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            onCanvasActionDown()
+        }
+        if (inputLocked) {
+            stopFlingPoll()
+            parent?.requestDisallowInterceptTouchEvent(false)
+            if (areaSelectActive) {
+                areaSelectActive = false
+                if (NativeRendererBridge.isLoaded) {
+                    NativeRendererBridge.nativeAreaSelect(
+                        NativeRendererBridge.AREA_SELECT_CLEAR,
+                        event.x,
+                        event.y,
+                    )
+                }
+            }
+            return false
+        }
+        when (action) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
+        }
+        scaleDetector.onTouchEvent(event)
+        if (!scaleDetector.isInProgress) {
+            gestureDetector.onTouchEvent(event)
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            if (areaSelectActive) {
+                areaSelectActive = false
+                if (NativeRendererBridge.isLoaded) {
+                    NativeRendererBridge.nativeAreaSelect(
+                        NativeRendererBridge.AREA_SELECT_FINISH,
+                        event.x,
+                        event.y,
+                    )
+                }
+            } else if (NativeRendererBridge.isLoaded && NativeRendererBridge.nativeNeedsViewportRefresh()) {
+                // Flush any trailing refresh that fell inside the 32 ms drag throttle window.
+                lastRefreshSignalMs.set(SystemClock.uptimeMillis())
+                onViewportChanged()
+            }
+        }
+        return true
+    }
+
+    override fun onViewAttachedToWindow(v: View) = Unit
+
+    override fun onViewDetachedFromWindow(v: View) {
+        stopFlingPoll()
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        if (released || !NativeRendererBridge.isLoaded) return
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        if (!surfaceAttached && holder.surface != null && holder.surface.isValid) {
+            attachCurrentSurface(holder, w, h)
+        }
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (released || !NativeRendererBridge.isLoaded) return
+        if (width <= 1 || height <= 1) return
+        val d = resources.displayMetrics.density.coerceIn(1f, 6f)
+        // Ignore spurious WindowInsets/IME <= 2 px jitter so Flamegraph/Timeline never churns.
+        if (surfaceAttached &&
+            abs(width - lastReportedW) <= SURFACE_SIZE_JITTER_PX &&
+            abs(height - lastReportedH) <= SURFACE_SIZE_JITTER_PX &&
+            d == lastReportedDensity
+        ) {
+            return
+        }
+        lastReportedW = width
+        lastReportedH = height
+        lastReportedDensity = d
+        onViewportSizeChanged(width.toFloat(), height.toFloat())
+        if (!surfaceAttached && holder.surface != null && holder.surface.isValid) {
+            surfaceAttached = true
+            NativeRendererBridge.nativeSurfaceCreated(holder.surface, width, height)
+        } else {
+            NativeRendererBridge.nativeSurfaceChanged(width, height, d)
+        }
+        onSurfaceReady()
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        stopFlingPoll()
+        surfaceAttached = false
+        lastReportedW = -1
+        lastReportedH = -1
+        lastReportedDensity = -1f
+        lastRefreshSignalMs.set(0L)
+        if (NativeRendererBridge.isLoaded) {
+            NativeRendererBridge.nativeSurfaceDestroyed()
+        }
+    }
+
+    private fun attachCurrentSurface(holder: SurfaceHolder, w: Int, h: Int) {
+        val d = resources.displayMetrics.density.coerceIn(1f, 6f)
+        if (w > 1 && h > 1) {
+            lastReportedW = w
+            lastReportedH = h
+            lastReportedDensity = d
+            onViewportSizeChanged(w.toFloat(), h.toFloat())
+        }
+        surfaceAttached = true
+        NativeRendererBridge.nativeSurfaceCreated(holder.surface, w, h)
+        onSurfaceReady()
+    }
+
+    private fun signalViewportRefreshIfDue(alreadyConfirmed: Boolean = false) {
+        val now = SystemClock.uptimeMillis()
+        val prev = lastRefreshSignalMs.get()
+        if (now - prev < VIEWPORT_REFRESH_THROTTLE_MS) {
+            return
+        }
+        if (alreadyConfirmed || NativeRendererBridge.nativeNeedsViewportRefresh()) {
+            if (lastRefreshSignalMs.compareAndSet(prev, now)) {
+                onViewportChanged()
+            }
+        }
+    }
+
+    private fun startFlingPoll() {
+        stopFlingPoll()
+        flingJob = flingScope.launch {
+            var stableTicks = 0
+            var lastStartNs = Long.MIN_VALUE
+            var lastEndNs = Long.MIN_VALUE
+            var lastScrollBits = Long.MIN_VALUE
+            repeat(FLING_POLL_MAX_TICKS) {
+                delay(FLING_POLL_INTERVAL_MS)
+                if (!isActive || released || !isAttachedToWindow || !NativeRendererBridge.isLoaded || inputLocked) {
+                    return@launch
+                }
+                NativeRendererBridge.nativeGetViewportWindow(flingBounds)
+                val startNs = flingBounds[0]
+                val endNs = flingBounds[1]
+                val scrollBits = flingBounds[2]
+                if (flingBounds[5] != 0L) {
+                    signalViewportRefreshIfDue(alreadyConfirmed = true)
+                }
+                if (startNs == lastStartNs && endNs == lastEndNs && scrollBits == lastScrollBits) {
+                    stableTicks++
+                    if (stableTicks >= FLING_STABLE_TICKS_TO_STOP) {
+                        return@launch
+                    }
+                } else {
+                    stableTicks = 0
+                    lastStartNs = startNs
+                    lastEndNs = endNs
+                    lastScrollBits = scrollBits
+                }
+            }
+        }
     }
 }

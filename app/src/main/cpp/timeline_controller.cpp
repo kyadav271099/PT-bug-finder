@@ -25,7 +25,7 @@ constexpr std::uint32_t kHeaderFlagFlamegraphOnly = 1u;
 
 constexpr double kPxFixedScale = 1024.0;
 constexpr double kLogZoomFixedScale = 1'048'576.0;
-constexpr float kFlingStopSpeedPxS = 35.0f;
+constexpr float kFlingStopSpeedPxS = 40.0f;
 constexpr double kCameraChangeThresholdPx = 0.25;
 
 inline std::uint64_t fnv1a_hash64(const void* data, std::size_t len) noexcept {
@@ -1266,7 +1266,7 @@ bool TimelineController::step_physics(float dt_sec) noexcept {
             scene_changed = true;
         }
 
-        const float decay = std::exp(-5.5f * dt);
+        const float decay = std::exp(-6.5f * dt);
         vel_x_px_s_ *= decay;
         vel_y_px_s_ *= decay;
         if (std::hypot(vel_x_px_s_, vel_y_px_s_) < kFlingStopSpeedPxS) {

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -32,6 +33,8 @@ import com.perfetto.ptbugfinder.ui.ExportFormatSpec
 import com.perfetto.ptbugfinder.ui.MainUiState
 import com.perfetto.ptbugfinder.ui.TokenBudgetOption
 import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
+
+private val FlatCardShape = RoundedCornerShape(8.dp)
 
 @Composable
 fun AiAssistantScreen(
@@ -64,6 +67,8 @@ fun AiAssistantScreen(
         if (state.needsLocalNetworkPermission) {
             item {
                 Card(
+                    shape = FlatCardShape,
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -104,7 +109,11 @@ fun AiAssistantScreen(
         }
 
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+            Card(
+                shape = FlatCardShape,
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            ) {
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -222,6 +231,8 @@ fun AiAssistantScreen(
         if (state.aiResponseText.isNotEmpty()) {
             item {
                 Card(
+                    shape = FlatCardShape,
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                     modifier = Modifier.fillMaxWidth().testTag("ai_response_card"),
                 ) {

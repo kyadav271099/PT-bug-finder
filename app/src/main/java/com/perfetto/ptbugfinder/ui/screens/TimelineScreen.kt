@@ -55,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +64,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
@@ -119,6 +122,7 @@ fun TimelineScreen(
     onToggleAppsOnly: (Boolean) -> Unit,
     onAskAiSlice: (SliceDetailUi) -> Unit,
     onCopySlice: (SliceDetailUi) -> Unit,
+    onCanvasRectChanged: (left: Int, top: Int, right: Int, bottom: Int) -> Unit = { _, _, _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val hasTrace = state.summary != null
@@ -129,6 +133,9 @@ fun TimelineScreen(
 
     Box(modifier = modifier.fillMaxSize()) {
         if (!hasTrace && !state.isLoadingTrace) {
+            LaunchedEffect(Unit) {
+                onCanvasRectChanged(0, 0, 0, 0)
+            }
             Surface(
                 color = MaterialTheme.colorScheme.background,
                 tonalElevation = 0.dp,
@@ -155,15 +162,29 @@ fun TimelineScreen(
                 )
             }
 
-            // Bottom overlay stack keeps the top Vulkan time ruler & native live HUD pill 100% uncovered
-            // and prevents TargetAppPickerBar from resizing the permanent Vulkan SurfaceView on load.
             Column(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
+                    .fillMaxSize()
                     .padding(start = if (sidebarOpen) 248.dp else 0.dp),
-                verticalArrangement = Arrangement.Bottom,
             ) {
+                // Uncovered transparent slot: RootCanvasHostLayout dispatches pan/zoom/tap directly to
+                // VulkanTimelineSurfaceView inside these bounds, bypassing ComposeView completely.
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .onGloballyPositioned { coords ->
+                            val b = coords.boundsInRoot()
+                            onCanvasRectChanged(b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt())
+                        },
+                )
+
+                // Bottom overlay stack keeps the top Vulkan time ruler & native live HUD pill 100% uncovered
+                // and prevents TargetAppPickerBar from resizing the permanent Vulkan SurfaceView on load.
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.Bottom,
+                ) {
                 if (hasTrace || state.processes.isNotEmpty()) {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -228,6 +249,7 @@ fun TimelineScreen(
                         },
                     )
                 }
+            }
             }
         }
 

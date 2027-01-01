@@ -74,7 +74,7 @@ bool VkRenderer::init() {
     name_current_render_thread();
     __android_log_print(
         ANDROID_LOG_INFO, kTag,
-        "Vulkan renderer initialized (2-buffered SSBOs, <=3 draw calls/frame, 16ms timeouts)"
+        "Vulkan renderer initialized (1-frame-in-flight SSBOs, <=3 draw calls/frame, 12ms fence guard)"
     );
     return true;
 }
@@ -810,25 +810,9 @@ FrameRenderStatus VkRenderer::render_frame_ex(
     VkDevice dev = ctx_.device();
     auto& fr = frames_[frame_index_];
 
-    // Strict single-in-flight backpressure guard: wait on the most recently submitted frame
-    // fence (16 ms timeout) BEFORE calling vkAcquireNextImageKHR so at most 1 GPU frame is
-    // in flight on top of SurfaceFlinger's BLAST swapchain queue.
-    if (last_submitted_slot_ >= 0 &&
-        static_cast<std::uint32_t>(last_submitted_slot_) < kMaxFramesInFlight) {
-        auto& prev_fr = frames_[static_cast<std::size_t>(last_submitted_slot_)];
-        if (prev_fr.fence_submitted) {
-            const VkResult prev_wait = vk.vkWaitForFences(dev, 1, &prev_fr.in_flight, VK_TRUE, kFenceTimeoutNs);
-            if (prev_wait == VK_TIMEOUT || prev_wait == VK_NOT_READY) {
-                return FrameRenderStatus::TimedOut;
-            }
-            if (prev_wait != VK_SUCCESS) {
-                return FrameRenderStatus::Error;
-            }
-            prev_fr.fence_submitted = false;
-        }
-    }
-
-    // Non-blocking 16 ms per-frame fence wait before touching command buffer or SSBOs.
+    // Strict 1-frame-in-flight BLAST pacing: wait cleanly on the single in-flight VkFence
+    // (12 ms timeout) BEFORE vkAcquireNextImageKHR. If unsignaled, skip this vsync cleanly
+    // and re-post for the next vsync instead of stalling inside acquire/waitForBufferRelease.
     if (fr.fence_submitted) {
         const VkResult wait_res = vk.vkWaitForFences(dev, 1, &fr.in_flight, VK_TRUE, kFenceTimeoutNs);
         if (wait_res == VK_TIMEOUT || wait_res == VK_NOT_READY) {
@@ -855,7 +839,7 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         fr.query_written = false;
     }
 
-    // Short 16 ms timeout prevents dequeueBuffer backpressure from wedging the render thread.
+    // Short 12 ms timeout prevents dequeueBuffer backpressure from wedging the render thread.
     std::uint32_t image_index = 0;
     const VkResult acq = vk.vkAcquireNextImageKHR(
         dev, ctx_.swapchain(), kAcquireTimeoutNs, fr.image_available, VK_NULL_HANDLE, &image_index
@@ -1065,9 +1049,13 @@ FrameRenderStatus VkRenderer::render_frame_ex(
 bool VkRenderer::submit_viewport_buffer(
     const void* data,
     std::size_t byte_len,
-    timeline::TimelineController& controller
+    timeline::TimelineController& /*controller*/
 ) {
-    std::lock_guard<std::mutex> lock(upload_mutex_);
+    // Non-blocking try-swap: never stalls Android's main thread or ptbf-vk-render.
+    std::unique_lock<std::mutex> lock(upload_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return false;
+    }
 
     auto log_reject = [data, byte_len](proto::ParseStatus status, const char* detail) {
         std::uint32_t magic = 0u;
@@ -1100,17 +1088,39 @@ bool VkRenderer::submit_viewport_buffer(
         return false;
     }
 
-    // Copy validated packet into the inactive staging slot before handing it to TimelineController.
-    const std::size_t next_idx = staging_index_ ^ 1u;
-    auto& stage = staging_buffers_[next_idx];
-    stage.resize(pre_view.size);
-    std::memcpy(stage.data(), data, pre_view.size);
-
-    if (!controller.upload_viewport_buffer_checked(stage.data(), stage.size(), &status, &detail)) {
-        log_reject(status, detail);
+    // Pick a free staging slot guaranteed not owned by TimelineController or in-flight drain.
+    std::uint32_t write_idx = kNoStagingSlot;
+    {
+        std::lock_guard<std::mutex> slot_lock(staging_slot_mutex_);
+        for (std::uint32_t i = 0; i < kStagingSlotCount; ++i) {
+            if (i != active_staging_slot_ && i != draining_staging_slot_ && i != pending_staging_slot_) {
+                write_idx = i;
+                break;
+            }
+        }
+        if (write_idx == kNoStagingSlot && pending_staging_slot_ != kNoStagingSlot &&
+            pending_staging_slot_ != active_staging_slot_ &&
+            pending_staging_slot_ != draining_staging_slot_) {
+            // Supersede unconsumed pending slot safely without blocking consumer or main thread.
+            write_idx = pending_staging_slot_;
+            pending_staging_slot_ = kNoStagingSlot;
+            has_pending_viewport_.store(false, std::memory_order_release);
+        }
+    }
+    if (write_idx == kNoStagingSlot) {
         return false;
     }
-    staging_index_ = next_idx;
+
+    auto& stage = staging_buffers_[write_idx];
+    stage.resize(pre_view.size);
+    std::memcpy(stage.data(), data, pre_view.size);
+    staging_sizes_[write_idx] = pre_view.size;
+
+    {
+        std::lock_guard<std::mutex> slot_lock(staging_slot_mutex_);
+        pending_staging_slot_ = write_idx;
+        has_pending_viewport_.store(true, std::memory_order_release);
+    }
 
     // Rate-limit info log strictly to: first upload, Timeline <-> Flamegraph mode switch,
     // or >= 3.0 seconds elapsed since previous upload log.
@@ -1126,7 +1136,7 @@ bool VkRenderer::submit_viewport_buffer(
         last_logged_flame_mode_ = is_flame_buf;
         __android_log_print(
             ANDROID_LOG_INFO, kTag,
-            "Viewport uploaded: mode=%s tracks=%u totalTracks=%u slices=%u scheds=%u states=%u counters=%u janks=%u flows=%u flames=%u bytes=%zu",
+            "Viewport staged: mode=%s tracks=%u totalTracks=%u slices=%u scheds=%u states=%u counters=%u janks=%u flows=%u flames=%u bytes=%zu",
             is_flame_buf ? "flamegraph" : "timeline",
             pre_view.header.track_count,
             pre_view.header.total_track_count,
@@ -1143,12 +1153,69 @@ bool VkRenderer::submit_viewport_buffer(
     return true;
 }
 
+bool VkRenderer::drain_pending_viewport_buffer(timeline::TimelineController& controller) {
+    if (!has_pending_viewport_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::uint32_t slot = kNoStagingSlot;
+    std::size_t byte_len = 0u;
+    {
+        std::lock_guard<std::mutex> slot_lock(staging_slot_mutex_);
+        if (pending_staging_slot_ == kNoStagingSlot) {
+            has_pending_viewport_.store(false, std::memory_order_release);
+            return false;
+        }
+        slot = pending_staging_slot_;
+        pending_staging_slot_ = kNoStagingSlot;
+        draining_staging_slot_ = slot;
+        byte_len = staging_sizes_[slot];
+        has_pending_viewport_.store(false, std::memory_order_release);
+    }
+
+    proto::ParseStatus status = proto::ParseStatus::Ok;
+    const char* detail = "ok";
+    const bool ok = (byte_len > 0u && slot < kStagingSlotCount &&
+                     controller.upload_viewport_buffer_checked(staging_buffers_[slot].data(), byte_len, &status, &detail));
+    {
+        std::lock_guard<std::mutex> slot_lock(staging_slot_mutex_);
+        if (ok) {
+            active_staging_slot_ = slot;
+        }
+        draining_staging_slot_ = kNoStagingSlot;
+    }
+    if (!ok) {
+        __android_log_print(
+            ANDROID_LOG_WARN, kTag,
+            "Viewport drain rejected: reason=%s detail=%s bytes=%zu",
+            proto::parse_status_name(status),
+            detail != nullptr ? detail : "unknown",
+            byte_len
+        );
+    }
+    return ok;
+}
+
 void VkRenderer::trim_buffers() {
     {
-        std::lock_guard<std::mutex> lock(upload_mutex_);
-        for (auto& buf : staging_buffers_) {
-            if (buf.capacity() > proto::kMaxViewportBufferBytes) {
-                std::vector<std::uint8_t>().swap(buf);
+        std::unique_lock<std::mutex> lock(upload_mutex_, std::try_to_lock);
+        if (lock.owns_lock()) {
+            std::uint32_t active = kNoStagingSlot;
+            std::uint32_t draining = kNoStagingSlot;
+            std::uint32_t pending = kNoStagingSlot;
+            {
+                std::lock_guard<std::mutex> slot_lock(staging_slot_mutex_);
+                active = active_staging_slot_;
+                draining = draining_staging_slot_;
+                pending = pending_staging_slot_;
+            }
+            for (std::uint32_t i = 0; i < kStagingSlotCount; ++i) {
+                if (i == active || i == draining || i == pending) {
+                    continue;
+                }
+                auto& buf = staging_buffers_[i];
+                if (buf.capacity() > proto::kMaxViewportBufferBytes) {
+                    std::vector<std::uint8_t>().swap(buf);
+                }
             }
         }
     }

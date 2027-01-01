@@ -6,6 +6,7 @@
 #include "vk_context.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -13,9 +14,9 @@
 
 namespace ptbf::vk {
 
-inline constexpr std::uint32_t kMaxFramesInFlight = 2u;
-inline constexpr std::uint64_t kAcquireTimeoutNs = 16'000'000ULL; // 16 ms non-blocking acquire timeout
-inline constexpr std::uint64_t kFenceTimeoutNs = 16'000'000ULL;   // 16 ms non-blocking fence timeout
+inline constexpr std::uint32_t kMaxFramesInFlight = 1u;
+inline constexpr std::uint64_t kAcquireTimeoutNs = 12'000'000ULL; // 12 ms non-blocking acquire timeout
+inline constexpr std::uint64_t kFenceTimeoutNs = 12'000'000ULL;   // 12 ms non-blocking fence timeout
 inline constexpr std::int64_t kPresentBackpressureThresholdNs = 8'000'000LL; // 8 ms present backpressure cutoff
 
 struct PushConstants {
@@ -96,7 +97,7 @@ public:
     [[nodiscard]] std::int64_t last_present_duration_ns() const noexcept { return last_present_duration_ns_; }
     [[nodiscard]] bool is_backpressure_skip_pending() const noexcept { return skip_next_present_for_backpressure_; }
 
-    /// Uploads geometry and submits one frame using strict single-in-flight 16 ms fence/acquire
+    /// Uploads geometry and submits one frame using strict 1-frame-in-flight 12 ms fence/acquire
     /// timeouts and >8 ms vkQueuePresentKHR backpressure skipping. Callers MUST gate submissions
     /// on AChoreographer vsync ticks and `scene_generation() != last_presented_generation_`
     /// so at most one frame per vsync is presented and idle surfaces submit zero frames.
@@ -119,15 +120,23 @@ public:
         bool& out_need_recreate_swapchain
     );
 
-    /// Thread-safe, mutex-serialized double-buffered staging upload into `controller`.
-    /// Supports packets up to `ptbf::proto::kMaxViewportBufferBytes` (8 MiB), logs exact
-    /// rejection reasons on invalid buffers, and rate-limits info logs to <= 1 per 3.0 s
+    /// Non-blocking try-swap staging upload into the spare mailbox slot (never stalls `main` or
+    /// `ptbf-vk-render`). Supports packets up to `ptbf::proto::kMaxViewportBufferBytes` (8 MiB),
+    /// logs exact rejection reasons on invalid buffers, and rate-limits info logs to <= 1 per 3.0 s
     /// (except first upload or Timeline <-> Flamegraph mode switch).
     bool submit_viewport_buffer(
         const void* data,
         std::size_t byte_len,
         timeline::TimelineController& controller
     );
+
+    /// Drains the latest staged viewport packet into `controller` strictly on `ptbf-vk-render`.
+    bool drain_pending_viewport_buffer(timeline::TimelineController& controller);
+
+    /// Returns true if a validated viewport packet is waiting in the staging mailbox.
+    [[nodiscard]] bool has_pending_viewport_buffer() const noexcept {
+        return has_pending_viewport_.load(std::memory_order_acquire);
+    }
 
     /// Trims oversized SSBO and staging buffers on heavy memory pressure (level >= 40).
     void trim_buffers();
@@ -175,9 +184,17 @@ private:
     bool initialized_ = false;
     bool render_thread_name_verified_ = false;
 
+    static constexpr std::uint32_t kStagingSlotCount = 3u;
+    static constexpr std::uint32_t kNoStagingSlot = 0xFFFFFFFFu;
+
     mutable std::mutex upload_mutex_;
-    std::array<std::vector<std::uint8_t>, 2> staging_buffers_{};
-    std::size_t staging_index_ = 0;
+    mutable std::mutex staging_slot_mutex_;
+    std::array<std::vector<std::uint8_t>, kStagingSlotCount> staging_buffers_{};
+    std::array<std::size_t, kStagingSlotCount> staging_sizes_{};
+    std::uint32_t active_staging_slot_ = kNoStagingSlot;
+    std::uint32_t draining_staging_slot_ = kNoStagingSlot;
+    std::uint32_t pending_staging_slot_ = kNoStagingSlot;
+    std::atomic<bool> has_pending_viewport_{ false };
     std::chrono::steady_clock::time_point last_upload_log_time_{};
     bool has_logged_upload_ = false;
     bool last_logged_flame_mode_ = false;

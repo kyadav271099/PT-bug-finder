@@ -37,6 +37,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -68,6 +70,7 @@ fun FlamegraphInfoScreen(
     onPivotQueryChange: (String) -> Unit,
     onApplyPivot: () -> Unit,
     onFilterFocusChanged: (Boolean) -> Unit = {},
+    onCanvasRectChanged: (left: Int, top: Int, right: Int, bottom: Int) -> Unit = { _, _, _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     var infoExpanded by remember { mutableStateOf(false) }
@@ -138,7 +141,15 @@ fun FlamegraphInfoScreen(
         }
 
         // Completely transparent viewport slot revealing the permanent Vulkan SurfaceView beneath.
-        Spacer(modifier = Modifier.weight(1f))
+        Spacer(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .onGloballyPositioned { coords ->
+                    val b = coords.boundsInRoot()
+                    onCanvasRectChanged(b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt())
+                },
+        )
 
         // Collapsible flat Trace Info & Top Hotspots card pinned at the bottom.
         Card(

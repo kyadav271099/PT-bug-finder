@@ -289,6 +289,7 @@ pub fn analyze_trace(
 
     // Deduplicate repeated identical findings (keep worst instance and note repeat count).
     findings = dedup_findings(findings);
+    crate::models::purge_allocator_pages();
 
     // Assign stable sequential IDs and pre-format compact UI display strings after merge & dedup.
     for (i, f) in findings.iter_mut().enumerate() {
@@ -348,10 +349,22 @@ fn finding_dedup_stem(title: &str) -> &str {
 }
 
 fn dedup_findings(sorted: Vec<BugFinding>) -> Vec<BugFinding> {
+    // Pass 1: Strict cross-category deduplication by exact `(tid, ts_ns)` for thread-state/runnable
+    // stalls so the same underlying event is never emitted twice under different categories.
+    let mut seen_tid_ts: AHashSet<(i32, i64)> = AHashSet::new();
     let mut index_by_key: AHashMap<(String, Option<i64>, i32, String), usize> = AHashMap::new();
     let mut counts: Vec<usize> = Vec::new();
     let mut out: Vec<BugFinding> = Vec::new();
     for f in sorted {
+        if f.slice_id.is_none()
+            && f.tid > 0
+            && f.ts_ns > 0
+            && (f.category == "ANR & Main-Thread Stalls"
+                || f.category == "CPU, Thermal & Threading")
+            && !seen_tid_ts.insert((f.tid, f.ts_ns))
+        {
+            continue;
+        }
         let stem = finding_dedup_stem(&f.title).to_string();
         let key = (f.category.clone(), f.upid, f.tid, stem);
         if let Some(&idx) = index_by_key.get(&key) {
@@ -371,6 +384,58 @@ fn dedup_findings(sorted: Vec<BugFinding>) -> Vec<BugFinding> {
         }
     }
     out
+}
+
+/// Returns true for ART/Binder background daemon threads that should never produce standalone
+/// `[High]` CPU-starvation findings on their own (they are only surfaced inside a collapsed
+/// multi-thread burst or when `main`/`RenderThread`/`ptbf-vk-render` is also impacted).
+#[inline]
+fn is_background_daemon_thread(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with("finalizerwatchd")
+        || lower.starts_with("finalizerdaemon")
+        || lower.starts_with("jit thread pool")
+        || lower.starts_with("profile saver")
+        || lower.starts_with("binder:")
+}
+
+/// Returns true for latency-critical UI/rendering threads.
+#[inline]
+fn is_critical_ui_or_render_thread(name: &str, is_main_thread: bool) -> bool {
+    if is_main_thread {
+        return true;
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "main"
+        || lower == "renderthread"
+        || lower.contains("renderthread")
+        || lower == "ptbf-vk-render"
+        || lower.starts_with("ptbf-vk-")
+}
+
+/// Filters orphan `tid`s whose resolved name equals a 15-byte truncated process comm suffix
+/// (e.g. `tto.ptbugfinder` for `com.perfetto.ptbugfinder`) when `tid != pid` and the thread
+/// is not the verified main thread.
+#[inline]
+fn is_orphan_truncated_comm(
+    thread_name: &str,
+    tid: i32,
+    proc_pid: i32,
+    proc_name: &str,
+    package_name: &str,
+    is_main_thread: bool,
+) -> bool {
+    if is_main_thread || tid <= 0 || proc_pid <= 0 || tid == proc_pid {
+        return false;
+    }
+    let t_lower = thread_name.trim().to_ascii_lowercase();
+    if t_lower.len() < 10 || t_lower.len() > 15 || !t_lower.contains('.') {
+        return false;
+    }
+    let pkg_lower = package_name.trim().to_ascii_lowercase();
+    let pname_lower = proc_name.trim().to_ascii_lowercase();
+    (pkg_lower.len() > t_lower.len() && pkg_lower.ends_with(&t_lower))
+        || (pname_lower.len() > t_lower.len() && pname_lower.ends_with(&t_lower))
 }
 
 pub fn build_top_improvements_from_refs(findings: &[&BugFinding]) -> Vec<ImprovementItem> {
@@ -511,15 +576,17 @@ fn detect_anrs_and_main_thread_stalls(
         }
     }
 
-    // Step 2: Indexed D-state / I/O and Runnable CPU starvation query per candidate utid.
+    // Step 2: Indexed D-state / uninterruptible I/O query per candidate utid.
+    // Runnable CPU starvation (`R`/`R+`/`RUNNABLE`) is owned solely by `detect_cpu_thermal_and_overhead`
+    // (Single Source of Truth) so the same `(tid, ts_ns)` event is never duplicated across categories.
     if !cand_utids.is_empty() {
-        let mut dr_stmt = conn.prepare(
+        let mut d_stmt = conn.prepare(
             "SELECT ts, dur, state, io_wait
              FROM thread_state
              WHERE utid = ?1
                AND ts >= ?2 AND ts <= ?3
                AND dur >= 16000000 AND dur <= ?4
-               AND (UPPER(state) IN ('D', 'R', 'R+', 'RUNNABLE') OR io_wait = 1)
+               AND (UPPER(state) = 'D' OR io_wait = 1)
              ORDER BY dur DESC
              LIMIT 8",
         )?;
@@ -527,32 +594,20 @@ fn detect_anrs_and_main_thread_stalls(
             let Some(ct) = cand_threads.get(&utid) else {
                 continue;
             };
-            let mut rows = dr_stmt.query(params![utid, min_ts, max_ts_bound, max_dur])?;
+            let mut rows = d_stmt.query(params![utid, min_ts, max_ts_bound, max_dur])?;
             while let Some(r) = rows.next()? {
                 let ts: i64 = r.get(0)?;
                 let dur: i64 = r.get(1)?;
                 let state: String = r.get(2)?;
                 let io_wait: i32 = r.get(3)?;
                 let ms = dur as f64 / 1_000_000.0;
-                let state_up = state.trim().to_ascii_uppercase();
-                let is_io = io_wait == 1 || state_up == "D";
-                let severity = if is_io {
-                    if dur >= 100_000_000 { Severity::Critical } else { Severity::High }
-                } else if dur >= 100_000_000 {
+                let severity = if dur >= 100_000_000 {
+                    Severity::Critical
+                } else {
                     Severity::High
-                } else {
-                    Severity::Medium
                 };
-                let cause_label = if is_io {
-                    "D-state Uninterruptible I/O"
-                } else {
-                    "Runnable CPU Starvation"
-                };
-                let title = if is_io {
-                    format!("UI/Render I/O stall {ms:.1} ms ({cause_label})")
-                } else {
-                    format!("CPU starvation on {}: runnable {ms:.1} ms", ct.display_thread)
-                };
+                let cause_label = "D-state Uninterruptible I/O";
+                let title = format!("UI/Render I/O stall {ms:.1} ms ({cause_label})");
                 stall_candidates.push(BugFinding {
                     id: String::new(),
                     severity,
@@ -570,11 +625,7 @@ fn detect_anrs_and_main_thread_stalls(
                         ct.pkg, ct.display_thread, ct.tname, state
                     ),
                     root_cause: cause_label.to_string(),
-                    improvement_action: if is_io {
-                        "Move file, SQLite, SharedPreferences/DataStore, and asset reads off Dispatchers.Main onto Dispatchers.IO.".into()
-                    } else {
-                        "Lower background thread priorities (Process.THREAD_PRIORITY_BACKGROUND) and avoid saturating cores during UI frames.".into()
-                    },
+                    improvement_action: "Move file, SQLite, SharedPreferences/DataStore, and asset reads off Dispatchers.Main onto Dispatchers.IO.".into(),
                     formatted_time: String::new(),
                     formatted_dur: String::new(),
                     short_subtitle: String::new(),
@@ -1713,48 +1764,209 @@ fn detect_cpu_thermal_and_overhead(
         ""
     };
     let rsql = format!(
-        "SELECT ts.ts, ts.dur, t.name, t.tid, t.upid, COALESCE(NULLIF(p.package_name, ''), p.name, '')
+        "SELECT ts.ts, ts.dur, t.name, t.tid, t.upid,
+                COALESCE(NULLIF(p.package_name, ''), p.name, ''),
+                COALESCE(t.is_main_thread, 0),
+                COALESCE(p.pid, 0),
+                COALESCE(p.name, ''),
+                COALESCE(p.package_name, '')
          FROM thread_state ts
          JOIN thread t ON t.utid = ts.utid
          LEFT JOIN process p ON p.upid = t.upid
          WHERE UPPER(ts.state) IN ('R', 'R+', 'RUNNABLE')
            AND ts.ts >= {min_ts} AND ts.dur >= 10000000 AND ts.dur <= {max_dur} {kthread_guard} {extra}
-         ORDER BY ts.dur DESC LIMIT 25"
+         ORDER BY ts.dur DESC LIMIT 200"
     );
+
+    #[derive(Clone)]
+    struct RunnableWait {
+        ts_ns: i64,
+        dur_ns: i64,
+        display_name: String,
+        tid: i32,
+        upid: Option<i64>,
+        package_name: String,
+        is_main: bool,
+        is_daemon: bool,
+        is_critical: bool,
+    }
+
+    // Deduplicate raw runnable events by `(tid, ts_ns)` keeping the longest duration.
+    let mut dedup_events: AHashMap<(i32, i64), RunnableWait> = AHashMap::new();
     let mut stmt = conn.prepare(&rsql)?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let ts: i64 = r.get(0)?;
         let dur: i64 = r.get(1)?;
-        let tname: String = r.get(2)?;
+        let raw_tname: String = r.get(2)?;
         if scope.upid.is_some()
-            && crate::parser::perfetto_decoder::is_foreign_daemon_thread(&tname)
+            && crate::parser::perfetto_decoder::is_foreign_daemon_thread(&raw_tname)
         {
             continue;
         }
         let tid: i32 = r.get(3)?;
         let upid: Option<i64> = r.get::<_, Option<i64>>(4)?.filter(|&u| u > 0);
-        let package_name: String = r.get(5)?;
-        let ms = dur as f64 / 1_000_000.0;
-        out.push(BugFinding {
-            id: String::new(),
-            severity: if ms >= 50.0 { Severity::High } else { Severity::Medium },
-            category: String::from("CPU, Thermal & Threading"),
-            title: format!("CPU starvation: '{tname}' runnable wait {ms:.1} ms"),
+        let package_label: String = r.get(5)?;
+        let is_main_flag: i32 = r.get::<_, i32>(6).unwrap_or(0);
+        let proc_pid: i32 = r.get::<_, i32>(7).unwrap_or(0);
+        let proc_name: String = r.get::<_, Option<String>>(8)?.unwrap_or_default();
+        let pkg_only: String = r.get::<_, Option<String>>(9)?.unwrap_or_default();
+        let is_main = is_main_flag != 0 || (proc_pid > 0 && tid == proc_pid);
+        if is_orphan_truncated_comm(&raw_tname, tid, proc_pid, &proc_name, &pkg_only, is_main) {
+            continue;
+        }
+        let display_name = if is_main {
+            String::from("main")
+        } else {
+            raw_tname
+        };
+        let is_daemon = is_background_daemon_thread(&display_name);
+        let is_critical = is_critical_ui_or_render_thread(&display_name, is_main);
+        let ev = RunnableWait {
             ts_ns: ts,
             dur_ns: dur,
-            thread_name: tname,
+            display_name,
             tid,
-            slice_id: None,
             upid,
-            package_name,
-            evidence_summary: format!("Thread stayed runnable (waiting for a CPU core) for {ms:.2} ms."),
-            root_cause: "All eligible CPU cores saturated or thermal throttling reduced capacity.".into(),
-            improvement_action: "Bound thread pool concurrency to Runtime.availableProcessors(), avoid busy loops, and adopt ADPF performance hint sessions.".into(),
-            formatted_time: String::new(),
-            formatted_dur: String::new(),
-            short_subtitle: String::new(),
-        });
+            package_name: package_label,
+            is_main,
+            is_daemon,
+            is_critical,
+        };
+        match dedup_events.get(&(tid, ts)) {
+            Some(prev) if prev.dur_ns >= ev.dur_ns => {}
+            _ => {
+                dedup_events.insert((tid, ts), ev);
+            }
+        }
+    }
+
+    // Group all runnable waits into 250 ms burst buckets `(upid, ts_ns / 250_000_000)` and track
+    // each distinct thread's worst stall inside that bucket.
+    let mut bursts: AHashMap<(Option<i64>, i64), AHashMap<i32, RunnableWait>> = AHashMap::new();
+    for ev in dedup_events.into_values() {
+        let bucket = ev.ts_ns / 250_000_000;
+        let threads_in_bucket = bursts.entry((ev.upid, bucket)).or_default();
+        match threads_in_bucket.get(&ev.tid) {
+            Some(prev) if prev.dur_ns >= ev.dur_ns => {}
+            _ => {
+                threads_in_bucket.insert(ev.tid, ev);
+            }
+        }
+    }
+
+    for (_key, thread_map) in bursts {
+        let mut threads: Vec<RunnableWait> = thread_map.into_values().collect();
+        if threads.is_empty() {
+            continue;
+        }
+        threads.sort_by(|a, b| b.dur_ns.cmp(&a.dur_ns).then_with(|| a.ts_ns.cmp(&b.ts_ns)));
+        let n_threads = threads.len();
+        let has_critical = threads.iter().any(|t| t.is_critical);
+        let has_non_daemon = threads.iter().any(|t| !t.is_daemon);
+
+        if n_threads >= 2 {
+            // Suppress daemon-only multi-thread bursts unless a UI/render or app worker thread is impacted.
+            if !has_critical && !has_non_daemon {
+                continue;
+            }
+            let worst = &threads[0];
+            let max_ms = worst.dur_ns as f64 / 1_000_000.0;
+            let mut top_parts: Vec<String> = threads
+                .iter()
+                .take(5)
+                .map(|t| format!("{} ({:.1}ms)", t.display_name, t.dur_ns as f64 / 1_000_000.0))
+                .collect();
+            let suffix = if n_threads > 5 { ", ..." } else { "" };
+            let evidence = format!(
+                "{n_threads} threads runnable-blocked in same 250ms burst: {}{suffix}",
+                top_parts.join(", ")
+            );
+            top_parts.clear();
+            let severity = if max_ms >= 50.0 && (has_critical || n_threads >= 3) {
+                Severity::High
+            } else {
+                Severity::Medium
+            };
+            out.push(BugFinding {
+                id: String::new(),
+                severity,
+                category: String::from("CPU, Thermal & Threading"),
+                title: format!(
+                    "CPU core saturation burst: {n_threads} threads stalled up to {max_ms:.1} ms (worst: {})",
+                    worst.display_name
+                ),
+                ts_ns: worst.ts_ns,
+                dur_ns: worst.dur_ns,
+                thread_name: worst.display_name.clone(),
+                tid: worst.tid,
+                slice_id: None,
+                upid: worst.upid,
+                package_name: worst.package_name.clone(),
+                evidence_summary: evidence,
+                root_cause: "All eligible CPU cores saturated or thermal throttling reduced capacity during a multi-thread scheduling burst.".into(),
+                improvement_action: "Bound thread pool concurrency to Runtime.availableProcessors(), lower background priorities (Process.THREAD_PRIORITY_BACKGROUND), and adopt ADPF performance hint sessions.".into(),
+                formatted_time: String::new(),
+                formatted_dur: String::new(),
+                short_subtitle: String::new(),
+            });
+        } else {
+            let only = &threads[0];
+            // Never emit standalone findings for background daemon threads.
+            if only.is_daemon {
+                continue;
+            }
+            let ms = only.dur_ns as f64 / 1_000_000.0;
+            if only.is_critical {
+                if only.dur_ns < 16_000_000 {
+                    continue;
+                }
+                let severity = if ms >= 100.0 {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                };
+                out.push(BugFinding {
+                    id: String::new(),
+                    severity,
+                    category: String::from("CPU, Thermal & Threading"),
+                    title: format!("CPU starvation on {}: runnable wait {ms:.1} ms", only.display_name),
+                    ts_ns: only.ts_ns,
+                    dur_ns: only.dur_ns,
+                    thread_name: only.display_name.clone(),
+                    tid: only.tid,
+                    slice_id: None,
+                    upid: only.upid,
+                    package_name: only.package_name.clone(),
+                    evidence_summary: format!("Latency-critical thread '{}' stayed runnable (waiting for a CPU core) for {ms:.2} ms.", only.display_name),
+                    root_cause: "All eligible CPU cores saturated or thermal throttling reduced capacity.".into(),
+                    improvement_action: "Lower background thread priorities (Process.THREAD_PRIORITY_BACKGROUND), avoid saturating cores during UI frames, and adopt ADPF performance hint sessions.".into(),
+                    formatted_time: String::new(),
+                    formatted_dur: String::new(),
+                    short_subtitle: String::new(),
+                });
+            } else if only.dur_ns >= 50_000_000 {
+                out.push(BugFinding {
+                    id: String::new(),
+                    severity: Severity::Medium,
+                    category: String::from("CPU, Thermal & Threading"),
+                    title: format!("CPU starvation: '{}' runnable wait {ms:.1} ms", only.display_name),
+                    ts_ns: only.ts_ns,
+                    dur_ns: only.dur_ns,
+                    thread_name: only.display_name.clone(),
+                    tid: only.tid,
+                    slice_id: None,
+                    upid: only.upid,
+                    package_name: only.package_name.clone(),
+                    evidence_summary: format!("Thread stayed runnable (waiting for a CPU core) for {ms:.2} ms."),
+                    root_cause: "All eligible CPU cores saturated or thermal throttling reduced capacity.".into(),
+                    improvement_action: "Bound thread pool concurrency to Runtime.availableProcessors(), avoid busy loops, and adopt ADPF performance hint sessions.".into(),
+                    formatted_time: String::new(),
+                    formatted_dur: String::new(),
+                    short_subtitle: String::new(),
+                });
+            }
+        }
     }
 
     // CPU frequency drop check (global telemetry only — skip on single-app isolated scans).

@@ -39,7 +39,8 @@ public:
     /// and swapchain is healthy.
     bool recreate_swapchain(std::uint32_t hint_width, std::uint32_t hint_height);
 
-    /// Persists VkPipelineCache to disk (`vk_pipeline_cache.bin`).
+    /// Persists VkPipelineCache to disk (`vk_pipeline_cache.bin`) at most ONCE per session
+    /// asynchronously on `ptbf-vk-render` right after initial pipeline creation.
     void save_pipeline_cache() const;
 
     /// Shuts down all Vulkan handles cleanly (app exit / nativeDestroy only).
@@ -141,6 +142,7 @@ private:
     bool used_hic_ext_ = false;
     std::atomic<bool> surface_attached_{ false };
     std::atomic<bool> swapchain_suboptimal_{ false };
+    mutable std::atomic<bool> pipeline_cache_saved_once_{ false };
 };
 
 } // namespace ptbf::vk
