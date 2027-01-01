@@ -40,6 +40,9 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -55,6 +58,15 @@ enum class AppTab(val label: String) {
     FLAMEGRAPH("Flamegraph"),
     AI_ASSISTANT("AI"),
 }
+
+/**
+ * Strongly `@Immutable` list wrapper so Jetpack Compose skips unchanged `LazyColumn` scopes
+ * during high-frequency state emissions and fling scrolling.
+ */
+@Immutable
+data class ImmutableListWrapper<T>(
+    val items: List<T> = emptyList(),
+)
 
 enum class TimeDisplayMode(val label: String) {
     TRACE("Trace Time"),
@@ -118,6 +130,7 @@ data class ProcessItem(
     val appMaxNs: Long = 0L,
     val formattedStats: String = "",
     val compactStats: String = "",
+    val searchKey: String = "",
 ) {
     /** Full Android package name first, falling back to displayLabel, processName, or PID. */
     val primaryLabel: String
@@ -304,6 +317,10 @@ data class MainUiState(
     val loadError: String? = null,
     val summary: TraceSummaryUi? = null,
     val processes: List<ProcessItem> = emptyList(),
+    val visibleProcesses: ImmutableListWrapper<ProcessItem> = ImmutableListWrapper(),
+    val sidebarProcesses: ImmutableListWrapper<ProcessItem> = ImmutableListWrapper(),
+    val androidAppCount: Int = 0,
+    val allProcessesCount: Int = 0,
     val selectedUpid: Long? = null,
     val showProcessPickerSheet: Boolean = false,
     val processPickerQuery: String = "",
@@ -324,6 +341,7 @@ data class MainUiState(
     val showCommandPalette: Boolean = false,
     val showCopyExportSheet: Boolean = false,
     val report: AnalysisReportUi = AnalysisReportUi(),
+    val visibleBugs: ImmutableListWrapper<BugFindingUi> = ImmutableListWrapper(),
     val currentBugIndex: Int = -1,
     val isScanningBugs: Boolean = false,
     val severityFilter: String? = null,
@@ -444,6 +462,18 @@ private data class ViewportRequestSpec(
     val reuploadOnly: Boolean = false,
 )
 
+private data class BugFilterKey(
+    val findings: List<BugFindingUi>,
+    val severityFilter: String?,
+    val categoryFilter: String?,
+)
+
+private data class ProcessFilterKey(
+    val processes: List<ProcessItem>,
+    val query: String,
+    val appsOnly: Boolean,
+)
+
 class MainViewModel(
     private val cacheDirProvider: () -> File,
     private val contentResolver: ContentResolver,
@@ -493,23 +523,27 @@ class MainViewModel(
     private var bugScanJob: Job? = null
     private val aiBuffer = StringBuilder()
     @Volatile
+    private var findingsByTs: List<BugFindingUi> = emptyList()
+    @Volatile
     private var pendingExportBackup: PendingExportRequest? = null
 
     init {
         startViewportPump()
-        // Defer KeyStore, SharedPreferences, and native page-size queries off Dispatchers.Main
-        // to eliminate cold-start main-thread D-state I/O (PTB-0155).
+        startBackgroundFilterPipelines()
+        // Wait for PTBugFinderApp's off-main preload so zero SharedPreferences/KeyStore/D-state
+        // I/O ever touches Dispatchers.Main (PTB-0155, PTB-0075, PTB-0044, PTB-0065).
         viewModelScope.launch(PTBugFinderApp.boundedIoDispatcher) {
+            PTBugFinderApp.keyStoreReady.await()
             val pageBytes = if (NativeRendererBridge.isLoaded) {
                 NativeRendererBridge.nativeQueryRuntimePageSize()
             } else {
                 0L
             }
-            val savedProvider = keyStore.loadSetting("provider_id", "gemini")
+            val savedProvider = keyStore.getCachedSetting("provider_id", "gemini")
             val preset = BUILTIN_AI_PROVIDERS.firstOrNull { it.id == savedProvider } ?: BUILTIN_AI_PROVIDERS.first()
-            val baseUrl = keyStore.loadSetting("base_url_${preset.id}", preset.defaultBaseUrl)
-            val modelId = keyStore.loadSetting("model_${preset.id}", preset.defaultModel)
-            val apiKey = keyStore.loadSecret("api_key_${preset.id}")
+            val baseUrl = keyStore.getCachedSetting("base_url_${preset.id}", preset.defaultBaseUrl)
+            val modelId = keyStore.getCachedSetting("model_${preset.id}", preset.defaultModel)
+            val apiKey = keyStore.getCachedSecret("api_key_${preset.id}")
             _state.update {
                 it.copy(
                     runtimePageBytes = pageBytes,
@@ -520,6 +554,84 @@ class MainViewModel(
                     needsLocalNetworkPermission = shouldRequestLocalNet(baseUrl),
                 )
             }
+        }
+    }
+
+    private fun startBackgroundFilterPipelines() {
+        viewModelScope.launch(PTBugFinderApp.boundedComputeDispatcher) {
+            _state
+                .map { BugFilterKey(it.report.findings, it.severityFilter, it.categoryFilter) }
+                .distinctUntilChanged()
+                .collectLatest { key ->
+                    val filtered = filterBugs(key.findings, key.severityFilter, key.categoryFilter)
+                    _state.update { cur ->
+                        if (cur.report.findings === key.findings &&
+                            cur.severityFilter == key.severityFilter &&
+                            cur.categoryFilter == key.categoryFilter
+                        ) {
+                            cur.copy(visibleBugs = ImmutableListWrapper(filtered))
+                        } else {
+                            cur
+                        }
+                    }
+                }
+        }
+        viewModelScope.launch(PTBugFinderApp.boundedComputeDispatcher) {
+            _state
+                .map { ProcessFilterKey(it.processes, it.processPickerQuery, it.processPickerAppsOnly) }
+                .distinctUntilChanged()
+                .collectLatest { key ->
+                    val appCount = key.processes.count { it.isAndroidApp }
+                    val sidebar = if (key.appsOnly) {
+                        key.processes.filter { it.isAndroidApp }
+                    } else {
+                        key.processes
+                    }
+                    val filtered = filterProcesses(key.processes, key.query, key.appsOnly)
+                    _state.update { cur ->
+                        if (cur.processes === key.processes &&
+                            cur.processPickerQuery == key.query &&
+                            cur.processPickerAppsOnly == key.appsOnly
+                        ) {
+                            cur.copy(
+                                visibleProcesses = ImmutableListWrapper(filtered),
+                                sidebarProcesses = ImmutableListWrapper(sidebar),
+                                androidAppCount = appCount,
+                                allProcessesCount = key.processes.size,
+                            )
+                        } else {
+                            cur
+                        }
+                    }
+                }
+        }
+    }
+
+    private fun filterBugs(
+        findings: List<BugFindingUi>,
+        severityFilter: String?,
+        categoryFilter: String?,
+    ): List<BugFindingUi> {
+        if (severityFilter == null && categoryFilter == null) return findings
+        return findings.filter { f ->
+            val sevOk = severityFilter == null || f.severity.equals(severityFilter, ignoreCase = true)
+            val catOk = categoryFilter == null || f.category.contains(categoryFilter, ignoreCase = true)
+            sevOk && catOk
+        }
+    }
+
+    private fun filterProcesses(
+        processes: List<ProcessItem>,
+        query: String,
+        appsOnly: Boolean,
+    ): List<ProcessItem> {
+        val needle = query.trim().lowercase(Locale.US)
+        if (needle.isEmpty()) {
+            return if (appsOnly) processes.filter { it.isAndroidApp } else processes
+        }
+        return processes.filter { proc ->
+            if (appsOnly && !proc.isAndroidApp) return@filter false
+            proc.searchKey.contains(needle)
         }
     }
 
@@ -555,26 +667,22 @@ class MainViewModel(
                 isSearchFocused = if (tab == AppTab.TIMELINE) it.isSearchFocused else false,
             )
         }
-        updateTimelineInputLocked()
+        syncCanvasPausedAndInputLocked()
         if (NativeRendererBridge.isLoaded) {
             when (tab) {
                 AppTab.TIMELINE -> {
                     NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
-                    NativeRendererBridge.nativeSetRenderPaused(false)
                     if (_state.value.traceHandle > 0) {
                         refreshViewportBuffer(includeFlamegraph = false, forceReload = false)
                     }
                 }
                 AppTab.FLAMEGRAPH -> {
                     NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_FLAMEGRAPH)
-                    NativeRendererBridge.nativeSetRenderPaused(false)
                     if (_state.value.traceHandle > 0) {
                         refreshFlamegraph()
                     }
                 }
-                AppTab.BUG_FINDER, AppTab.SQL_PIVOT, AppTab.AI_ASSISTANT -> {
-                    NativeRendererBridge.nativeSetRenderPaused(true)
-                }
+                AppTab.BUG_FINDER, AppTab.SQL_PIVOT, AppTab.AI_ASSISTANT -> Unit
             }
         }
     }
@@ -583,11 +691,11 @@ class MainViewModel(
     fun clearLoadError() = _state.update { it.copy(loadError = null) }
     fun setShowCommandPalette(show: Boolean) {
         _state.update { it.copy(showCommandPalette = show) }
-        updateTimelineInputLocked()
+        syncCanvasPausedAndInputLocked()
     }
     fun setShowCopyExportSheet(show: Boolean) {
         _state.update { it.copy(showCopyExportSheet = show) }
-        updateTimelineInputLocked()
+        syncCanvasPausedAndInputLocked()
     }
     fun toggleTrackSidebar() = _state.update { it.copy(trackSidebarVisible = !it.trackSidebarVisible) }
     fun toggleTrackGutter() {
@@ -667,7 +775,7 @@ class MainViewModel(
     fun setSearchFocused(focused: Boolean) {
         if (_state.value.isSearchFocused == focused) return
         _state.update { it.copy(isSearchFocused = focused) }
-        updateTimelineInputLocked()
+        syncCanvasPausedAndInputLocked()
     }
 
     fun setShowProcessPickerSheet(show: Boolean) {
@@ -677,14 +785,18 @@ class MainViewModel(
                 processPickerQuery = if (show) it.processPickerQuery else "",
             )
         }
-        updateTimelineInputLocked()
+        syncCanvasPausedAndInputLocked()
     }
 
-    private fun updateTimelineInputLocked() {
+    private fun syncCanvasPausedAndInputLocked() {
         val st = _state.value
-        val locked = st.isSearchFocused || st.showProcessPickerSheet || st.showCopyExportSheet || st.showCommandPalette
+        val overlayOpen = st.showProcessPickerSheet || st.showCopyExportSheet || st.showCommandPalette
+        val isCanvasTab = st.activeTab == AppTab.TIMELINE || st.activeTab == AppTab.FLAMEGRAPH
+        val locked = st.isSearchFocused || overlayOpen
+        val paused = !isCanvasTab || overlayOpen
         if (NativeRendererBridge.isLoaded) {
             NativeRendererBridge.nativeSetInputLocked(locked)
+            NativeRendererBridge.nativeSetRenderPaused(paused)
         }
     }
 
@@ -704,7 +816,7 @@ class MainViewModel(
                 detailsDrawerVisible = false,
             )
         }
-        updateTimelineInputLocked()
+        syncCanvasPausedAndInputLocked()
         if (_state.value.traceHandle > 0) {
             val summary = _state.value.summary
             val traceMin = summary?.startTsNs ?: 0L
@@ -805,6 +917,7 @@ class MainViewModel(
                 formatLabel = "",
                 fraction = 0.05f,
             )
+            findingsByTs = emptyList()
             _state.update {
                 it.copy(
                     traceHandle = handle,
@@ -812,10 +925,15 @@ class MainViewModel(
                     loadError = null,
                     summary = null,
                     processes = emptyList(),
+                    visibleProcesses = ImmutableListWrapper(),
+                    sidebarProcesses = ImmutableListWrapper(),
+                    androidAppCount = 0,
+                    allProcessesCount = 0,
                     selectedUpid = null,
                     processPickerAppsOnly = true,
                     processPickerQuery = "",
                     report = AnalysisReportUi(),
+                    visibleBugs = ImmutableListWrapper(),
                     currentBugIndex = -1,
                 )
             }
@@ -1106,11 +1224,20 @@ class MainViewModel(
                         append("PID ").append(p.optInt("pid")).append(" · ").append(sliceCount).append("s · ").append(frameCount).append('f')
                         if (isDebug) append(" · DBG")
                     }
+                    val pidInt = p.optInt("pid")
+                    val uidInt = p.optInt("uid", 0)
+                    val searchKey = buildString(pkg.length + label.length + procName.length + 24) {
+                        append(pkg.lowercase(Locale.US)).append(' ')
+                        append(label.lowercase(Locale.US)).append(' ')
+                        append(procName.lowercase(Locale.US)).append(' ')
+                        append(pidInt).append(' ')
+                        append(uidInt)
+                    }
                     add(
                         ProcessItem(
                             upid = p.optLong("upid"),
-                            pid = p.optInt("pid"),
-                            uid = p.optInt("uid", 0),
+                            pid = pidInt,
+                            uid = uidInt,
                             packageName = pkg,
                             processName = procName,
                             displayLabel = label,
@@ -1126,6 +1253,7 @@ class MainViewModel(
                             appMaxNs = appMaxNs,
                             formattedStats = formattedStats,
                             compactStats = compactStats,
+                            searchKey = searchKey,
                         )
                     )
                 }
@@ -1150,6 +1278,8 @@ class MainViewModel(
         val bestAndroidApp = procs.firstOrNull { it.isAndroidApp }
         val autoUpid = bestAndroidApp?.upid
         val hasAnyAndroidApp = bestAndroidApp != null
+        val appCount = procs.count { it.isAndroidApp }
+        val initialFilteredProcs = if (hasAnyAndroidApp) procs.filter { it.isAndroidApp } else procs
 
         _state.update {
             it.copy(
@@ -1157,6 +1287,10 @@ class MainViewModel(
                 loadError = null,
                 summary = summary,
                 processes = procs,
+                visibleProcesses = ImmutableListWrapper(initialFilteredProcs),
+                sidebarProcesses = ImmutableListWrapper(initialFilteredProcs),
+                androidAppCount = appCount,
+                allProcessesCount = procs.size,
                 selectedUpid = autoUpid,
                 processPickerAppsOnly = hasAnyAndroidApp,
                 presets = presets,
@@ -1200,7 +1334,16 @@ class MainViewModel(
                 0L,
             )
             val parsed = parseAnalysisReport(raw)
-            _state.update { it.copy(report = parsed, isScanningBugs = false, currentBugIndex = -1) }
+            findingsByTs = parsed.findings.sortedBy { it.tsNs }
+            _state.update { cur ->
+                val filtered = filterBugs(parsed.findings, cur.severityFilter, cur.categoryFilter)
+                cur.copy(
+                    report = parsed,
+                    visibleBugs = ImmutableListWrapper(filtered),
+                    isScanningBugs = false,
+                    currentBugIndex = -1,
+                )
+            }
         }
     }
 
@@ -1453,12 +1596,11 @@ class MainViewModel(
     }
 
     private fun stepBugFinding(delta: Int) {
-        val findings = _state.value.report.findings
-        if (findings.isEmpty()) {
+        val sorted = findingsByTs.ifEmpty { _state.value.report.findings }
+        if (sorted.isEmpty()) {
             postStatus("No bug findings in current selection")
             return
         }
-        val sorted = findings.sortedBy { it.tsNs }
         val cur = _state.value.currentBugIndex
         val next = when {
             cur < 0 -> if (delta >= 0) 0 else sorted.lastIndex
@@ -1610,8 +1752,8 @@ class MainViewModel(
                 NativeRustBridge.nativeSearchTrace(handle, query, 40)
             }
             val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return@launch
-            val hits = buildList {
-                for (i in 0 until arr.length()) {
+            val hits = buildList(8) {
+                for (i in 0 until arr.length().coerceAtMost(8)) {
                     val o = arr.optJSONObject(i) ?: continue
                     add(SearchHitUi(o.optString("kind"), o.optLong("id"), o.optLong("ts_ns"), o.optDouble("dur_ms"), o.optString("label"), o.optString("detail")))
                 }
@@ -1775,10 +1917,11 @@ class MainViewModel(
     fun selectAiProvider(providerId: String) {
         val preset = BUILTIN_AI_PROVIDERS.firstOrNull { it.id == providerId } ?: return
         viewModelScope.launch(PTBugFinderApp.boundedIoDispatcher) {
+            PTBugFinderApp.keyStoreReady.await()
             keyStore.saveSetting("provider_id", preset.id)
-            val url = keyStore.loadSetting("base_url_${preset.id}", preset.defaultBaseUrl)
-            val model = keyStore.loadSetting("model_${preset.id}", preset.defaultModel)
-            val key = keyStore.loadSecret("api_key_${preset.id}")
+            val url = keyStore.getCachedSetting("base_url_${preset.id}", preset.defaultBaseUrl)
+            val model = keyStore.getCachedSetting("model_${preset.id}", preset.defaultModel)
+            val key = keyStore.getCachedSecret("api_key_${preset.id}")
             _state.update {
                 it.copy(
                     selectedProviderId = preset.id,
@@ -1924,14 +2067,15 @@ class MainViewModel(
         }
         viewModelScope.launch(PTBugFinderApp.boundedIoDispatcher) {
             if (useSecondOpinion) {
+                PTBugFinderApp.keyStoreReady.await()
                 val secPreset = BUILTIN_AI_PROVIDERS.firstOrNull { it.id == st.secondaryProviderId } ?: BUILTIN_AI_PROVIDERS[1]
                 req.put(
                     "secondary_provider",
                     buildProviderJson(
                         secPreset.id,
-                        keyStore.loadSetting("base_url_${secPreset.id}", secPreset.defaultBaseUrl),
-                        keyStore.loadSecret("api_key_${secPreset.id}"),
-                        keyStore.loadSetting("model_${secPreset.id}", secPreset.defaultModel),
+                        keyStore.getCachedSetting("base_url_${secPreset.id}", secPreset.defaultBaseUrl),
+                        keyStore.getCachedSecret("api_key_${secPreset.id}"),
+                        keyStore.getCachedSetting("model_${secPreset.id}", secPreset.defaultModel),
                     ),
                 )
             }
@@ -2471,7 +2615,7 @@ class MainViewModel(
                         cacheDirProvider = { appCtx.cacheDir },
                         contentResolver = appCtx.contentResolver,
                         appPackageName = appCtx.packageName,
-                        keyStore = SecureKeyStore(appCtx),
+                        keyStore = PTBugFinderApp.getSecureKeyStore(appCtx),
                         shouldRequestLocalNet = { baseUrl ->
                             LocalNetworkPermissionHelper.shouldRequestPermission(appCtx, baseUrl)
                         },

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -34,6 +35,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
@@ -42,10 +44,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.perfetto.ptbugfinder.R
 import com.perfetto.ptbugfinder.ui.BugFindingUi
 import com.perfetto.ptbugfinder.ui.MainUiState
@@ -53,6 +57,33 @@ import com.perfetto.ptbugfinder.ui.ProcessItem
 import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
 
 private val FlatCardShape = RoundedCornerShape(8.dp)
+private val BugBadgeTextStyle = TextStyle(
+    fontSize = 10.sp,
+    lineHeight = 14.sp,
+    fontWeight = FontWeight.Medium,
+    fontFamily = FontFamily.Monospace,
+)
+private val BugTitleTextStyle = TextStyle(
+    fontSize = 13.sp,
+    lineHeight = 18.sp,
+    fontWeight = FontWeight.SemiBold,
+)
+private val BugBodyTextStyle = TextStyle(
+    fontSize = 12.sp,
+    lineHeight = 17.sp,
+    fontWeight = FontWeight.Normal,
+)
+private val BugMonoBodyTextStyle = TextStyle(
+    fontSize = 12.sp,
+    lineHeight = 17.sp,
+    fontWeight = FontWeight.Normal,
+    fontFamily = FontFamily.Monospace,
+)
+private val BugActionTextStyle = TextStyle(
+    fontSize = 12.sp,
+    lineHeight = 16.sp,
+    fontWeight = FontWeight.SemiBold,
+)
 
 private val BUG_CATEGORIES = listOf(
     "ANR", "Jank", "Binder", "IO", "Memory", "Startup", "Crash", "CPU",
@@ -65,6 +96,13 @@ private val SEVERITY_OPTIONS = listOf(
     Triple("Medium", "Medium", "sev_filter_medium"),
     Triple("Low", "Low", "sev_filter_low"),
 )
+
+private fun severityBadgeColor(severity: String): Color = when (severity) {
+    "Critical" -> PtSemanticColors.Critical
+    "High" -> PtSemanticColors.High
+    "Medium" -> PtSemanticColors.Medium
+    else -> PtSemanticColors.Low
+}
 
 @Composable
 fun BugFinderScreen(
@@ -85,13 +123,8 @@ fun BugFinderScreen(
     val report = state.report
     val hasTrace = state.summary != null && state.traceHandle > 0L
     val selectedProc = state.selectedProcess
-    val filtered = remember(report.findings, state.severityFilter, state.categoryFilter) {
-        report.findings.filter { f ->
-            val sevOk = state.severityFilter == null || f.severity.equals(state.severityFilter, ignoreCase = true)
-            val catOk = state.categoryFilter == null || f.category.contains(state.categoryFilter, ignoreCase = true)
-            sevOk && catOk
-        }
-    }
+    // Pre-filtered strictly off Dispatchers.Main inside MainViewModel (zero in-composable filter/alloc).
+    val visibleBugs = state.visibleBugs.items
     val expandedIds = remember(state.selectedUpid, state.traceHandle) {
         mutableStateMapOf<String, Boolean>()
     }
@@ -99,30 +132,26 @@ fun BugFinderScreen(
         { id -> expandedIds[id] = expandedIds[id] != true }
     }
 
-    val scoreColor = remember(report.healthScore) {
-        when {
-            report.healthScore >= 85 -> PtSemanticColors.Healthy
-            report.healthScore >= 60 -> PtSemanticColors.Medium
-            else -> PtSemanticColors.Critical
-        }
+    val scoreColor = when {
+        report.healthScore >= 85 -> PtSemanticColors.Healthy
+        report.healthScore >= 60 -> PtSemanticColors.Medium
+        else -> PtSemanticColors.Critical
     }
     val cardBg = MaterialTheme.colorScheme.surfaceContainerLow
     val containerBg = MaterialTheme.colorScheme.surfaceContainer
     val badgeBg = MaterialTheme.colorScheme.surfaceContainerHighest
     val secondaryBg = MaterialTheme.colorScheme.secondaryContainer
     val outlineColor = MaterialTheme.colorScheme.outlineVariant
-    val labelSmallStyle = MaterialTheme.typography.labelSmall
-    val titleSmallStyle = MaterialTheme.typography.titleSmall
-    val bodySmallStyle = MaterialTheme.typography.bodySmall
-    val monoBodySmallStyle = remember(bodySmallStyle) {
-        bodySmallStyle.copy(fontFamily = FontFamily.Monospace)
-    }
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val onSurfaceColor = MaterialTheme.colorScheme.onSurface
+    val onSurfaceVariantColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val jumpLabel = stringResource(R.string.action_jump_timeline)
 
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         if (state.summary != null || state.processes.isNotEmpty()) {
             item(key = "scanning_app_header", contentType = "app_header") {
@@ -166,7 +195,7 @@ fun BugFinderScreen(
                         fontWeight = FontWeight.Bold,
                         color = scoreColor,
                     )
-                    Text("/100", style = bodySmallStyle, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("/100", style = BugBodyTextStyle, color = onSurfaceVariantColor)
                     IconButton(
                         onClick = onRescan,
                         modifier = Modifier.testTag("rescan_bugs_button"),
@@ -193,7 +222,7 @@ fun BugFinderScreen(
                     } else {
                         "AI-Deep Plain-Text Bug Reports"
                     },
-                    style = titleSmallStyle,
+                    style = BugTitleTextStyle,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -300,15 +329,15 @@ fun BugFinderScreen(
                             text = imp.formattedHeader.ifEmpty {
                                 "#${imp.rank} ${imp.title} (${imp.findingCount}×)"
                             },
-                            style = titleSmallStyle,
+                            style = BugTitleTextStyle,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = imp.action,
-                            style = bodySmallStyle,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = BugBodyTextStyle,
+                            color = onSurfaceVariantColor,
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -360,7 +389,7 @@ fun BugFinderScreen(
             }
         }
 
-        if (filtered.isEmpty()) {
+        if (visibleBugs.isEmpty()) {
             item(key = "empty_findings", contentType = "empty") {
                 Text(
                     text = if (state.summary == null) {
@@ -369,29 +398,30 @@ fun BugFinderScreen(
                         "No findings match the current filter."
                     },
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = onSurfaceVariantColor,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
                         .background(cardBg, FlatCardShape)
                         .padding(20.dp),
                 )
             }
         } else {
             items(
-                items = filtered,
+                items = visibleBugs,
                 key = { it.id },
-                contentType = { "bug_card" },
+                contentType = { bug -> if (expandedIds[bug.id] == true) "bug_row_expanded" else "bug_row" },
             ) { bug ->
-                BugFindingCard(
+                BugRow(
                     bug = bug,
                     expanded = expandedIds[bug.id] == true,
                     cardBg = cardBg,
                     badgeBg = badgeBg,
                     outlineColor = outlineColor,
-                    labelSmallStyle = labelSmallStyle,
-                    titleSmallStyle = titleSmallStyle,
-                    bodySmallStyle = bodySmallStyle,
-                    monoBodySmallStyle = monoBodySmallStyle,
+                    primaryColor = primaryColor,
+                    onSurfaceColor = onSurfaceColor,
+                    onSurfaceVariantColor = onSurfaceVariantColor,
+                    jumpLabel = jumpLabel,
                     onToggleExpand = onToggleExpandById,
                     onJump = onJumpToBug,
                     onCopy = onCopyBug,
@@ -462,32 +492,27 @@ private fun ScanningAppHeaderBanner(
 }
 
 /**
- * Ultra-lightweight flat bug card: single `Column` with `background()`/`border()` modifiers
- * (zero Material 3 `Card`/`Surface` wrapper layers), cached `TextStyle`s, pre-formatted Rust
- * strings, and stable shared callbacks so `LazyColumn` scroll skips cleanly.
+ * Ultra-fast flat bug row with top-level cached `Shape`/`TextStyle`s, zero Material ripple
+ * `IndicationNode` allocations (`interactionSource = null, indication = null`), and a fixed
+ * single-pass collapsed layout so `LazyColumn` fling scrolling eliminates GC & layout jank.
  */
 @Composable
-private fun BugFindingCard(
+private fun BugRow(
     bug: BugFindingUi,
     expanded: Boolean,
     cardBg: Color,
     badgeBg: Color,
     outlineColor: Color,
-    labelSmallStyle: androidx.compose.ui.text.TextStyle,
-    titleSmallStyle: androidx.compose.ui.text.TextStyle,
-    bodySmallStyle: androidx.compose.ui.text.TextStyle,
-    monoBodySmallStyle: androidx.compose.ui.text.TextStyle,
+    primaryColor: Color,
+    onSurfaceColor: Color,
+    onSurfaceVariantColor: Color,
+    jumpLabel: String,
     onToggleExpand: (String) -> Unit,
     onJump: (BugFindingUi) -> Unit,
     onCopy: (BugFindingUi) -> Unit,
     onAiFix: (BugFindingUi) -> Unit,
 ) {
-    val badgeColor: Color = when (bug.severity) {
-        "Critical" -> PtSemanticColors.Critical
-        "High" -> PtSemanticColors.High
-        "Medium" -> PtSemanticColors.Medium
-        else -> PtSemanticColors.Low
-    }
+    val badgeColor = severityBadgeColor(bug.severity)
     val badgeText = bug.badgeLabel.ifEmpty { "${bug.severity} · ${bug.category}" }
     val timingText = bug.formattedDur.ifEmpty { bug.formattedTime }
     val subtitleText = bug.shortSubtitle.ifEmpty {
@@ -497,12 +522,16 @@ private fun BugFindingCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
             .background(cardBg, FlatCardShape)
-            .border(1.dp, outlineColor, FlatCardShape)
-            .clickable { onToggleExpand(bug.id) }
-            .padding(12.dp)
+            .clickable(
+                interactionSource = null,
+                indication = null,
+                onClick = { onToggleExpand(bug.id) },
+            )
+            .padding(10.dp)
             .testTag("bug_card_${bug.id}"),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -512,18 +541,18 @@ private fun BugFindingCard(
             Text(
                 text = badgeText,
                 color = badgeColor,
-                style = labelSmallStyle,
+                style = BugBadgeTextStyle,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
-                    .widthIn(min = 72.dp, max = 180.dp)
+                    .widthIn(min = 68.dp, max = 180.dp)
                     .background(badgeBg, FlatCardShape)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
             )
             Text(
                 text = timingText,
-                style = labelSmallStyle,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = BugBadgeTextStyle,
+                color = onSurfaceVariantColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -531,24 +560,25 @@ private fun BugFindingCard(
             Icon(
                 imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
                 contentDescription = if (expanded) "Collapse bug details" else "Expand bug details",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = onSurfaceVariantColor,
             )
         }
 
         Text(
             text = bug.title,
-            style = titleSmallStyle,
-            maxLines = if (expanded) 4 else 2,
+            style = BugTitleTextStyle,
+            color = onSurfaceColor,
+            maxLines = if (expanded) 4 else 1,
             overflow = TextOverflow.Ellipsis,
-            softWrap = true,
+            softWrap = expanded,
         )
         Text(
             text = subtitleText,
-            style = bodySmallStyle,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = if (expanded) 10 else 2,
+            style = BugBodyTextStyle,
+            color = onSurfaceVariantColor,
+            maxLines = if (expanded) 10 else 1,
             overflow = TextOverflow.Ellipsis,
-            softWrap = true,
+            softWrap = expanded,
         )
 
         if (expanded) {
@@ -559,75 +589,126 @@ private fun BugFindingCard(
             if (bug.evidenceSummary.isNotBlank()) {
                 Text(
                     text = "Call Chain / Evidence",
-                    style = labelSmallStyle,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = BugBadgeTextStyle,
+                    color = onSurfaceVariantColor,
                 )
                 Text(
                     text = bug.evidenceSummary,
-                    style = monoBodySmallStyle,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    style = BugMonoBodyTextStyle,
+                    color = onSurfaceColor,
                     softWrap = true,
                 )
             }
             Text(
                 text = "Thread State / Context",
-                style = labelSmallStyle,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = BugBadgeTextStyle,
+                color = onSurfaceVariantColor,
             )
             Text(
                 text = bug.expandedContextLabel.ifEmpty {
                     "${bug.threadName} (tid=${bug.tid}) · ${bug.formattedTime}"
                 },
-                style = monoBodySmallStyle,
-                color = MaterialTheme.colorScheme.onSurface,
+                style = BugMonoBodyTextStyle,
+                color = onSurfaceColor,
                 softWrap = true,
             )
             Text(
                 text = "Fix Action",
-                style = labelSmallStyle,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = BugBadgeTextStyle,
+                color = onSurfaceVariantColor,
             )
             Text(
                 text = bug.improvementAction,
-                style = bodySmallStyle,
-                color = MaterialTheme.colorScheme.primary,
+                style = BugBodyTextStyle,
+                color = primaryColor,
                 softWrap = true,
             )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = { onJump(bug) },
+                    shape = FlatCardShape,
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) {
+                    Text(jumpLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = { onCopy(bug) },
+                    shape = FlatCardShape,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Copy", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = { onAiFix(bug) },
+                    shape = FlatCardShape,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("AI Fix", maxLines = 1)
+                }
+            }
         } else {
-            Text(
-                text = "Fix: ${bug.improvementAction}",
-                style = bodySmallStyle,
-                color = MaterialTheme.colorScheme.primary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                softWrap = true,
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            FilledTonalButton(
-                onClick = { onJump(bug) },
-                shape = FlatCardShape,
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(stringResource(R.string.action_jump_timeline), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            OutlinedButton(
-                onClick = { onCopy(bug) },
-                shape = FlatCardShape,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text("Copy", maxLines = 1)
-            }
-            OutlinedButton(
-                onClick = { onAiFix(bug) },
-                shape = FlatCardShape,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text("AI Fix", maxLines = 1)
+                Text(
+                    text = jumpLabel,
+                    style = BugActionTextStyle,
+                    color = primaryColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .height(48.dp)
+                        .background(badgeBg, FlatCardShape)
+                        .clickable(
+                            interactionSource = null,
+                            indication = null,
+                            onClick = { onJump(bug) },
+                        )
+                        .padding(horizontal = 12.dp, vertical = 14.dp),
+                )
+                Text(
+                    text = "Copy",
+                    style = BugActionTextStyle,
+                    color = onSurfaceColor,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(48.dp)
+                        .border(1.dp, outlineColor, FlatCardShape)
+                        .clickable(
+                            interactionSource = null,
+                            indication = null,
+                            onClick = { onCopy(bug) },
+                        )
+                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                )
+                Text(
+                    text = "AI Fix",
+                    style = BugActionTextStyle,
+                    color = primaryColor,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .height(48.dp)
+                        .border(1.dp, outlineColor, FlatCardShape)
+                        .clickable(
+                            interactionSource = null,
+                            indication = null,
+                            onClick = { onAiFix(bug) },
+                        )
+                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                )
             }
         }
     }

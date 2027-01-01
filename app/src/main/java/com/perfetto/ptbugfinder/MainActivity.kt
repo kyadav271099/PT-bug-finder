@@ -139,7 +139,9 @@ private data class OmniboxSlice(
 @Immutable
 private data class ProcessPickerSlice(
     val show: Boolean,
-    val processes: List<ProcessItem>,
+    val visibleProcesses: List<ProcessItem>,
+    val totalProcessCount: Int,
+    val androidAppCount: Int,
     val selectedUpid: Long?,
     val query: String,
     val appsOnly: Boolean,
@@ -399,9 +401,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        val tab = viewModel.state.value.activeTab
+        val snap = viewModel.state.value
+        val tab = snap.activeTab
         if (NativeRendererBridge.isLoaded) {
-            val isCanvasTab = tab == AppTab.TIMELINE || tab == AppTab.FLAMEGRAPH
+            val isCanvasUncovered = (tab == AppTab.TIMELINE || tab == AppTab.FLAMEGRAPH) &&
+                !snap.showProcessPickerSheet &&
+                !snap.showCopyExportSheet &&
+                !snap.showCommandPalette
             NativeRendererBridge.nativeSetViewMode(
                 if (tab == AppTab.FLAMEGRAPH) {
                     NativeRendererBridge.VIEW_MODE_FLAMEGRAPH
@@ -409,21 +415,20 @@ class MainActivity : ComponentActivity() {
                     NativeRendererBridge.VIEW_MODE_TIMELINE
                 },
             )
-            NativeRendererBridge.nativeSetRenderPaused(!isCanvasTab)
+            NativeRendererBridge.nativeSetRenderPaused(!isCanvasUncovered)
         }
     }
 
     override fun onPause() {
+        val searchFocused = viewModel.state.value.isSearchFocused
         val focused = currentFocus
-        if (focused != null) {
+        if (focused != null && (searchFocused || isImeVisible(window.decorView))) {
             focused.clearFocus()
-            if (viewModel.state.value.isSearchFocused) {
+            if (searchFocused) {
                 viewModel.setSearchFocused(false)
             }
-            if (isImeVisible(window.decorView)) {
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                imm?.hideSoftInputFromWindow(focused.windowToken, 0)
-            }
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(focused.windowToken, 0)
         }
         if (NativeRendererBridge.isLoaded) {
             NativeRendererBridge.nativeSetRenderPaused(true)
@@ -553,6 +558,41 @@ private fun PTBugFinderWorkspace(
     }
     val activeTab by activeTabFlow.collectAsStateWithLifecycle(initialValue = viewModel.state.value.activeTab)
 
+    val isCanvasUncoveredFlow = remember(viewModel) {
+        viewModel.state.map { s ->
+            val isCanvasTab = s.activeTab == AppTab.TIMELINE || s.activeTab == AppTab.FLAMEGRAPH
+            isCanvasTab &&
+                !s.showProcessPickerSheet &&
+                !s.showCopyExportSheet &&
+                !s.showCommandPalette
+        }.distinctUntilChanged()
+    }
+    val isCanvasUncovered by isCanvasUncoveredFlow.collectAsStateWithLifecycle(
+        initialValue = viewModel.state.value.let { s ->
+            val isCanvasTab = s.activeTab == AppTab.TIMELINE || s.activeTab == AppTab.FLAMEGRAPH
+            isCanvasTab &&
+                !s.showProcessPickerSheet &&
+                !s.showCopyExportSheet &&
+                !s.showCommandPalette
+        },
+    )
+    LaunchedEffect(isCanvasUncovered, activeTab) {
+        if (NativeRendererBridge.isLoaded) {
+            if (isCanvasUncovered) {
+                NativeRendererBridge.nativeSetViewMode(
+                    if (activeTab == AppTab.FLAMEGRAPH) {
+                        NativeRendererBridge.VIEW_MODE_FLAMEGRAPH
+                    } else {
+                        NativeRendererBridge.VIEW_MODE_TIMELINE
+                    },
+                )
+                NativeRendererBridge.nativeSetRenderPaused(false)
+            } else {
+                NativeRendererBridge.nativeSetRenderPaused(true)
+            }
+        }
+    }
+
     var previousTab by remember { mutableStateOf<AppTab?>(null) }
     LaunchedEffect(activeTab) {
         val prev = previousTab
@@ -567,21 +607,6 @@ private fun PTBugFinderWorkspace(
             }
         }
         previousTab = activeTab
-        if (prev != null && prev != activeTab && NativeRendererBridge.isLoaded) {
-            when (activeTab) {
-                AppTab.TIMELINE -> {
-                    NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
-                    NativeRendererBridge.nativeSetRenderPaused(false)
-                }
-                AppTab.FLAMEGRAPH -> {
-                    NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_FLAMEGRAPH)
-                    NativeRendererBridge.nativeSetRenderPaused(false)
-                }
-                AppTab.BUG_FINDER, AppTab.SQL_PIVOT, AppTab.AI_ASSISTANT -> {
-                    NativeRendererBridge.nativeSetRenderPaused(true)
-                }
-            }
-        }
     }
 
     val openDocLauncher = rememberLauncherForActivityResult(
@@ -1310,7 +1335,9 @@ private fun ProcessPickerHost(
         viewModel.state.map {
             ProcessPickerSlice(
                 show = it.showProcessPickerSheet,
-                processes = it.processes,
+                visibleProcesses = it.visibleProcesses.items,
+                totalProcessCount = it.allProcessesCount,
+                androidAppCount = it.androidAppCount,
                 selectedUpid = it.selectedUpid,
                 query = it.processPickerQuery,
                 appsOnly = it.processPickerAppsOnly,
@@ -1318,11 +1345,13 @@ private fun ProcessPickerHost(
         }.distinctUntilChanged()
     }
     val slice by sliceFlow.collectAsStateWithLifecycle(
-        initialValue = ProcessPickerSlice(false, emptyList(), null, "", true),
+        initialValue = ProcessPickerSlice(false, emptyList(), 0, 0, null, "", true),
     )
     if (slice.show) {
         AndroidAppPickerSheet(
-            processes = slice.processes,
+            visibleProcesses = slice.visibleProcesses,
+            totalProcessCount = slice.totalProcessCount,
+            androidAppCount = slice.androidAppCount,
             selectedUpid = slice.selectedUpid,
             query = slice.query,
             appsOnly = slice.appsOnly,
@@ -1534,7 +1563,7 @@ private fun SearchResultsOverlay(
                     .heightIn(max = 260.dp),
             ) {
                 items(
-                    items = results.take(8),
+                    items = results,
                     key = { "${it.kind}_${it.id}_${it.tsNs}" },
                     contentType = { "search_hit" },
                 ) { hit ->

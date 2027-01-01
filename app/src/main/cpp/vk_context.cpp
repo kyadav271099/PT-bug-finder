@@ -414,11 +414,39 @@ void VkContext::detach_surface() noexcept {
     const bool had_surface = (swapchain_ != VK_NULL_HANDLE || surface_ != VK_NULL_HANDLE || !framebuffers_.empty() || !swapchain_image_views_.empty());
     surface_attached_.store(false, std::memory_order_release);
     if (!had_surface) {
+        frame_submitted_since_wait_ = false;
         return;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    if (device_ != VK_NULL_HANDLE && vk_.vkDeviceWaitIdle != nullptr) {
-        vk_.vkDeviceWaitIdle(device_);
+    // Avoid unconditional vkDeviceWaitIdle during surface teardown: wait only on the
+    // single in-flight VkFence (4 ms cap). If already signaled or no frame was submitted
+    // since the last wait, this returns immediately (0 ms).
+    if (device_ != VK_NULL_HANDLE &&
+        frame_submitted_since_wait_ &&
+        in_flight_fence_ != VK_NULL_HANDLE &&
+        vk_.vkWaitForFences != nullptr) {
+        const VkResult wr = vk_.vkWaitForFences(
+            device_, 1, &in_flight_fence_, VK_TRUE, kDetachFenceTimeoutNs
+        );
+        if (wr == VK_TIMEOUT || wr == VK_NOT_READY) {
+            __android_log_print(
+                ANDROID_LOG_WARN, kTag,
+                "VkContext::detach_surface fence wait timed out (res=%d after %.2f ms); falling back to vkQueueWaitIdle",
+                static_cast<int>(wr), elapsed_ms(t0)
+            );
+            if (graphics_queue_ != VK_NULL_HANDLE && vk_.vkQueueWaitIdle != nullptr) {
+                vk_.vkQueueWaitIdle(graphics_queue_);
+            }
+        } else if (wr != VK_SUCCESS) {
+            __android_log_print(
+                ANDROID_LOG_WARN, kTag,
+                "VkContext::detach_surface vkWaitForFences returned %d",
+                static_cast<int>(wr)
+            );
+        }
+        frame_submitted_since_wait_ = false;
+    } else {
+        frame_submitted_since_wait_ = false;
     }
     destroy_swapchain_internal();
     if (surface_ != VK_NULL_HANDLE && instance_ != VK_NULL_HANDLE && vk_.vkDestroySurfaceKHR != nullptr) {

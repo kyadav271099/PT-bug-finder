@@ -74,7 +74,7 @@ bool VkRenderer::init() {
     name_current_render_thread();
     __android_log_print(
         ANDROID_LOG_INFO, kTag,
-        "Vulkan renderer initialized (1-frame-in-flight SSBOs, <=3 draw calls/frame, 8ms acquire/fence guard, adaptive BLAST pacer)"
+        "Vulkan renderer initialized (1-frame-in-flight SSBOs, <=3 draw calls/frame, 8ms acquire/fence guard, 4ms detach fence, 3.0ms/8ms adaptive BLAST pacer)"
     );
     return true;
 }
@@ -555,6 +555,9 @@ bool VkRenderer::create_frame_resources() {
         wds.pImageInfo = &dii;
         vk.vkUpdateDescriptorSets(dev, 1, &wds, 0, nullptr);
     }
+    ctx_.set_in_flight_fence(frames_[0].in_flight);
+    ctx_.set_frame_submitted_since_wait(false);
+    frame_submitted_since_wait_ = false;
     return true;
 }
 
@@ -812,7 +815,7 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         return FrameRenderStatus::Skipped;
     }
 
-    // Adaptive BLAST backpressure guard: if the previous acquire exceeded 4.5 ms, timed out,
+    // Adaptive BLAST backpressure guard: if the previous acquire exceeded 3.0 ms, timed out,
     // or vkQueuePresentKHR took > 8 ms, skip this vsync cleanly so SurfaceFlinger drains its
     // BLAST queue instead of piling up waitForBufferRelease / BufferStuffing stalls.
     if (consume_backpressure_skip_vsync()) {
@@ -822,6 +825,13 @@ FrameRenderStatus VkRenderer::render_frame_ex(
     auto& vk = ctx_.loader();
     VkDevice dev = ctx_.device();
     auto& fr = frames_[frame_index_];
+
+    // If detach_surface() already waited on the single in-flight fence, mirror that state
+    // locally so we don't redundantly stall on the same fence.
+    if (fr.fence_submitted && !ctx_.frame_submitted_since_wait()) {
+        fr.fence_submitted = false;
+        frame_submitted_since_wait_ = false;
+    }
 
     // Strict 1-frame-in-flight BLAST pacing: wait cleanly on the single in-flight VkFence
     // (8 ms timeout) BEFORE vkAcquireNextImageKHR. If unsignaled, skip this vsync cleanly
@@ -837,6 +847,8 @@ FrameRenderStatus VkRenderer::render_frame_ex(
             return FrameRenderStatus::Error;
         }
         fr.fence_submitted = false;
+        frame_submitted_since_wait_ = false;
+        ctx_.set_frame_submitted_since_wait(false);
     }
 
     // Collect GPU timestamp delta from the previous time this frame slot executed (non-blocking).
@@ -885,7 +897,7 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         return FrameRenderStatus::Error;
     }
     if (acquire_ms > kAcquireBackpressureThresholdMs) {
-        // SurfaceFlinger took >4.5 ms to return a free buffer; skip the very next vsync so it drains.
+        // SurfaceFlinger took >3.0 ms to return a free buffer; skip the very next vsync so it drains.
         backpressure_skip_vsyncs_ = std::max(backpressure_skip_vsyncs_, 1u);
         skip_next_present_for_backpressure_ = true;
     }
@@ -1047,6 +1059,9 @@ FrameRenderStatus VkRenderer::render_frame_ex(
             fr.in_flight = new_fence;
         }
         fr.fence_submitted = false;
+        frame_submitted_since_wait_ = false;
+        ctx_.set_in_flight_fence(fr.in_flight);
+        ctx_.set_frame_submitted_since_wait(false);
         if (sub_res == VK_ERROR_OUT_OF_DATE_KHR) {
             ctx_.mark_swapchain_suboptimal(true);
             out_need_recreate_swapchain = true;
@@ -1055,6 +1070,8 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         return FrameRenderStatus::Error;
     }
     fr.fence_submitted = true;
+    frame_submitted_since_wait_ = true;
+    ctx_.set_frame_submitted_since_wait(true);
     last_submitted_slot_ = static_cast<int>(frame_index_);
 
     VkSwapchainKHR sc_handle = ctx_.swapchain();
@@ -1070,8 +1087,8 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         verify_and_log_render_thread_name("vkQueuePresentKHR");
     }
     // Skip blocking vkQueuePresentKHR if detach/pause arrived while recording/submitting.
-    // The single in-flight fence is already marked submitted, so teardown's vkDeviceWaitIdle
-    // drains our <0.5 ms GPU pass cleanly without queueing a stalled SurfaceFlinger present.
+    // The single in-flight fence is already marked submitted, so detach_surface()'s bounded
+    // 4 ms fence wait drains our <0.5 ms GPU pass cleanly without queueing a stalled present.
     if (should_abort()) {
         return FrameRenderStatus::Skipped;
     }
@@ -1297,6 +1314,9 @@ void VkRenderer::shutdown() noexcept {
         vk.vkDestroyPipelineLayout(dev, pipeline_layout_, nullptr);
         pipeline_layout_ = VK_NULL_HANDLE;
     }
+    ctx_.set_in_flight_fence(VK_NULL_HANDLE);
+    ctx_.set_frame_submitted_since_wait(false);
+    frame_submitted_since_wait_ = false;
     for (auto& fr : frames_) {
         destroy_ssbo(fr.rect_ssbo);
         destroy_ssbo(fr.line_ssbo);

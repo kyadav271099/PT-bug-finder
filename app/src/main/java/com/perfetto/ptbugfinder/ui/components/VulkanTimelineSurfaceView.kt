@@ -59,6 +59,7 @@ class VulkanTimelineSurfaceView @JvmOverloads constructor(
 
     private var inputLocked: Boolean = true
     private var areaSelectActive: Boolean = false
+    private var disallowInterceptRequested: Boolean = false
     private var surfaceAttached: Boolean = false
     private var lastReportedW: Int = -1
     private var lastReportedH: Int = -1
@@ -224,7 +225,10 @@ class VulkanTimelineSurfaceView @JvmOverloads constructor(
         }
         if (inputLocked) {
             stopFlingPoll()
-            parent?.requestDisallowInterceptTouchEvent(false)
+            if (disallowInterceptRequested) {
+                disallowInterceptRequested = false
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
             if (areaSelectActive) {
                 areaSelectActive = false
                 if (NativeRendererBridge.isLoaded) {
@@ -237,11 +241,16 @@ class VulkanTimelineSurfaceView @JvmOverloads constructor(
             }
             return false
         }
-        when (action) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+        // Keep Android's default vsync-batched MotionEvent delivery (NO requestUnbufferedDispatch)
+        // and only walk ViewParent once on ACTION_DOWN / UP / CANCEL — zero work on ACTION_MOVE.
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (!disallowInterceptRequested) {
+                disallowInterceptRequested = true
                 parent?.requestDisallowInterceptTouchEvent(true)
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            if (disallowInterceptRequested) {
+                disallowInterceptRequested = false
                 parent?.requestDisallowInterceptTouchEvent(false)
             }
         }

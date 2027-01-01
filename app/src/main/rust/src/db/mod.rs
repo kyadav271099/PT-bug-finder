@@ -87,15 +87,21 @@ impl TraceDatabase {
         open_readonly_at(&self.db_path, self.budget, self.start_ts_ns, self.end_ts_ns)
     }
 
-    /// Lightweight cache shrink suitable for `TRIM_MEMORY_UI_HIDDEN` (`level <= 20`).
+    /// Lightweight cache shrink suitable for `TRIM_MEMORY_UI_HIDDEN` (`level <= 20`)
+    /// and post-scan/post-export steady-state trimming.
     /// Never invalidates open trace handles, metadata, or track tables.
     pub fn shrink_memory(&self) {
-        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+        let _ = self
+            .conn
+            .execute_batch("PRAGMA cache_size = -1024; PRAGMA shrink_memory;");
+        purge_allocator_pages();
     }
 
     /// Deeper cache release suitable for `TRIM_MEMORY_BACKGROUND` and higher (`level >= 40`).
     pub fn trim_background_caches(&self) {
-        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+        let _ = self
+            .conn
+            .execute_batch("PRAGMA cache_size = -1024; PRAGMA shrink_memory;");
         purge_allocator_pages();
     }
 

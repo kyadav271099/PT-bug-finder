@@ -236,6 +236,14 @@ pub struct PerfettoDecoder {
     compact_switch_decoded: u64,
     legacy_switch_decoded: u64,
     last_packet_ts: i64,
+    /// Single-slot inline fast-path caches bypassing hash map lookups on consecutive events.
+    last_sched_tid: i32,
+    last_sched_utid: i64,
+    last_atrace_key: (i32, i32),
+    last_atrace_val: (i64, i64, i64),
+    last_track_uuid: u64,
+    last_track_id: i64,
+    last_track_owner: (Option<i64>, Option<i64>),
 }
 
 impl Default for PerfettoDecoder {
@@ -278,6 +286,13 @@ impl PerfettoDecoder {
             compact_switch_decoded: 0,
             legacy_switch_decoded: 0,
             last_packet_ts: 0,
+            last_sched_tid: 0,
+            last_sched_utid: 0,
+            last_atrace_key: (0, 0),
+            last_atrace_val: (0, 0, 0),
+            last_track_uuid: 0,
+            last_track_id: 0,
+            last_track_owner: (None, None),
         }
     }
 
@@ -741,6 +756,12 @@ impl PerfettoDecoder {
                         if !name.is_empty() {
                             sink.update_thread_name_prio(utid, &name, THREAD_NAME_PRIO_PROC_TREE);
                         }
+                        if tid == self.last_sched_tid {
+                            self.last_sched_tid = 0;
+                        }
+                        if tid == self.last_atrace_key.0 {
+                            self.last_atrace_key = (0, 0);
+                        }
                     }
                 }
                 _ => {}
@@ -987,6 +1008,19 @@ impl PerfettoDecoder {
 
         self.track_uuid_to_id.insert(uuid, track_id);
         self.track_uuid_owner.insert(uuid, (track_upid, utid));
+        if uuid != 0 {
+            self.last_track_uuid = uuid;
+            self.last_track_id = track_id;
+            self.last_track_owner = (track_upid, utid);
+        }
+        if let Some(tid) = thread_tid {
+            if tid == self.last_sched_tid {
+                self.last_sched_tid = 0;
+            }
+            if tid == self.last_atrace_key.0 {
+                self.last_atrace_key = (0, 0);
+            }
+        }
         Ok(())
     }
 
@@ -1055,21 +1089,35 @@ impl PerfettoDecoder {
             })
             .unwrap_or_default();
 
-        let track_id = self
-            .track_uuid_to_id
-            .get(&track_uuid)
-            .copied()
-            .unwrap_or_else(|| {
-                let id = if self.track_uuid_to_id.len() >= 512 {
-                    sink.ensure_async_track("Unlinked TrackEvents", Some(0))
-                } else {
-                    sink.ensure_async_track(&format!("Track {track_uuid}"), Some(0))
-                };
-                self.track_uuid_to_id.insert(track_uuid, id);
-                self.track_uuid_owner.insert(track_uuid, (Some(0), None));
-                id
-            });
-        let (upid, utid) = self.track_uuid_owner.get(&track_uuid).copied().unwrap_or((None, None));
+        let (track_id, (upid, utid)) = if track_uuid != 0 && track_uuid == self.last_track_uuid && self.last_track_id > 0 {
+            (self.last_track_id, self.last_track_owner)
+        } else {
+            let id = self
+                .track_uuid_to_id
+                .get(&track_uuid)
+                .copied()
+                .unwrap_or_else(|| {
+                    let id = if self.track_uuid_to_id.len() >= 512 {
+                        sink.ensure_async_track("Unlinked TrackEvents", Some(0))
+                    } else {
+                        sink.ensure_async_track(&format!("Track {track_uuid}"), Some(0))
+                    };
+                    self.track_uuid_to_id.insert(track_uuid, id);
+                    self.track_uuid_owner.insert(track_uuid, (Some(0), None));
+                    id
+                });
+            let owner = self
+                .track_uuid_owner
+                .get(&track_uuid)
+                .copied()
+                .unwrap_or((None, None));
+            if track_uuid != 0 {
+                self.last_track_uuid = track_uuid;
+                self.last_track_id = id;
+                self.last_track_owner = owner;
+            }
+            (id, owner)
+        };
 
         let arg_set_id = if args.is_empty() {
             None
@@ -1332,7 +1380,14 @@ impl PerfettoDecoder {
             let _tcpu = waking_target_cpu.get(i).copied().unwrap_or(cpu);
             let _prio = waking_prio.get(i).copied().unwrap_or(120);
             sink.observe_ts(ts_ns);
-            let (_upid, utid) = sink.ensure_thread_sched(pid, "");
+            let utid = if pid == self.last_sched_tid && self.last_sched_utid > 0 {
+                self.last_sched_utid
+            } else {
+                let (_upid, u) = sink.ensure_thread_sched(pid, "");
+                self.last_sched_tid = pid;
+                self.last_sched_utid = u;
+                u
+            };
             if !comm.is_empty() {
                 sink.update_thread_name_prio(utid, comm, THREAD_NAME_PRIO_WAKING);
             }
@@ -1374,7 +1429,14 @@ impl PerfettoDecoder {
 
             sink.observe_ts(ts_ns);
             let next_utid = if next_pid > 0 {
-                let (_n_upid, n_utid) = sink.ensure_thread_sched(next_pid, "");
+                let n_utid = if next_pid == self.last_sched_tid && self.last_sched_utid > 0 {
+                    self.last_sched_utid
+                } else {
+                    let (_n_upid, u) = sink.ensure_thread_sched(next_pid, "");
+                    self.last_sched_tid = next_pid;
+                    self.last_sched_utid = u;
+                    u
+                };
                 if !next_comm.is_empty() {
                     sink.update_thread_name_prio(n_utid, next_comm, THREAD_NAME_PRIO_SCHED_SWITCH);
                 }
@@ -1644,12 +1706,27 @@ impl PerfettoDecoder {
             .next()
             .and_then(|s| s.trim().parse::<i32>().ok())
             .filter(|&v| v > 0);
-        let (upid, utid) = if let Some(tgid) = parsed_tgid {
-            let p = sink.ensure_process_comm(tgid, "");
-            let t = sink.ensure_thread(tid.max(0), p, "");
-            (p, t)
+        let tgid_key = parsed_tgid.unwrap_or(0);
+        let (upid, utid, cached_track_id) = if tid > 0 && self.last_atrace_key == (tid, tgid_key) {
+            self.last_atrace_val
         } else {
-            sink.ensure_thread_unmapped(tid.max(0), "")
+            let (p, t) = if let Some(tgid) = parsed_tgid {
+                let p = sink.ensure_process_comm(tgid, "");
+                let t = sink.ensure_thread(tid.max(0), p, "");
+                (p, t)
+            } else {
+                sink.ensure_thread_unmapped(tid.max(0), "")
+            };
+            let tr = if matches!(phase, b'B' | b'E' | b'I' | b'N') {
+                sink.ensure_thread_track(t, p, "")
+            } else {
+                0
+            };
+            if tid > 0 {
+                self.last_atrace_key = (tid, tgid_key);
+                self.last_atrace_val = (p, t, tr);
+            }
+            (p, t, tr)
         };
 
         match phase {
@@ -1658,7 +1735,15 @@ impl PerfettoDecoder {
                     return Ok(());
                 }
                 let name = parts.next().unwrap_or("");
-                let track_id = sink.ensure_thread_track(utid, upid, "");
+                let track_id = if cached_track_id > 0 {
+                    cached_track_id
+                } else {
+                    let tr = sink.ensure_thread_track(utid, upid, "");
+                    if tid > 0 {
+                        self.last_atrace_val.2 = tr;
+                    }
+                    tr
+                };
                 let sid = sink.next_slice_id();
                 let name_id = sink.arena.intern(name);
                 let category_id = sink.arena.intern("atrace");
@@ -1682,7 +1767,15 @@ impl PerfettoDecoder {
                 if ts_ns < MIN_VALID_TRACE_TS_NS {
                     return Ok(());
                 }
-                let track_id = sink.ensure_thread_track(utid, upid, "");
+                let track_id = if cached_track_id > 0 {
+                    cached_track_id
+                } else {
+                    let tr = sink.ensure_thread_track(utid, upid, "");
+                    if tid > 0 {
+                        self.last_atrace_val.2 = tr;
+                    }
+                    tr
+                };
                 self.push_pending_slice(
                     PendingSliceEvent {
                         track_id,
@@ -1704,7 +1797,15 @@ impl PerfettoDecoder {
                     return Ok(());
                 }
                 let name = parts.next().unwrap_or("");
-                let track_id = sink.ensure_thread_track(utid, upid, "");
+                let track_id = if cached_track_id > 0 {
+                    cached_track_id
+                } else {
+                    let tr = sink.ensure_thread_track(utid, upid, "");
+                    if tid > 0 {
+                        self.last_atrace_val.2 = tr;
+                    }
+                    tr
+                };
                 let sid = sink.next_slice_id();
                 let name_id = sink.arena.intern(name);
                 let category_id = sink.arena.intern("atrace");
@@ -1804,7 +1905,14 @@ impl PerfettoDecoder {
         }
 
         let prev_utid = if prev_pid > 0 {
-            let (_p_upid, p_utid) = sink.ensure_thread_sched(prev_pid, "");
+            let p_utid = if prev_pid == self.last_sched_tid && self.last_sched_utid > 0 {
+                self.last_sched_utid
+            } else {
+                let (_p_upid, u) = sink.ensure_thread_sched(prev_pid, "");
+                self.last_sched_tid = prev_pid;
+                self.last_sched_utid = u;
+                u
+            };
             if !prev_comm.is_empty() {
                 sink.update_thread_name_prio(p_utid, &prev_comm, THREAD_NAME_PRIO_SCHED_SWITCH);
             }
@@ -1813,7 +1921,14 @@ impl PerfettoDecoder {
             0
         };
         let next_utid = if next_pid > 0 {
-            let (_n_upid, n_utid) = sink.ensure_thread_sched(next_pid, "");
+            let n_utid = if next_pid == self.last_sched_tid && self.last_sched_utid > 0 {
+                self.last_sched_utid
+            } else {
+                let (_n_upid, u) = sink.ensure_thread_sched(next_pid, "");
+                self.last_sched_tid = next_pid;
+                self.last_sched_utid = u;
+                u
+            };
             if !next_comm.is_empty() {
                 sink.update_thread_name_prio(n_utid, &next_comm, THREAD_NAME_PRIO_SCHED_SWITCH);
             }
@@ -1859,12 +1974,26 @@ impl PerfettoDecoder {
             }
         }
         if wakee_pid > 0 {
-            let (_w_upid, w_utid) = sink.ensure_thread_sched(wakee_pid, "");
+            let w_utid = if wakee_pid == self.last_sched_tid && self.last_sched_utid > 0 {
+                self.last_sched_utid
+            } else {
+                let (_w_upid, u) = sink.ensure_thread_sched(wakee_pid, "");
+                self.last_sched_tid = wakee_pid;
+                self.last_sched_utid = u;
+                u
+            };
             if !wakee_comm.is_empty() {
                 sink.update_thread_name_prio(w_utid, &wakee_comm, THREAD_NAME_PRIO_WAKING);
             }
             let src_utid = if waker_pid > 0 {
-                sink.ensure_thread_sched(waker_pid, "").1
+                if waker_pid == self.last_sched_tid && self.last_sched_utid > 0 {
+                    self.last_sched_utid
+                } else {
+                    let (_src_upid, u) = sink.ensure_thread_sched(waker_pid, "");
+                    self.last_sched_tid = waker_pid;
+                    self.last_sched_utid = u;
+                    u
+                }
             } else {
                 0
             };
@@ -3044,6 +3173,13 @@ impl PerfettoDecoder {
         self.profile_scratch.frames.shrink_to_fit();
         self.profile_scratch.callstacks.clear();
         self.profile_scratch.callstacks.shrink_to_fit();
+        self.last_sched_tid = 0;
+        self.last_sched_utid = 0;
+        self.last_atrace_key = (0, 0);
+        self.last_atrace_val = (0, 0, 0);
+        self.last_track_uuid = 0;
+        self.last_track_id = 0;
+        self.last_track_owner = (None, None);
         Ok(())
     }
 }

@@ -455,7 +455,33 @@ fn finding_dedup_stem(title: &str) -> &str {
     title.split(" (").next().unwrap_or(title)
 }
 
+fn is_recomposer_parent_finding(f: &BugFinding) -> bool {
+    f.title.contains("Recomposer:recompose")
+        || f.evidence_summary.contains("Recomposer:recompose")
+}
+
+fn is_nested_compose_child_finding(f: &BugFinding) -> bool {
+    !is_recomposer_parent_finding(f)
+        && (f.title.contains("Compose:recompose")
+            || f.title.contains("Compose:applyChanges")
+            || f.evidence_summary.contains("Compose:recompose")
+            || f.evidence_summary.contains("Compose:applyChanges"))
+}
+
 fn dedup_findings(sorted: Vec<BugFinding>) -> Vec<BugFinding> {
+    // Pass 0: Collect enclosing `Recomposer:recompose` spans per `(upid, tid)` so nested child
+    // `Compose:recompose` / `Compose:applyChanges` findings are suppressed (standalone ones
+    // inside e.g. `AndroidOwner:measureAndLayout` remain intact).
+    let mut recomposer_spans: AHashMap<(Option<i64>, i32), Vec<(i64, i64)>> = AHashMap::new();
+    for f in &sorted {
+        if f.dur_ns > 0 && is_recomposer_parent_finding(f) {
+            recomposer_spans
+                .entry((f.upid, f.tid))
+                .or_default()
+                .push((f.ts_ns, f.ts_ns.saturating_add(f.dur_ns)));
+        }
+    }
+
     // Pass 1: Strict cross-category deduplication by exact `(tid, ts_ns)` for thread-state/runnable
     // stalls so the same underlying event is never emitted twice under different categories.
     let mut seen_tid_ts: AHashSet<(i32, i64)> = AHashSet::new();
@@ -463,6 +489,20 @@ fn dedup_findings(sorted: Vec<BugFinding>) -> Vec<BugFinding> {
     let mut counts: Vec<usize> = Vec::new();
     let mut out: Vec<BugFinding> = Vec::new();
     for f in sorted {
+        if f.dur_ns >= 0 && is_nested_compose_child_finding(&f) {
+            let f_end = f.ts_ns.saturating_add(f.dur_ns);
+            let covered_by_recomposer = recomposer_spans
+                .get(&(f.upid, f.tid))
+                .map(|spans| {
+                    spans
+                        .iter()
+                        .any(|&(p_start, p_end)| p_start <= f.ts_ns && f_end <= p_end)
+                })
+                .unwrap_or(false);
+            if covered_by_recomposer {
+                continue;
+            }
+        }
         if f.slice_id.is_none()
             && f.tid > 0
             && f.ts_ns > 0
@@ -545,51 +585,152 @@ fn is_orphan_truncated_comm(
         || (pname_lower.len() > t_lower.len() && pname_lower.ends_with(&t_lower))
 }
 
-pub fn build_top_improvements_from_refs(findings: &[&BugFinding]) -> Vec<ImprovementItem> {
-    let mut map: AHashMap<String, (Severity, usize, f64, String, String)> = AHashMap::new();
+/// Classifies a finding into a fine-grained `sub_kind` so checklist & improvement grouping
+/// strictly separates distinct root causes within the same category (e.g. `d_state_io` never
+/// absorbs `slow_doframe` or `ui_sleep_block`).
+pub fn classify_finding_sub_kind(f: &BugFinding) -> &'static str {
+    let t = f.title.as_str();
+    let rc = f.root_cause.as_str();
+    match f.category.as_str() {
+        "ANR & Main-Thread Stalls" => {
+            if rc.contains("D-state") || t.contains("D-state") || t.contains("I/O stall") {
+                "d_state_io"
+            } else if t.contains("Choreographer#doFrame") || t.contains("MessageQueue") {
+                "slow_doframe"
+            } else if rc.contains("Monitor/Lock Contention") || t.contains("monitor contention") {
+                "lock_contention"
+            } else if rc.contains("Sleeping")
+                || rc.contains("Background Freeze")
+                || t.contains("Visible Freeze")
+                || t.contains("Background Freeze")
+                || t.contains("ANR Risk")
+            {
+                "ui_sleep_block"
+            } else {
+                "main_runnable"
+            }
+        }
+        "Frame Jank & Rendering" => {
+            if t.contains("Recomposer:") || t.contains("Compose:recompose") || t.contains("Compose:applyChanges") {
+                "recompose"
+            } else if t.contains("measureAndLayout") {
+                "measure_layout"
+            } else if t.contains("DrawFrame") || t.contains("syncFrameState") {
+                "draw_frames"
+            } else if t.contains("dequeueBuffer") || t.contains("eglSwapBuffers") {
+                "dequeue_buffer"
+            } else {
+                "frame_jank"
+            }
+        }
+        "Memory Leaks & GC Pressure" => {
+            if t.contains("ART GC pause") || rc.contains("garbage collection") {
+                "gc_pause"
+            } else {
+                "mem_rss"
+            }
+        }
+        "CPU, Thermal & Threading" => {
+            if t.contains("CPU starvation") && (t.contains("main") || f.thread_name == "main") {
+                "main_runnable"
+            } else {
+                "cpu_burst"
+            }
+        }
+        "Disk I/O & Lock Contention" => {
+            if t.contains("Blocking lock") || rc.contains("lock") {
+                "lock_contention"
+            } else {
+                "d_state_io"
+            }
+        }
+        "App Startup Bottlenecks" => "jit_startup",
+        _ => {
+            if t.contains("lock") || rc.contains("Monitor/Lock Contention") {
+                "lock_contention"
+            } else if t.contains("D-state") || rc.contains("D-state") {
+                "d_state_io"
+            } else if t.contains("GC") {
+                "gc_pause"
+            } else {
+                "cpu_burst"
+            }
+        }
+    }
+}
+
+/// Groups findings strictly by `(category, sub_kind)` and returns
+/// `(ImprovementItem, sub_kind, worst_dur_ns)` sorted by priority, total impact, and hit count.
+pub fn build_grouped_improvements_from_refs(
+    findings: &[&BugFinding],
+) -> Vec<(ImprovementItem, &'static str, i64)> {
+    let mut map: AHashMap<(String, &'static str), (Severity, usize, f64, i64, String, String)> =
+        AHashMap::new();
     for f in findings {
-        let entry = map.entry(f.category.clone()).or_insert_with(|| {
+        let sub_kind = classify_finding_sub_kind(f);
+        let dur_ns = f.dur_ns.max(0);
+        let key = (f.category.clone(), sub_kind);
+        let entry = map.entry(key).or_insert_with(|| {
             (
                 f.severity,
                 0,
                 0.0,
+                dur_ns,
                 f.title.clone(),
                 f.improvement_action.clone(),
             )
         });
-        if f.severity > entry.0 {
+        if f.severity > entry.0 || (f.severity == entry.0 && dur_ns > entry.3) {
             entry.0 = f.severity;
-            entry.3 = f.title.clone();
-            entry.4 = f.improvement_action.clone();
+            entry.4 = f.title.clone();
+            entry.5 = f.improvement_action.clone();
+        }
+        if dur_ns > entry.3 {
+            entry.3 = dur_ns;
         }
         entry.1 += 1;
-        entry.2 += (f.dur_ns.max(0) as f64) / 1_000_000.0;
+        entry.2 += (dur_ns as f64) / 1_000_000.0;
     }
 
-    let mut items: Vec<ImprovementItem> = map
+    let mut items: Vec<(ImprovementItem, &'static str, i64)> = map
         .into_iter()
-        .map(|(category, (priority, count, impact_ms, title, action))| ImprovementItem {
-            rank: 0,
-            category,
-            priority,
-            title,
-            finding_count: count,
-            total_impact_ms: impact_ms,
-            action,
-        })
+        .map(
+            |((category, sub_kind), (priority, count, impact_ms, worst_dur_ns, title, action))| {
+                (
+                    ImprovementItem {
+                        rank: 0,
+                        category,
+                        priority,
+                        title,
+                        finding_count: count,
+                        total_impact_ms: impact_ms,
+                        action,
+                    },
+                    sub_kind,
+                    worst_dur_ns,
+                )
+            },
+        )
         .collect();
 
     items.sort_by(|a, b| {
-        b.priority
-            .cmp(&a.priority)
-            .then_with(|| b.total_impact_ms.total_cmp(&a.total_impact_ms))
-            .then_with(|| b.finding_count.cmp(&a.finding_count))
+        b.0.priority
+            .cmp(&a.0.priority)
+            .then_with(|| b.0.total_impact_ms.total_cmp(&a.0.total_impact_ms))
+            .then_with(|| b.0.finding_count.cmp(&a.0.finding_count))
     });
-    items.truncate(10);
-    for (i, item) in items.iter_mut().enumerate() {
+    items.truncate(12);
+    for (i, (item, _sk, _worst)) in items.iter_mut().enumerate() {
         item.rank = (i + 1) as u32;
     }
     items
+}
+
+pub fn build_top_improvements_from_refs(findings: &[&BugFinding]) -> Vec<ImprovementItem> {
+    build_grouped_improvements_from_refs(findings)
+        .into_iter()
+        .map(|(item, _sk, _worst)| item)
+        .collect()
 }
 
 fn build_top_improvements(findings: &[BugFinding]) -> Vec<ImprovementItem> {

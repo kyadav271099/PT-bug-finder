@@ -17,7 +17,7 @@ namespace ptbf::vk {
 inline constexpr std::uint32_t kMaxFramesInFlight = 1u;
 inline constexpr std::uint64_t kAcquireTimeoutNs = 8'000'000ULL;  // 8 ms non-blocking acquire timeout
 inline constexpr std::uint64_t kFenceTimeoutNs = 8'000'000ULL;    // 8 ms non-blocking fence timeout
-inline constexpr double kAcquireBackpressureThresholdMs = 4.5;    // >4.5 ms acquire skips next vsync
+inline constexpr double kAcquireBackpressureThresholdMs = 3.0;    // >3.0 ms acquire skips next vsync
 inline constexpr std::int64_t kPresentBackpressureThresholdNs = 8'000'000LL; // 8 ms present backpressure cutoff
 
 struct PushConstants {
@@ -110,6 +110,9 @@ public:
     [[nodiscard]] bool is_backpressure_skip_pending() const noexcept {
         return skip_next_present_for_backpressure_ || backpressure_skip_vsyncs_ > 0u;
     }
+    [[nodiscard]] bool frame_submitted_since_wait() const noexcept {
+        return frame_submitted_since_wait_;
+    }
     /// Consumes one adaptive BLAST backpressure skip vsync; returns true if the caller should drain
     /// touch atomics on this vsync WITHOUT calling vkAcquireNextImageKHR or vkQueuePresentKHR.
     bool consume_backpressure_skip_vsync() noexcept {
@@ -128,7 +131,7 @@ public:
     }
 
     /// Uploads geometry and submits one frame using strict 1-frame-in-flight 8 ms fence/acquire
-    /// timeouts, adaptive >4.5 ms acquire / >8 ms present backpressure skipping, and immediate
+    /// timeouts, adaptive >3.0 ms acquire / >8 ms present backpressure skipping, and immediate
     /// abort on detachRequested_/renderPaused_. Callers MUST gate submissions on AChoreographer
     /// vsync ticks and `scene_generation() != last_presented_generation_` so at most one frame
     /// per vsync is presented and idle surfaces submit zero frames.
@@ -214,6 +217,7 @@ private:
     double last_acquire_duration_ms_ = 0.0;
     std::uint32_t backpressure_skip_vsyncs_ = 0u;
     bool skip_next_present_for_backpressure_ = false;
+    bool frame_submitted_since_wait_ = false;
     const std::atomic<bool>* abort_detach_requested_ = nullptr;
     const std::atomic<bool>* abort_render_paused_ = nullptr;
     bool initialized_ = false;

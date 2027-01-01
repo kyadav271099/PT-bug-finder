@@ -9,6 +9,8 @@ use std::os::unix::io::FromRawFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use ahash::AHashMap;
+use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
@@ -1275,7 +1277,7 @@ fn write_app_executive_profile(
                    {idle_exclude}
                  GROUP BY s.name
                  ORDER BY tot DESC
-                 LIMIT 10"
+                 LIMIT 100"
             )
         } else {
             format!(
@@ -1288,7 +1290,7 @@ fn write_app_executive_profile(
                    {idle_exclude}
                  GROUP BY s.name
                  ORDER BY tot DESC
-                 LIMIT 10"
+                 LIMIT 100"
             )
         };
         if let Ok(mut stmt) = conn.prepare(&hotspot_sql) {
@@ -1303,7 +1305,9 @@ fn write_app_executive_profile(
                         r.get::<_, String>(5),
                     ) {
                         hotspot_map.insert(name.clone(), (cnt, tot, avg_d, max_d));
-                        hotspots.push((name, cnt, tot, avg_d, max_d, tname));
+                        if hotspots.len() < 10 {
+                            hotspots.push((name, cnt, tot, avg_d, max_d, tname));
+                        }
                     }
                 }
             };
@@ -1332,29 +1336,19 @@ fn write_prioritized_checklist(
     out: &mut String,
     items: &[&crate::models::BugFinding],
 ) {
-    let improvements = crate::analyzer::bug_finder::build_top_improvements_from_refs(items);
-    if improvements.is_empty() {
+    let grouped = crate::analyzer::bug_finder::build_grouped_improvements_from_refs(items);
+    if grouped.is_empty() {
         return;
-    }
-    let mut worst_by_cat: HashMap<String, i64> = HashMap::new();
-    for f in items {
-        let e = worst_by_cat.entry(f.category.clone()).or_insert(0);
-        if f.dur_ns > *e {
-            *e = f.dur_ns;
-        }
     }
     out.push_str("PRIORITIZED IMPROVEMENT CHECKLIST\n");
     out.push_str("------------------------------------------------------------\n");
-    for item in &improvements {
-        let worst_ms = worst_by_cat
-            .get(&item.category)
-            .copied()
-            .unwrap_or(0) as f64
-            / 1_000_000.0;
+    for (item, sub_kind, worst_dur_ns) in &grouped {
+        let worst_ms = (*worst_dur_ns).max(0) as f64 / 1_000_000.0;
         out.push_str(&format!(
-            "[ ] #{} [{}] {} ({} hits, {:.1} ms total, worst {:.2} ms)\n    Fix: {}\n",
+            "[ ] #{} [{}][{}] {} ({} hits, {:.1} ms total, worst {:.2} ms)\n    Fix: {}\n",
             item.rank,
             item.priority.as_str(),
+            sub_kind,
             item.title,
             item.finding_count,
             item.total_impact_ms,
@@ -1454,8 +1448,270 @@ impl TablePresence {
     }
 }
 
-/// Reusable prepared SQLite statements for enriching all top-25 deep findings in `< 50 ms`
-/// without per-finding SQL re-compilation, empty-table scans, or unindexed `sched` scans.
+/// Normalizes a raw slice name into `out` in-place (zero allocation after warmup),
+/// stripping `" - resynced to ..."` suffixes and trailing numeric frame/vsync tokens
+/// so e.g. `Choreographer#doFrame 529473552` and `DrawFrames 529473552` aggregate together.
+fn normalize_slice_name_into(raw: &str, out: &mut String) {
+    let mut s = raw.trim();
+    if let Some(pos) = s.find(" - resynced") {
+        s = s[..pos].trim_end();
+    }
+    loop {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() {
+            break;
+        }
+        // Strip trailing `#<digits>` frame/cookie suffix.
+        if let Some(hash_pos) = s.rfind('#') {
+            let tail = &s[hash_pos + 1..];
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+                let prefix = s[..hash_pos].trim_end();
+                if !prefix.is_empty() {
+                    s = prefix;
+                    continue;
+                }
+            }
+        }
+        // Strip trailing `<whitespace><digits>` frame/vsync token (e.g. ` 529473552`).
+        if let Some(ws_pos) = s.rfind(|c: char| c.is_ascii_whitespace()) {
+            let tail = s[ws_pos..].trim_start();
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+                let prefix = s[..ws_pos].trim_end();
+                if !prefix.is_empty() {
+                    s = prefix;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    out.clear();
+    out.push_str(s);
+}
+
+#[inline]
+fn normalize_slice_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    normalize_slice_name_into(raw, &mut out);
+    out
+}
+
+#[derive(Debug, Clone, Default)]
+struct RecurrenceStat {
+    count: i64,
+    total_dur_ns: i64,
+    max_dur_ns: i64,
+    /// Top 3 worst `(ts_ns, dur_ns)` occurrences sorted descending by `dur_ns`.
+    top_hits: [(i64, i64); 3],
+    top_len: u8,
+}
+
+impl RecurrenceStat {
+    #[inline]
+    fn record(&mut self, ts_ns: i64, dur_ns: i64) {
+        self.count = self.count.saturating_add(1);
+        self.total_dur_ns = self.total_dur_ns.saturating_add(dur_ns);
+        if dur_ns > self.max_dur_ns {
+            self.max_dur_ns = dur_ns;
+        }
+        let len = self.top_len as usize;
+        if len < 3 {
+            self.top_hits[len] = (ts_ns, dur_ns);
+            self.top_len += 1;
+            let mut i = len;
+            while i > 0 && self.top_hits[i].1 > self.top_hits[i - 1].1 {
+                self.top_hits.swap(i, i - 1);
+                i -= 1;
+            }
+        } else if dur_ns > self.top_hits[2].1 {
+            self.top_hits[2] = (ts_ns, dur_ns);
+            if self.top_hits[2].1 > self.top_hits[1].1 {
+                self.top_hits.swap(2, 1);
+                if self.top_hits[1].1 > self.top_hits[0].1 {
+                    self.top_hits.swap(1, 0);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn merge_grouped(&mut self, count: i64, total_dur_ns: i64, max_dur_ns: i64) {
+        self.count = self.count.saturating_add(count);
+        self.total_dur_ns = self.total_dur_ns.saturating_add(total_dur_ns);
+        if max_dur_ns > self.max_dur_ns {
+            self.max_dur_ns = max_dur_ns;
+        }
+    }
+}
+
+/// Computes a single in-memory `AHashMap<String, RecurrenceStat>` ONCE before the top-25
+/// enrichment loop, seeded from the app's TOP-100 grouped slice summary and refined via
+/// at most one bounded zero-allocation pass over `track_id IN (app_tracks)`.
+#[allow(clippy::too_many_arguments)]
+fn build_recurrence_stats_map(
+    conn: &Connection,
+    scope_upid: i64,
+    app_track_ids: &[i64],
+    items: &[&crate::models::BugFinding],
+    enrich_set: &HashSet<usize>,
+    hotspot_map: &HashMap<String, (i64, i64, f64, i64)>,
+    deadline: Instant,
+) -> AHashMap<String, RecurrenceStat> {
+    let mut fallback: AHashMap<String, RecurrenceStat> = AHashMap::new();
+    let mut scanned: AHashMap<String, RecurrenceStat> = AHashMap::new();
+    let mut norm_buf = String::with_capacity(64);
+
+    // Seed grouped fallback stats from the already-computed TOP 100 hotspot summary.
+    for (raw_name, &(cnt, tot, _avg_d, max_d)) in hotspot_map {
+        normalize_slice_name_into(raw_name, &mut norm_buf);
+        if !norm_buf.is_empty() {
+            fallback
+                .entry(norm_buf.clone())
+                .or_default()
+                .merge_grouped(cnt, tot, max_d);
+            scanned.entry(norm_buf.clone()).or_default();
+        }
+    }
+
+    // Collect exact normalized names for all findings scheduled for deep enrichment.
+    let mut pk_stmt = conn.prepare("SELECT name FROM slice WHERE id = ?1").ok();
+    for &idx in enrich_set {
+        let Some(f) = items.get(idx) else { continue };
+        if let Some(sid) = f.slice_id {
+            if let Some(ref mut s) = pk_stmt {
+                if let Ok(raw) = s.query_row(params![sid], |r| r.get::<_, String>(0)) {
+                    normalize_slice_name_into(&raw, &mut norm_buf);
+                    if !norm_buf.is_empty() {
+                        scanned.entry(norm_buf.clone()).or_default();
+                    }
+                }
+            }
+        }
+        if let Some(start) = f.title.find('\'') {
+            let rest = &f.title[start + 1..];
+            if let Some(end) = rest.find('\'') {
+                let quoted = &rest[..end];
+                normalize_slice_name_into(quoted, &mut norm_buf);
+                if !norm_buf.is_empty() {
+                    scanned.entry(norm_buf.clone()).or_default();
+                }
+            }
+        }
+        if f.category == "Frame Jank & Rendering" && f.slice_id.is_none() {
+            scanned
+                .entry(String::from("Choreographer#doFrame"))
+                .or_default();
+            scanned.entry(String::from("DrawFrames")).or_default();
+            scanned.entry(String::from("DrawFrame")).or_default();
+        }
+    }
+    drop(pk_stmt);
+
+    // Seed worst hits from reported findings so even a deadline-truncated pass keeps real timestamps.
+    for f in items {
+        if f.dur_ns <= 0 {
+            continue;
+        }
+        if let Some(start) = f.title.find('\'') {
+            let rest = &f.title[start + 1..];
+            if let Some(end) = rest.find('\'') {
+                normalize_slice_name_into(&rest[..end], &mut norm_buf);
+                if let Some(st) = fallback.get_mut(norm_buf.as_str()) {
+                    st.record(f.ts_ns, f.dur_ns);
+                }
+            }
+        }
+    }
+
+    if scanned.is_empty() {
+        return fallback;
+    }
+
+    // One bounded streaming pass over the app's tracks (strictly avoiding unindexed `WHERE s.name = ?`).
+    let rec_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
+    let scan_sql = if !app_track_ids.is_empty() && app_track_ids.len() <= 500 {
+        let joined = app_track_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        if scope_upid > 0 {
+            Some(format!(
+                "SELECT s.name, s.ts, s.dur FROM slice s
+                 WHERE s.track_id IN ({joined}) AND s.upid = {scope_upid}
+                   AND COALESCE(s.is_incomplete, 0) = 0 AND s.dur > 0"
+            ))
+        } else {
+            Some(format!(
+                "SELECT s.name, s.ts, s.dur FROM slice s
+                 WHERE s.track_id IN ({joined})
+                   AND COALESCE(s.is_incomplete, 0) = 0 AND s.dur > 0"
+            ))
+        }
+    } else if scope_upid > 0 {
+        Some(format!(
+            "SELECT s.name, s.ts, s.dur FROM slice s
+             WHERE s.upid = {scope_upid}
+               AND COALESCE(s.is_incomplete, 0) = 0 AND s.dur > 0"
+        ))
+    } else {
+        None
+    };
+
+    let mut completed = false;
+    if let (Some(sql), true) = (scan_sql, Instant::now() < rec_deadline) {
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(mut rows) = stmt.query([]) {
+                completed = true;
+                let mut row_idx = 0usize;
+                while let Ok(Some(r)) = rows.next() {
+                    row_idx = row_idx.wrapping_add(1);
+                    if (row_idx & 4095) == 0 && Instant::now() >= rec_deadline {
+                        completed = false;
+                        break;
+                    }
+                    let Ok(ValueRef::Text(bytes)) = r.get_ref(0) else {
+                        continue;
+                    };
+                    let Ok(raw_name) = std::str::from_utf8(bytes) else {
+                        continue;
+                    };
+                    normalize_slice_name_into(raw_name, &mut norm_buf);
+                    if let Some(stat) = scanned.get_mut(norm_buf.as_str()) {
+                        let ts = r.get::<_, i64>(1).unwrap_or(0);
+                        let dur = r.get::<_, i64>(2).unwrap_or(0);
+                        if dur > 0 {
+                            stat.record(ts, dur);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Prefer exact full-pass stats when complete; otherwise merge without under-counting.
+    let mut result = fallback;
+    for (k, sc) in scanned {
+        if sc.count <= 0 {
+            continue;
+        }
+        if completed {
+            result.insert(k, sc);
+        } else {
+            let entry = result.entry(k).or_default();
+            if sc.count >= entry.count {
+                *entry = sc;
+            } else if entry.top_len == 0 && sc.top_len > 0 {
+                entry.top_hits = sc.top_hits;
+                entry.top_len = sc.top_len;
+            }
+        }
+    }
+    result
+}
+
+/// Reusable prepared SQLite statements for enriching all top-25 deep findings in `< 60 ms`
+/// without per-finding SQL re-compilation, empty-table scans, or unindexed `slice.name` / `sched` scans.
 struct EnrichmentStmts<'c> {
     scope_upid: i64,
     stmt_slice_by_id: Option<rusqlite::Statement<'c>>,
@@ -1472,8 +1728,6 @@ struct EnrichmentStmts<'c> {
     stmt_corr_binder: Option<rusqlite::Statement<'c>>,
     stmt_corr_gc: Option<rusqlite::Statement<'c>>,
     stmt_corr_logs: Option<rusqlite::Statement<'c>>,
-    stmt_recurrence_stats: Option<rusqlite::Statement<'c>>,
-    stmt_recurrence_worst: Option<rusqlite::Statement<'c>>,
     mem_candidates: Vec<(i64, String, String)>,
     stmt_mem_stats: Option<rusqlite::Statement<'c>>,
     stmt_mem_start: Option<rusqlite::Statement<'c>>,
@@ -1598,44 +1852,6 @@ impl<'c> EnrichmentStmts<'c> {
             conn.prepare(&gc_sql).ok()
         } else {
             None
-        };
-
-        let track_scope = if !joined_tracks.is_empty() {
-            if scope_upid > 0 {
-                format!("s.track_id IN ({joined_tracks}) AND s.upid = ?1")
-            } else {
-                format!("s.track_id IN ({joined_tracks})")
-            }
-        } else if scope_upid > 0 {
-            String::from("s.upid = ?1")
-        } else {
-            String::from("1 = 1")
-        };
-        let rec_stats_sql = if scope_upid > 0 {
-            format!(
-                "SELECT COUNT(*), COALESCE(SUM(s.dur), 0), COALESCE(AVG(s.dur), 0), COALESCE(MAX(s.dur), 0)
-                 FROM slice s
-                 WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?2"
-            )
-        } else {
-            format!(
-                "SELECT COUNT(*), COALESCE(SUM(s.dur), 0), COALESCE(AVG(s.dur), 0), COALESCE(MAX(s.dur), 0)
-                 FROM slice s
-                 WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?1"
-            )
-        };
-        let rec_worst_sql = if scope_upid > 0 {
-            format!(
-                "SELECT s.ts, s.dur FROM slice s
-                 WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?2 AND s.dur > 0
-                 ORDER BY s.dur DESC LIMIT 3"
-            )
-        } else {
-            format!(
-                "SELECT s.ts, s.dur FROM slice s
-                 WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?1 AND s.dur > 0
-                 ORDER BY s.dur DESC LIMIT 3"
-            )
         };
 
         let mut mem_candidates: Vec<(i64, String, String)> = Vec::new();
@@ -1763,8 +1979,6 @@ impl<'c> EnrichmentStmts<'c> {
             } else {
                 None
             },
-            stmt_recurrence_stats: conn.prepare(&rec_stats_sql).ok(),
-            stmt_recurrence_worst: conn.prepare(&rec_worst_sql).ok(),
             mem_candidates,
             stmt_mem_stats: if has_mem_candidates {
                 conn.prepare(
@@ -1884,7 +2098,7 @@ fn write_deep_finding(
     do_deep_sql: bool,
     deadline: Instant,
     thread_meta: &HashMap<i32, (String, bool)>,
-    hotspot_map: &HashMap<String, (i64, i64, f64, i64)>,
+    recurrence_map: &AHashMap<String, RecurrenceStat>,
 ) {
     let scope_upid = stmts.scope_upid;
     let rel = fmt_rel_time(f.ts_ns, base_ts);
@@ -2385,45 +2599,21 @@ fn write_deep_finding(
         }
     }
 
-    // Recurrence stats: reuse hotspot_map when available, otherwise query exact app-scoped stats,
-    // and attach up to 3 worst timestamps (`+X.XXs`).
-    if !slice_name.is_empty() && within_budget && Instant::now() < finding_deadline {
-        let stats_opt: Option<(i64, i64, f64, i64)> = hotspot_map.get(&slice_name).copied().or_else(|| {
-            stmts.stmt_recurrence_stats.as_mut().and_then(|s| {
-                let mapper = |r: &rusqlite::Row<'_>| {
-                    Ok((
-                        r.get::<_, i64>(0).unwrap_or(0),
-                        r.get::<_, i64>(1).unwrap_or(0),
-                        r.get::<_, f64>(2).unwrap_or(0.0),
-                        r.get::<_, i64>(3).unwrap_or(0),
-                    ))
-                };
-                if scope_upid > 0 {
-                    s.query_row(params![scope_upid, slice_name], mapper).ok()
-                } else {
-                    s.query_row(params![slice_name], mapper).ok()
-                }
-            })
-        });
-
-        if let Some((cnt, tot, avg_d, max_d)) = stats_opt {
-            if cnt > 0 {
-                let mut worst_hits: Vec<String> = Vec::new();
-                if Instant::now() < finding_deadline {
-                    if let Some(ref mut stmt) = stmts.stmt_recurrence_worst {
-                        let qres = if scope_upid > 0 {
-                            stmt.query(params![scope_upid, slice_name])
-                        } else {
-                            stmt.query(params![slice_name])
-                        };
-                        if let Ok(mut rows) = qres {
-                            while let Ok(Some(r)) = rows.next() {
-                                if let (Ok(ts), Ok(d)) = (r.get::<_, i64>(0), r.get::<_, i64>(1)) {
-                                    let delta_s = ts.saturating_sub(base_ts).max(0) as f64 / 1_000_000_000.0;
-                                    worst_hits.push(format!("+{delta_s:.2}s ({:.1}ms)", d as f64 / 1_000_000.0));
-                                }
-                            }
-                        }
+    // O(1) recurrence lookup from pre-pass normalized map (zero per-finding SQL scans).
+    if !slice_name.is_empty() {
+        let norm_name = normalize_slice_name(&slice_name);
+        let stat_opt = recurrence_map
+            .get(norm_name.as_str())
+            .or_else(|| recurrence_map.get(slice_name.as_str()));
+        if let Some(stat) = stat_opt {
+            if stat.count > 0 {
+                let avg_d = stat.total_dur_ns as f64 / stat.count as f64;
+                let mut worst_hits: Vec<String> = Vec::with_capacity(stat.top_len as usize);
+                for k in 0..(stat.top_len as usize) {
+                    let (ts, d) = stat.top_hits[k];
+                    if d > 0 {
+                        let delta_s = ts.saturating_sub(base_ts).max(0) as f64 / 1_000_000_000.0;
+                        worst_hits.push(format!("+{delta_s:.2}s ({:.1}ms)", d as f64 / 1_000_000.0));
                     }
                 }
                 let worst_suffix = if worst_hits.is_empty() {
@@ -2431,11 +2621,17 @@ fn write_deep_finding(
                 } else {
                     format!(" | worst=[{}]", worst_hits.join(", "))
                 };
+                let group_suffix = if norm_name != slice_name {
+                    format!(" (group={norm_name})")
+                } else {
+                    String::new()
+                };
                 out.push_str(&format!(
-                    "   Recurrence: count={cnt} | total={:.2} ms | avg={:.2} ms | max={:.2} ms{worst_suffix}\n",
-                    tot as f64 / 1_000_000.0,
+                    "   Recurrence: count={} | total={:.2} ms | avg={:.2} ms | max={:.2} ms{worst_suffix}{group_suffix}\n",
+                    stat.count,
+                    stat.total_dur_ns as f64 / 1_000_000.0,
                     avg_d / 1_000_000.0,
-                    max_d as f64 / 1_000_000.0,
+                    stat.max_dur_ns as f64 / 1_000_000.0,
                 ));
             }
         }
@@ -2575,6 +2771,15 @@ fn render_all_apps_bugs_txt(
         let enrich_set = select_top_enriched_indices(items, remaining_enrich);
         *enriched_so_far = enriched_so_far.saturating_add(enrich_set.len());
         let main_utid = resolve_main_utid(conn, upid);
+        let recurrence_map = build_recurrence_stats_map(
+            conn,
+            upid,
+            &app_track_ids,
+            items,
+            &enrich_set,
+            &hotspot_map,
+            deadline,
+        );
         let mut stmts = EnrichmentStmts::prepare(conn, upid, &app_track_ids, presence);
         for (i, f) in items.iter().enumerate() {
             write_deep_finding(
@@ -2587,7 +2792,7 @@ fn render_all_apps_bugs_txt(
                 enrich_set.contains(&i),
                 deadline,
                 &thread_meta,
-                &hotspot_map,
+                &recurrence_map,
             );
         }
     };
@@ -2712,8 +2917,17 @@ fn render_selected_app_bugs_txt(
     out.push_str("------------------------------------------------------------\n");
     let enrich_set = select_top_enriched_indices(&filtered, MAX_ENRICHED_FINDINGS);
     let main_utid = resolve_main_utid(conn, target_upid);
-    let mut stmts = EnrichmentStmts::prepare(conn, target_upid, &app_track_ids, presence);
     let enrich_deadline = Instant::now() + Duration::from_millis(ENRICHMENT_BUDGET_MS);
+    let recurrence_map = build_recurrence_stats_map(
+        conn,
+        target_upid,
+        &app_track_ids,
+        &filtered,
+        &enrich_set,
+        &hotspot_map,
+        enrich_deadline,
+    );
+    let mut stmts = EnrichmentStmts::prepare(conn, target_upid, &app_track_ids, presence);
     for (i, f) in filtered.iter().enumerate() {
         write_deep_finding(
             &mut out,
@@ -2725,7 +2939,7 @@ fn render_selected_app_bugs_txt(
             enrich_set.contains(&i),
             enrich_deadline,
             &thread_meta,
-            &hotspot_map,
+            &recurrence_map,
         );
     }
 

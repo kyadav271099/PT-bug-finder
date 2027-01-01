@@ -11,6 +11,11 @@
 
 namespace ptbf::vk {
 
+/// Maximum time `detach_surface()` waits on the single in-flight VkFence before
+/// falling back to `vkQueueWaitIdle(graphics_queue_)`. Avoids unconditional
+/// `vkDeviceWaitIdle` stalls during surface teardown.
+inline constexpr std::uint64_t kDetachFenceTimeoutNs = 4'000'000ULL;
+
 /// Manages Vulkan Instance, Physical/Logical Device, Surface, Swapchain (honoring
 /// `currentTransform` preTransform, `VK_PRESENT_MODE_FIFO_KHR`, and preferred 3 swapchain images),
 /// persistent VkPipelineCache, dynamic rendering vs VkRenderPass fallback,
@@ -92,6 +97,14 @@ public:
         return swapchain_suboptimal_.load(std::memory_order_acquire);
     }
 
+    /// Tracks the single in-flight frame fence (`MAX_FRAMES_IN_FLIGHT = 1`) so
+    /// `detach_surface()` performs a bounded 4 ms wait instead of `vkDeviceWaitIdle`.
+    void set_in_flight_fence(VkFence fence) noexcept { in_flight_fence_ = fence; }
+    void set_frame_submitted_since_wait(bool submitted) noexcept {
+        frame_submitted_since_wait_ = submitted;
+    }
+    bool frame_submitted_since_wait() const noexcept { return frame_submitted_since_wait_; }
+
 private:
     bool create_swapchain_internal(
         std::uint32_t hint_width,
@@ -143,6 +156,8 @@ private:
     std::atomic<bool> surface_attached_{ false };
     std::atomic<bool> swapchain_suboptimal_{ false };
     mutable std::atomic<bool> pipeline_cache_saved_once_{ false };
+    VkFence in_flight_fence_ = VK_NULL_HANDLE;
+    bool frame_submitted_since_wait_ = false;
 };
 
 } // namespace ptbf::vk

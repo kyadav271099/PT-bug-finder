@@ -275,8 +275,9 @@ public:
             paused_present_count_.store(0u, std::memory_order_release);
             paused_present_warned_.store(false, std::memory_order_release);
             resume_needs_redraw_.store(true, std::memory_order_release);
-            wake_fast();
         }
+        // Always wake non-blockingly so pausing immediately drops ARR rate to 0.0f.
+        wake_fast();
     }
 
     /// Wakes the render thread immediately using BOTH non-blocking `eventfd` AND `ALooper_wake`.
