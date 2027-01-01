@@ -188,6 +188,8 @@ public:
     [[nodiscard]] bool is_dirty() const noexcept;
     [[nodiscard]] bool consume_dirty() noexcept;
     void mark_dirty() noexcept;
+    [[nodiscard]] std::uint64_t scene_generation() const noexcept;
+    void bump_scene_generation() noexcept;
 
 private:
     static constexpr std::size_t kMaxSchedCpuRows = 8u;
@@ -219,6 +221,8 @@ private:
     float max_vertical_scroll_locked() const noexcept;
     void clamp_vertical_scroll_locked() noexcept;
     void clamp_view_locked() noexcept;
+    void mark_scene_changed_locked() noexcept;
+    [[nodiscard]] bool camera_moved_significant_locked() const noexcept;
     void publish_window_snapshot_locked() noexcept;
     void publish_hit_snapshot_locked() noexcept;
     [[nodiscard]] bool needs_viewport_refresh_locked() const noexcept;
@@ -418,6 +422,12 @@ private:
     std::vector<std::uint32_t> scratch_visible_;
 
     std::atomic<bool> dirty_{ true };
+    std::atomic<std::uint64_t> scene_generation_{ 1u };
+    std::int64_t last_gen_view_start_ns_ = 0;
+    std::int64_t last_gen_view_end_ns_ = 1'000'000'000LL;
+    float last_gen_scroll_y_ = 0.0f;
+    std::uint64_t last_buffer_hash_ = 0u;
+    bool has_last_buffer_hash_ = false;
 };
 
 } // namespace ptbf::timeline

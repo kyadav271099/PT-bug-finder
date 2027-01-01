@@ -67,14 +67,14 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.perfetto.ptbugfinder.R
 import com.perfetto.ptbugfinder.ui.LoadProgressUi
@@ -103,6 +103,7 @@ fun TimelineScreen(
     onDismissError: () -> Unit,
     onToggleSidebar: () -> Unit,
     onToggleGutter: () -> Unit,
+    onToggleHideEmptyTracks: () -> Unit,
     onZoomIn: () -> Unit,
     onZoomOut: () -> Unit,
     onResetZoom: () -> Unit,
@@ -187,6 +188,7 @@ fun TimelineScreen(
                 TimelineFloatingActionStrip(
                     hasTrace = hasTrace,
                     trackGutterVisible = state.trackGutterVisible,
+                    hideEmptyTracks = state.hideEmptyTracks,
                     showSidebarToggle = isExpanded,
                     sidebarVisible = state.trackSidebarVisible,
                     jankOnly = state.jankOnlyFilter,
@@ -199,6 +201,7 @@ fun TimelineScreen(
                     onZoomIn = onZoomIn,
                     onResetZoom = onResetZoom,
                     onToggleGutter = onToggleGutter,
+                    onToggleHideEmptyTracks = onToggleHideEmptyTracks,
                     onPrevBug = onPrevBug,
                     onNextBug = onNextBug,
                     onToggleJankOnly = onToggleJankOnly,
@@ -336,6 +339,7 @@ private fun LoadingProgressBanner(
 private fun TimelineFloatingActionStrip(
     hasTrace: Boolean,
     trackGutterVisible: Boolean,
+    hideEmptyTracks: Boolean,
     showSidebarToggle: Boolean,
     sidebarVisible: Boolean,
     jankOnly: Boolean,
@@ -348,6 +352,7 @@ private fun TimelineFloatingActionStrip(
     onZoomIn: () -> Unit,
     onResetZoom: () -> Unit,
     onToggleGutter: () -> Unit,
+    onToggleHideEmptyTracks: () -> Unit,
     onPrevBug: () -> Unit,
     onNextBug: () -> Unit,
     onToggleJankOnly: () -> Unit,
@@ -394,6 +399,15 @@ private fun TimelineFloatingActionStrip(
                 ) {
                     Text("Fit All", maxLines = 1)
                 }
+                FilterChip(
+                    selected = hideEmptyTracks,
+                    onClick = onToggleHideEmptyTracks,
+                    shape = FlatCardShape,
+                    label = { Text(if (hideEmptyTracks) "Active Tracks" else "All Tracks", maxLines = 1) },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("active_tracks_chip"),
+                )
                 FilterChip(
                     selected = trackGutterVisible,
                     onClick = onToggleGutter,
@@ -631,7 +645,9 @@ private fun FloatingSliceDetailsDrawer(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = "dur=${slice.durMs.format2()} ms · self=${slice.selfDurMs.format2()} ms · depth=${slice.depth} · @ ${(slice.tsNs / 1_000_000.0).format2()} ms",
+                            text = slice.formattedMetrics.ifEmpty {
+                                "dur=${slice.durMs} ms · self=${slice.selfDurMs} ms · depth=${slice.depth}"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.primary,
@@ -668,8 +684,8 @@ private fun FloatingSliceDetailsDrawer(
 }
 
 /**
- * Flat, zero-shadow picker bar highlighting the full Android package name, PID badge,
- * slice/frame counts, and debuggable warning badge. Opens the searchable [AndroidAppPickerSheet].
+ * Flat, zero-shadow picker bar highlighting the full Android package name and pre-formatted
+ * Rust stats string. Opens the searchable [AndroidAppPickerSheet].
  */
 @Composable
 fun TargetAppPickerBar(
@@ -698,35 +714,19 @@ fun TargetAppPickerBar(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = selectedProcess?.primaryLabel ?: "All Processes",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontFamily = if (selectedProcess?.isAndroidApp == true) FontFamily.Monospace else FontFamily.Default,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    if (selectedProcess != null) {
-                        FlatBadge(
-                            text = "PID ${selectedProcess.pid}",
-                            textColor = MaterialTheme.colorScheme.primary,
-                        )
-                        if (selectedProcess.isDebuggable) {
-                            FlatBadge(
-                                text = "DEBUGGABLE",
-                                textColor = PtSemanticColors.High,
-                            )
-                        }
-                    }
-                }
+                Text(
+                    text = selectedProcess?.primaryLabel ?: "All Processes",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontFamily = if (selectedProcess?.isAndroidApp == true) FontFamily.Monospace else FontFamily.Default,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Text(
                     text = if (selectedProcess != null) {
-                        "${selectedProcess.sliceCount} slices · ${selectedProcess.frameCount} frames · ${selectedProcess.threadCount} threads"
+                        selectedProcess.formattedStats.ifEmpty {
+                            "PID ${selectedProcess.pid} · ${selectedProcess.sliceCount} slices · ${selectedProcess.frameCount} frames"
+                        }
                     } else {
                         "$androidAppCount Android apps · $totalProcessCount total processes"
                     },
@@ -766,17 +766,14 @@ fun AndroidAppPickerSheet(
     val consumeClick = remember { MutableInteractionSource() }
     val scrimClick = remember { MutableInteractionSource() }
     var hasPickerInputFocus by remember { mutableStateOf(false) }
+
+    // Strictly guard ImeTracker hide behind active picker input focus to prevent onRequestHide spam.
     val hideKeyboardAndClearFocus: () -> Unit = remember(focusManager, keyboardController, rootView) {
         {
-            val imeVisible = isImeVisible(rootView)
-            if (hasPickerInputFocus || imeVisible) {
-                if (hasPickerInputFocus) {
-                    focusManager.clearFocus(force = true)
-                    hasPickerInputFocus = false
-                } else {
-                    focusManager.clearFocus(force = false)
-                }
-                if (imeVisible) {
+            if (hasPickerInputFocus) {
+                focusManager.clearFocus(force = true)
+                hasPickerInputFocus = false
+                if (isImeVisible(rootView)) {
                     keyboardController?.hide()
                 }
             }
@@ -896,14 +893,18 @@ fun AndroidAppPickerSheet(
                         onClick = { onToggleAppsOnly(true) },
                         shape = FlatCardShape,
                         label = { Text("Android Apps Only ($androidAppCount)") },
-                        modifier = Modifier.testTag("filter_android_apps_only"),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("filter_android_apps_only"),
                     )
                     FilterChip(
                         selected = !appsOnly,
                         onClick = { onToggleAppsOnly(false) },
                         shape = FlatCardShape,
                         label = { Text("All Processes (${processes.size})") },
-                        modifier = Modifier.testTag("filter_all_processes"),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("filter_all_processes"),
                     )
                 }
 
@@ -1014,6 +1015,10 @@ fun AndroidAppPickerSheet(
     }
 }
 
+/**
+ * Lean 2-level process picker row (`Row` + `Column`) backed by pre-formatted `proc.formattedStats`
+ * from Rust/background parsing — zero nested `horizontalScroll` or per-row badge `Surface`s.
+ */
 @Composable
 private fun ProcessPickerRow(
     proc: ProcessItem,
@@ -1038,7 +1043,7 @@ private fun ProcessPickerRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = proc.primaryLabel,
                     style = MaterialTheme.typography.titleSmall,
@@ -1057,31 +1062,15 @@ private fun ProcessPickerRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FlatBadge(text = "PID ${proc.pid}", textColor = MaterialTheme.colorScheme.primary)
-                    if (proc.uid > 0) {
-                        FlatBadge(text = "UID ${proc.uid}", textColor = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    if (proc.isAndroidApp) {
-                        FlatBadge(text = "APP", textColor = PtSemanticColors.Healthy)
-                    }
-                    if (proc.isDebuggable) {
-                        FlatBadge(text = "DEBUGGABLE", textColor = PtSemanticColors.High)
-                    }
-                }
                 Text(
-                    text = buildString {
-                        append("${proc.sliceCount} slices · ${proc.frameCount} frames · ${proc.threadCount} threads")
-                        if (proc.bugCount > 0) append(" · ${proc.bugCount} bugs")
+                    text = proc.formattedStats.ifEmpty {
+                        "PID ${proc.pid} · ${proc.sliceCount} slices · ${proc.frameCount} frames"
                     },
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    color = if (proc.isDebuggable) PtSemanticColors.High else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                    softWrap = true,
                 )
             }
             if (isSelected) {
@@ -1092,27 +1081,6 @@ private fun ProcessPickerRow(
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun FlatBadge(
-    text: String,
-    textColor: Color,
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerHighest,
-        shape = FlatCardShape,
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = textColor,
-            maxLines = 1,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-        )
     }
 }
 
@@ -1214,14 +1182,14 @@ private fun TrackSidebarPane(
                     onClick = { onToggleAppsOnly(true) },
                     shape = FlatCardShape,
                     label = { Text("Apps", maxLines = 1) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 )
                 FilterChip(
                     selected = !appsOnly,
                     onClick = { onToggleAppsOnly(false) },
                     shape = FlatCardShape,
                     label = { Text("All", maxLines = 1) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 )
             }
             LazyColumn(
@@ -1236,7 +1204,7 @@ private fun TrackSidebarPane(
                         onClick = { onSelectProcess(null) },
                         shape = FlatCardShape,
                         label = { Text("All processes") },
-                        modifier = Modifier.fillMaxWidth().testTag("proc_all_chip"),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("proc_all_chip"),
                     )
                 }
                 items(
@@ -1258,16 +1226,15 @@ private fun TrackSidebarPane(
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                                 Text(
-                                    text = buildString {
-                                        append("PID ${proc.pid} · ${proc.sliceCount}s · ${proc.frameCount}f")
-                                        if (proc.isDebuggable) append(" · DBG")
+                                    text = proc.compactStats.ifEmpty {
+                                        "PID ${proc.pid} · ${proc.sliceCount}s · ${proc.frameCount}f"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     maxLines = 1,
                                 )
                             }
                         },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     )
                 }
             }
@@ -1282,6 +1249,3 @@ private fun isImeVisible(view: View): Boolean {
         ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true
     }
 }
-
-private fun Double.format2(): String = String.format(Locale.US, "%.2f", this)
-

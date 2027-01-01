@@ -51,6 +51,7 @@ struct TrackOrderKey {
     end_ts_ns: i64,
     db_track_count: i64,
     target_upid: Option<i64>,
+    hide_empty_tracks: bool,
 }
 
 struct CachedTrackOrder {
@@ -61,14 +62,58 @@ struct CachedTrackOrder {
 }
 
 static TRACK_ORDER_CACHE: OnceLock<Mutex<Option<CachedTrackOrder>>> = OnceLock::new();
+static LAST_VIEWPORT_HASH: OnceLock<Mutex<Option<u64>>> = OnceLock::new();
 
 fn track_order_store() -> &'static Mutex<Option<CachedTrackOrder>> {
     TRACK_ORDER_CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// Invalidates the cached timeline track order (call on trace open, close, or memory trim).
+fn last_viewport_hash_store() -> &'static Mutex<Option<u64>> {
+    LAST_VIEWPORT_HASH.get_or_init(|| Mutex::new(None))
+}
+
+#[inline]
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+#[inline]
+fn compute_viewport_hash(
+    mode: u8,
+    target_upid: Option<i64>,
+    scroll_y_bucket: i32,
+    win_start: i64,
+    win_end: i64,
+    hide_empty_tracks: bool,
+    db_track_count: i64,
+    max_slices: usize,
+    dst_len: usize,
+    flame_sig: (usize, u64),
+) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    h = fnv1a_update(h, &[mode, hide_empty_tracks as u8]);
+    h = fnv1a_update(h, &target_upid.unwrap_or(0).to_le_bytes());
+    h = fnv1a_update(h, &scroll_y_bucket.to_le_bytes());
+    h = fnv1a_update(h, &win_start.to_le_bytes());
+    h = fnv1a_update(h, &win_end.to_le_bytes());
+    h = fnv1a_update(h, &db_track_count.to_le_bytes());
+    h = fnv1a_update(h, &(max_slices as u64).to_le_bytes());
+    h = fnv1a_update(h, &(dst_len as u64).to_le_bytes());
+    h = fnv1a_update(h, &(flame_sig.0 as u64).to_le_bytes());
+    fnv1a_update(h, &flame_sig.1.to_le_bytes())
+}
+
+/// Invalidates the cached timeline track order and viewport dedup hash
+/// (call on trace open, close, or memory trim).
 pub fn clear_track_order_cache() {
     if let Ok(mut guard) = track_order_store().lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = last_viewport_hash_store().lock() {
         *guard = None;
     }
 }
@@ -86,20 +131,28 @@ fn counter_sort_rank(name: &str) -> u8 {
     }
 }
 
+#[inline]
+fn is_key_memory_counter(name: &str) -> bool {
+    matches!(
+        name,
+        "mem.rss" | "mem.rss.anon" | "mem.rss.file" | "mem.swap" | "oom_score_adj" | "gpu_mem" | "gpu_mem.total"
+    ) || name.starts_with("gpu_mem")
+}
+
 fn get_or_build_track_order(
     conn: &Connection,
     start_ts_ns: i64,
     end_ts_ns: i64,
     target_upid: Option<i64>,
+    hide_empty_tracks: bool,
+    db_track_count: i64,
 ) -> (Vec<OrderedTrackEntry>, Vec<i32>, bool) {
-    let db_track_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM track", [], |r| r.get(0))
-        .unwrap_or(0);
     let key = TrackOrderKey {
         start_ts_ns,
         end_ts_ns,
         db_track_count,
         target_upid,
+        hide_empty_tracks,
     };
     if let Ok(guard) = track_order_store().lock() {
         if let Some(ref cached) = *guard {
@@ -288,11 +341,18 @@ fn get_or_build_track_order(
             .then_with(|| a.4.track_id.cmp(&b.4.track_id))
     });
     // Strictly order: 1) Pinned, 2) FrameTimeline, 3) main/RenderThread, 4) slice_count DESC,
-    // 5) CPU sched (8 cores), 6) State/zero-slice tracks, 7) Counter tracks LAST.
+    // 5) CPU sched (top 8 cores), 6) State/zero-slice tracks (omitted when hide_empty_tracks),
+    // 7) Key counter tracks (capped at 6 when hide_empty_tracks).
     let mut deferred_tail: Vec<OrderedTrackEntry> = Vec::new();
+    let mut key_counter_count = 0usize;
     for (group, _, _, _, entry) in ranked {
-        if group <= 4 {
+        if entry.is_pinned || group <= 4 {
             entries.push(entry);
+        } else if hide_empty_tracks {
+            if group == 7 && is_key_memory_counter(&entry.name) && key_counter_count < 6 {
+                key_counter_count += 1;
+                deferred_tail.push(entry);
+            }
         } else {
             deferred_tail.push(entry);
         }
@@ -340,13 +400,27 @@ fn get_or_build_track_order(
 }
 
 /// Optional culling parameters passed from `nativePopulateViewportBuffer`.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct ViewportFilter {
     pub mode: u8, // 0 = TIMELINE, 1 = FLAMEGRAPH
     pub target_upid: Option<i64>,
     pub scroll_y: f32,
     pub viewport_height_px: f32,
     pub track_height_px: f32,
+    pub hide_empty_tracks: bool,
+}
+
+impl Default for ViewportFilter {
+    fn default() -> Self {
+        Self {
+            mode: VIEWPORT_MODE_TIMELINE,
+            target_upid: None,
+            scroll_y: 0.0,
+            viewport_height_px: 0.0,
+            track_height_px: 0.0,
+            hide_empty_tracks: true,
+        }
+    }
 }
 
 /// Fixed 112-byte header located at byte offset 0 of the output `DirectByteBuffer`.
@@ -807,7 +881,37 @@ pub fn export_viewport_culled(
     let mut total_track_count: u32 = 0;
     let mut total_content_height_px: f32 = 0.0;
 
+    let target_upid_opt = filter.target_upid.filter(|&u| u > 0);
+    let db_track_count: i64 = if filter.mode == VIEWPORT_MODE_FLAMEGRAPH {
+        0
+    } else {
+        conn.query_row("SELECT COUNT(*) FROM track", [], |r| r.get(0))
+            .unwrap_or(0)
+    };
+    let flame_sig = match flamegraph {
+        Some(fg) if filter.mode == VIEWPORT_MODE_FLAMEGRAPH => (fg.nodes.len(), fg.total_value.to_bits()),
+        _ => (0, 0),
+    };
+    let mut viewport_hash: u64 = 0;
+
     if filter.mode == VIEWPORT_MODE_FLAMEGRAPH {
+        viewport_hash = compute_viewport_hash(
+            filter.mode,
+            target_upid_opt,
+            0,
+            win_start,
+            win_end,
+            filter.hide_empty_tracks,
+            db_track_count,
+            max_slices,
+            dst.len(),
+            flame_sig,
+        );
+        if let Ok(guard) = last_viewport_hash_store().lock() {
+            if *guard == Some(viewport_hash) {
+                return Ok(0);
+            }
+        }
         // Flamegraph-only mode: skip ALL timeline SQL queries and pack compact rects (< 60 KB).
         if let Some(fg) = flamegraph {
             for n in fg.nodes.iter().take(MAX_FLAME_RECTS) {
@@ -833,7 +937,7 @@ pub fn export_viewport_culled(
         let mut visible_track_ids: Vec<i64> = Vec::new();
         let mut visible_utids_set: AHashSet<i32> = AHashSet::new();
 
-        // Stable, cached deterministic track ordering per `(trace, target_upid)` so
+        // Stable, cached deterministic track ordering per `(trace, target_upid, hide_empty_tracks)` so
         // `total_track_count` and every track's Y-offset never oscillate across frames/pans.
         let eff_vp_h = if filter.viewport_height_px > 0.0 {
             filter.viewport_height_px
@@ -845,9 +949,14 @@ pub fn export_viewport_culled(
         } else {
             DEFAULT_TRACK_HEIGHT_PX
         };
-        let target_upid_opt = filter.target_upid.filter(|&u| u > 0);
-        let (ordered_tracks, active_cpus, has_logcat_virtual) =
-            get_or_build_track_order(conn, trace_lo, trace_hi, target_upid_opt);
+        let (ordered_tracks, active_cpus, has_logcat_virtual) = get_or_build_track_order(
+            conn,
+            trace_lo,
+            trace_hi,
+            target_upid_opt,
+            filter.hide_empty_tracks,
+            db_track_count,
+        );
 
         total_track_count = ordered_tracks.len() as u32;
         total_content_height_px = total_track_count as f32 * eff_trk_h;
@@ -859,6 +968,26 @@ pub fn export_viewport_culled(
         } else {
             0.0
         };
+
+        // Deduplicate unchanged viewport uploads cleanly before running heavy slice/sched SQL queries.
+        let scroll_bucket = (eff_scroll_y / eff_trk_h.max(1.0)).floor() as i32;
+        viewport_hash = compute_viewport_hash(
+            filter.mode,
+            target_upid_opt,
+            scroll_bucket,
+            win_start,
+            win_end,
+            filter.hide_empty_tracks,
+            db_track_count,
+            max_slices,
+            dst.len(),
+            flame_sig,
+        );
+        if let Ok(guard) = last_viewport_hash_store().lock() {
+            if *guard == Some(viewport_hash) {
+                return Ok(0);
+            }
+        }
 
         // Vertical track culling window (1 viewport above + 2 viewports below, strictly capped at 60).
         let y_lo = (eff_scroll_y - eff_vp_h).max(0.0);
@@ -1315,6 +1444,9 @@ pub fn export_viewport_culled(
     write_pod_slice(&mut dst[flow_offset..], &flows);
     write_pod_slice(&mut dst[flame_offset..], &flame_rects);
     dst[string_pool_offset..string_pool_offset + pool.buf.len()].copy_from_slice(&pool.buf);
+    if let Ok(mut guard) = last_viewport_hash_store().lock() {
+        *guard = Some(viewport_hash);
+    }
 
     Ok(total_bytes)
 }

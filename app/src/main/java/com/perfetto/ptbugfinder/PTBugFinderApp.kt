@@ -5,13 +5,17 @@ import android.content.ComponentCallbacks2
 import android.util.Log
 import com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge
 import com.perfetto.ptbugfinder.nativebridge.NativeRustBridge
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * Loads native libraries in strict dependency order (`c++_shared` -> `ptbugfinder_rust` ->
- * `ptbugfinder_cpp`), initializes Rust with `cacheDir`, and forwards Android memory-trim
- * signals natively off the main thread.
+ * `ptbugfinder_cpp`), initializes Rust with `cacheDir` completely off the main thread on a
+ * shared bounded IO pool, and forwards Android memory-trim signals asynchronously.
  *
  * Intentionally does NOT access `WindowManager`, `Display`, `Configuration`, `WindowMetrics`,
  * `displayMetrics`, or any UI/Adaptive helper: Android 17 flags those calls on an `Application`
@@ -20,29 +24,47 @@ import java.util.concurrent.Executors
  */
 class PTBugFinderApp : Application() {
 
-    private val trimExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "ptbf-trim").apply {
-            isDaemon = true
-            priority = Thread.MIN_PRIORITY
-        }
-    }
-
     override fun onCreate() {
         super.onCreate()
         loadNativeLibrariesInOrder()
-        if (NativeRustBridge.isLoaded) {
-            NativeRustBridge.nativeInit(cacheDir.absolutePath)
+        val appContext = applicationContext
+        // Resolve cacheDir and initialize SQLite/Rust tmp dir strictly off Dispatchers.Main
+        // to eliminate cold-start main-thread D-state VFS stalls (PTB-0155).
+        appScope.launch {
+            val cachePath = try {
+                appContext.cacheDir.absolutePath
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed resolving cacheDir off main thread", t)
+                ""
+            }
+            if (!cacheDirPathReady.isCompleted) {
+                cacheDirPathReady.complete(cachePath)
+            }
+            val rustOk = if (NativeRustBridge.isLoaded && cachePath.isNotEmpty()) {
+                try {
+                    NativeRustBridge.nativeInit(cachePath)
+                    true
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Background NativeRustBridge.nativeInit failed", t)
+                    false
+                }
+            } else {
+                false
+            }
+            if (!rustInitReady.isCompleted) {
+                rustInitReady.complete(rustOk)
+            }
         }
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         // Android 14+ deprecated TRIM_MEMORY_RUNNING_*; forward UI_HIDDEN / BACKGROUND / higher trims
-        // asynchronously so the main thread returns in < 0.1 ms with zero frame drops.
+        // on the shared bounded IO dispatcher so the main thread returns in < 0.1 ms with zero extra threads.
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            trimExecutor.execute {
+            appScope.launch {
                 try {
-                    if (NativeRustBridge.isLoaded) {
+                    if (NativeRustBridge.isLoaded && rustInitReady.isCompleted && rustInitReady.await()) {
                         NativeRustBridge.nativeOnTrimMemory(level)
                     }
                     if (NativeRendererBridge.isLoaded) {
@@ -57,6 +79,21 @@ class PTBugFinderApp : Application() {
 
     companion object {
         private const val TAG = "PTBugFinderApp"
+
+        /** Shared bounded IO pool (max 2 workers) to keep active process thread count < 30. */
+        val boundedIoDispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(2)
+
+        /** Shared bounded CPU/compute pool (max 2 workers) for JSON parsing, polling, and viewport pumps. */
+        val boundedComputeDispatcher: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(2)
+
+        /** Process-scoped coroutine scope backed strictly by [boundedIoDispatcher]. */
+        val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + boundedIoDispatcher)
+
+        /** Completed off the main thread once `cacheDir.absolutePath` is resolved. */
+        val cacheDirPathReady: CompletableDeferred<String> = CompletableDeferred()
+
+        /** Completed off the main thread once `NativeRustBridge.nativeInit` has returned. */
+        val rustInitReady: CompletableDeferred<Boolean> = CompletableDeferred()
 
         @Volatile
         var cppSharedLoaded: Boolean = false

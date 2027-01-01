@@ -97,11 +97,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.perfetto.ptbugfinder.compat.LocalNetworkPermissionHelper
 import com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge
 import com.perfetto.ptbugfinder.ui.AppTab
+import com.perfetto.ptbugfinder.ui.BugFindingUi
 import com.perfetto.ptbugfinder.ui.ExportFormatSpec
-import com.perfetto.ptbugfinder.ui.MainUiState
 import com.perfetto.ptbugfinder.ui.MainViewModel
 import com.perfetto.ptbugfinder.ui.PendingExportRequest
+import com.perfetto.ptbugfinder.ui.ProcessItem
 import com.perfetto.ptbugfinder.ui.SearchHitUi
+import com.perfetto.ptbugfinder.ui.SliceDetailUi
 import com.perfetto.ptbugfinder.ui.components.CopyExportBottomSheet
 import com.perfetto.ptbugfinder.ui.components.VulkanTimelineSurfaceView
 import com.perfetto.ptbugfinder.ui.screens.AiAssistantScreen
@@ -112,8 +114,33 @@ import com.perfetto.ptbugfinder.ui.screens.SqlPivotScreen
 import com.perfetto.ptbugfinder.ui.screens.TimelineScreen
 import com.perfetto.ptbugfinder.ui.theme.PTBugFinderTheme
 import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 private val FlatOverlayShape = RoundedCornerShape(8.dp)
+
+private data class OmniboxSlice(
+    val searchQuery: String,
+    val isSearchFocused: Boolean,
+)
+
+private data class ProcessPickerSlice(
+    val show: Boolean,
+    val processes: List<ProcessItem>,
+    val selectedUpid: Long?,
+    val query: String,
+    val appsOnly: Boolean,
+)
+
+private data class CopyExportSlice(
+    val show: Boolean,
+    val selectedAppLabel: String?,
+    val hasSelectedApp: Boolean,
+    val traceHandle: Long,
+    val selectedUpid: Long?,
+    val isExporting: Boolean,
+)
 
 class MainActivity : ComponentActivity() {
 
@@ -131,12 +158,16 @@ class MainActivity : ComponentActivity() {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
-        // Initialize Vulkan render thread using Activity UI Context display density (never Application).
+        // Capture Activity UI density on main, then initialize Vulkan renderer off Dispatchers.Main
+        // using the background-resolved cacheDir path (zero main-thread D-state VFS stall).
         if (NativeRendererBridge.isLoaded) {
-            NativeRendererBridge.nativeInit(
-                applicationContext.cacheDir.absolutePath,
-                resources.displayMetrics.density.coerceIn(1f, 6f),
-            )
+            val density = resources.displayMetrics.density.coerceIn(1f, 6f)
+            PTBugFinderApp.appScope.launch {
+                val cachePath = PTBugFinderApp.cacheDirPathReady.await()
+                if (cachePath.isNotEmpty()) {
+                    NativeRendererBridge.nativeInit(cachePath, density)
+                }
+            }
         }
         handleIncomingIntent(intent)
         setContent {
@@ -213,7 +244,6 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
-    val state by viewModel.state.collectAsStateWithLifecycle()
     val snackbarHost = remember { SnackbarHostState() }
     val uiContext = LocalContext.current
     val rootView = LocalView.current
@@ -221,23 +251,31 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
     val keyboardController = LocalSoftwareKeyboardController.current
     // Zero-overhead sw>=600dp check avoids WindowExtensionsImpl / UiContextUtils warnings on Android 17.
     val isExpanded = LocalConfiguration.current.screenWidthDp >= 600
-    val hasTrace = state.summary != null
-    val isCanvasTab = state.activeTab == AppTab.TIMELINE || state.activeTab == AppTab.FLAMEGRAPH
 
+    // Strictly guard IME hide behind active text input focus to eliminate 26+ ImeTracker:onRequestHide IPCs.
     val clearFocusAndHideKeyboard: () -> Unit = remember(focusManager, keyboardController, viewModel, rootView) {
         {
-            val searchFocused = viewModel.state.value.isSearchFocused
-            val imeVisible = isImeVisible(rootView)
-            if (searchFocused || imeVisible) {
-                if (searchFocused) {
-                    focusManager.clearFocus(force = true)
-                    viewModel.setSearchFocused(false)
-                } else {
-                    focusManager.clearFocus(force = false)
-                }
-                if (imeVisible) {
+            if (viewModel.state.value.isSearchFocused) {
+                focusManager.clearFocus(force = true)
+                viewModel.setSearchFocused(false)
+                if (isImeVisible(rootView)) {
                     keyboardController?.hide()
                 }
+            }
+        }
+    }
+
+    val clearFocusOnTabExit: () -> Unit = remember(focusManager, keyboardController, viewModel, rootView) {
+        {
+            val searchFocused = viewModel.state.value.isSearchFocused
+            if (searchFocused) {
+                focusManager.clearFocus(force = true)
+                viewModel.setSearchFocused(false)
+            } else {
+                focusManager.clearFocus(force = false)
+            }
+            if (searchFocused && isImeVisible(rootView)) {
+                keyboardController?.hide()
             }
         }
     }
@@ -248,18 +286,28 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
         }
     }
 
-    var hasCompletedInitialTabSync by remember { mutableStateOf(false) }
+    // Observe activeTab narrowly at root solely for mode sync & back-handler wiring.
+    val activeTabFlow = remember(viewModel) {
+        viewModel.state.map { it.activeTab }.distinctUntilChanged()
+    }
+    val activeTab by activeTabFlow.collectAsStateWithLifecycle(initialValue = viewModel.state.value.activeTab)
 
-    // Keep the single permanent Vulkan SurfaceView's mode and vsync pause flag strictly synced to activeTab,
-    // and dismiss any active TextField focus/IME only on real tab switches (never on cold launch).
-    LaunchedEffect(state.activeTab) {
-        if (hasCompletedInitialTabSync) {
-            clearFocusAndHideKeyboard()
-        } else {
-            hasCompletedInitialTabSync = true
+    var previousTab by remember { mutableStateOf<AppTab?>(null) }
+    LaunchedEffect(activeTab) {
+        val prev = previousTab
+        if (prev != null && prev != activeTab) {
+            if (prev == AppTab.SQL_PIVOT || prev == AppTab.AI_ASSISTANT) {
+                clearFocusOnTabExit()
+                if (isImeVisible(rootView)) {
+                    keyboardController?.hide()
+                }
+            } else {
+                clearFocusAndHideKeyboard()
+            }
         }
+        previousTab = activeTab
         if (NativeRendererBridge.isLoaded) {
-            when (state.activeTab) {
+            when (activeTab) {
                 AppTab.TIMELINE -> {
                     NativeRendererBridge.nativeSetViewMode(NativeRendererBridge.VIEW_MODE_TIMELINE)
                     NativeRendererBridge.nativeSetRenderPaused(false)
@@ -273,11 +321,6 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                 }
             }
         }
-    }
-
-    BackHandler(enabled = state.isSearchFocused || state.searchQuery.isNotEmpty()) {
-        clearFocusAndHideKeyboard()
-        viewModel.searchTrace("")
     }
 
     val openDocLauncher = rememberLauncherForActivityResult(
@@ -320,12 +363,6 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
         }
     }
 
-    LaunchedEffect(state.statusMessage) {
-        val msg = state.statusMessage ?: return@LaunchedEffect
-        snackbarHost.showSnackbar(msg)
-        viewModel.clearStatusMessage()
-    }
-
     // Use */* so Android SAF never grays out .perfetto-trace / .pftrace files.
     val openTracePicker: () -> Unit = remember(openDocLauncher) {
         { openDocLauncher.launch(arrayOf("*/*")) }
@@ -335,19 +372,18 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
         createDocLauncher,
         createTxtDocLauncher,
         viewModel,
-        state.selectedUpid,
-        state.traceHandle,
     ) {
         { spec, dataset ->
+            val snap = viewModel.state.value
             val targetUpid = if (spec == ExportFormatSpec.ALL_APPS_BUGS_TXT) {
                 -1L
             } else {
-                state.selectedUpid ?: -1L
+                snap.selectedUpid ?: -1L
             }
             val filename = viewModel.suggestedExportFileName(spec)
             Log.i(
                 "PTBugFinderUI",
-                "Save Export clicked: handle=${state.traceHandle} format=${spec.wireName} targetUpid=$targetUpid file=$filename",
+                "Save Export clicked: handle=${snap.traceHandle} format=${spec.wireName} targetUpid=$targetUpid file=$filename",
             )
             viewModel.setPendingExportRequest(
                 PendingExportRequest(
@@ -411,7 +447,68 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
         }
     }
 
+    val onCopySelectedAppTxt: () -> Unit = remember(viewModel, uiContext) {
+        {
+            val upid = viewModel.state.value.selectedUpid
+            viewModel.copyReport(
+                context = uiContext,
+                format = ExportFormatSpec.SELECTED_APP_BUGS_TXT.wireName,
+                targetUpid = upid,
+            )
+        }
+    }
+    val onExportSelectedAppTxt: () -> Unit = remember(triggerSave) {
+        { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") }
+    }
+    val onExportAllAppsTxt: () -> Unit = remember(triggerSave) {
+        { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") }
+    }
+    val onShareBugsTxt: () -> Unit = remember(viewModel, uiContext) {
+        {
+            val upid = viewModel.state.value.selectedUpid
+            val spec = if (upid != null) {
+                ExportFormatSpec.SELECTED_APP_BUGS_TXT
+            } else {
+                ExportFormatSpec.ALL_APPS_BUGS_TXT
+            }
+            viewModel.shareExport(uiContext, spec, "bugs")
+        }
+    }
+    val onJumpToBug: (BugFindingUi) -> Unit = remember(viewModel) {
+        { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) }
+    }
+    val onAiDeepFix: (BugFindingUi) -> Unit = remember(viewModel) {
+        { b ->
+            viewModel.startAiAnalysis(
+                mode = "full_audit",
+                sliceId = b.sliceId,
+                customQuestion = "Deep-fix bug: [${b.severity}] ${b.title}. Root cause: ${b.rootCause}",
+            )
+        }
+    }
+    val onAskAiSlice: (SliceDetailUi) -> Unit = remember(viewModel) {
+        { s ->
+            viewModel.startAiAnalysis(
+                mode = "explain_slice",
+                sliceId = s.id,
+                customQuestion = "Explain slice ${s.name} (${s.durMs} ms) and give concrete fixes.",
+            )
+        }
+    }
+    val onApplyFlamePivot: () -> Unit = remember(clearFocusAndHideKeyboard, viewModel) {
+        {
+            clearFocusAndHideKeyboard()
+            viewModel.refreshFlamegraph()
+        }
+    }
+    val onRequestLocalNet: () -> Unit = remember(localNetLauncher) {
+        { localNetLauncher.launch(LocalNetworkPermissionHelper.PERMISSION_ACCESS_LOCAL_NETWORK) }
+    }
+
     val opaqueCoverInteraction = remember { MutableInteractionSource() }
+
+    SnackbarStatusEffect(viewModel = viewModel, snackbarHost = snackbarHost)
+    SearchBackHandler(viewModel = viewModel, onDismissSearch = dismissSearch)
 
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
@@ -435,11 +532,9 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
             topBar = {
                 // Strictly constant top bar height (WorkspaceOmnibox only) so loading a trace
                 // never shrinks or rebuilds the permanent Vulkan SurfaceView swapchain.
-                WorkspaceOmnibox(
-                    state = state,
+                WorkspaceOmniboxHost(
+                    viewModel = viewModel,
                     onOpenTrace = openTracePicker,
-                    onSearchChange = viewModel::searchTrace,
-                    onSearchFocusChanged = viewModel::setSearchFocused,
                     onSearchDone = clearFocusAndHideKeyboard,
                     onClearSearch = dismissSearch,
                     onOpenAppPicker = openAppPicker,
@@ -449,36 +544,10 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
             },
             bottomBar = {
                 if (!isExpanded) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        tonalElevation = 0.dp,
-                        shadowElevation = 0.dp,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(MaterialTheme.colorScheme.surfaceContainer)
-                                .navigationBarsPadding(),
-                        ) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            NavigationBar(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                                tonalElevation = 0.dp,
-                                windowInsets = WindowInsets(0, 0, 0, 0),
-                            ) {
-                                AppTab.entries.forEach { tab ->
-                                    NavigationBarItem(
-                                        selected = state.activeTab == tab,
-                                        onClick = { viewModel.selectTab(tab) },
-                                        icon = { TabIcon(tab) },
-                                        label = { Text(tab.label, maxLines = 1) },
-                                        modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}"),
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    WorkspaceBottomBar(
+                        activeTab = activeTab,
+                        onSelectTab = viewModel::selectTab,
+                    )
                 }
             },
         ) { innerPadding ->
@@ -489,34 +558,20 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
             ) {
                 Row(modifier = Modifier.fillMaxSize()) {
                     if (isExpanded) {
-                        NavigationRail(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                            windowInsets = WindowInsets(0, 0, 0, 0),
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .background(MaterialTheme.colorScheme.surfaceContainer)
-                                .navigationBarsPadding(),
-                        ) {
-                            AppTab.entries.forEach { tab ->
-                                NavigationRailItem(
-                                    selected = state.activeTab == tab,
-                                    onClick = { viewModel.selectTab(tab) },
-                                    icon = { TabIcon(tab) },
-                                    label = { Text(tab.label, maxLines = 1) },
-                                    modifier = Modifier.testTag("rail_tab_${tab.name.lowercase()}"),
-                                )
-                            }
-                        }
+                        WorkspaceNavRail(
+                            activeTab = activeTab,
+                            onSelectTab = viewModel::selectTab,
+                        )
                         VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     }
 
-                    val showDetailPane = isExpanded && state.activeTab == AppTab.TIMELINE && hasTrace
-                    val surfaceInputLocked = !isCanvasTab ||
-                        state.isSearchFocused ||
-                        state.showProcessPickerSheet ||
-                        state.showCopyExportSheet ||
-                        state.showCommandPalette ||
-                        (!hasTrace && !state.isLoadingTrace)
+                    val hasTraceFlow = remember(viewModel) {
+                        viewModel.state.map { it.summary != null }.distinctUntilChanged()
+                    }
+                    val hasTrace by hasTraceFlow.collectAsStateWithLifecycle(
+                        initialValue = viewModel.state.value.summary != null,
+                    )
+                    val showDetailPane = isExpanded && activeTab == AppTab.TIMELINE && hasTrace
 
                     // Single permanent VulkanTimelineSurfaceView container — NEVER inside an `if`,
                     // NEVER `View.GONE`, NEVER destroyed or recreated across tab switches.
@@ -525,254 +580,45 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
                             .weight(if (showDetailPane) 1.4f else 1f)
                             .fillMaxHeight(),
                     ) {
-                        val onCanvasTapHitTest: (Float, Float) -> Unit = remember(viewModel) {
-                            { x, y ->
-                                if (viewModel.state.value.activeTab == AppTab.TIMELINE) {
-                                    viewModel.onVulkanHitTest(x, y)
-                                }
-                            }
-                        }
-                        VulkanTimelineSurfaceView(
-                            modifier = Modifier.fillMaxSize(),
-                            inputLocked = surfaceInputLocked,
+                        VulkanSurfaceHost(
+                            viewModel = viewModel,
                             onCanvasActionDown = onCanvasActionDown,
-                            onSurfaceReady = viewModel::resubmitCurrentViewport,
-                            onTapHitTest = onCanvasTapHitTest,
-                            onViewportChanged = viewModel::onViewportGestureMoved,
-                            onViewportSizeChanged = viewModel::updateViewportSizePx,
                         )
 
-                        val onAskAiSlice: (com.perfetto.ptbugfinder.ui.SliceDetailUi) -> Unit = remember(viewModel) {
-                            { s ->
-                                viewModel.startAiAnalysis(
-                                    mode = "explain_slice",
-                                    sliceId = s.id,
-                                    customQuestion = "Explain slice ${s.name} (${s.durMs} ms) and give concrete fixes.",
-                                )
-                            }
-                        }
-                        val onCopySelectedAppTxt: () -> Unit = remember(viewModel, uiContext, state.selectedUpid) {
-                            {
-                                viewModel.copyReport(
-                                    context = uiContext,
-                                    format = ExportFormatSpec.SELECTED_APP_BUGS_TXT.wireName,
-                                    targetUpid = state.selectedUpid,
-                                )
-                            }
-                        }
-                        val onExportSelectedAppTxt: () -> Unit = remember(triggerSave) {
-                            { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") }
-                        }
-                        val onExportAllAppsTxt: () -> Unit = remember(triggerSave) {
-                            { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") }
-                        }
-                        val onShareBugsTxt: () -> Unit = remember(viewModel, uiContext, state.selectedUpid) {
-                            {
-                                val spec = if (state.selectedUpid != null) {
-                                    ExportFormatSpec.SELECTED_APP_BUGS_TXT
-                                } else {
-                                    ExportFormatSpec.ALL_APPS_BUGS_TXT
-                                }
-                                viewModel.shareExport(uiContext, spec, "bugs")
-                            }
-                        }
-                        val onJumpToBug: (com.perfetto.ptbugfinder.ui.BugFindingUi) -> Unit = remember(viewModel) {
-                            { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) }
-                        }
-                        val onAiDeepFix: (com.perfetto.ptbugfinder.ui.BugFindingUi) -> Unit = remember(viewModel) {
-                            { b ->
-                                viewModel.startAiAnalysis(
-                                    mode = "full_audit",
-                                    sliceId = b.sliceId,
-                                    customQuestion = "Deep-fix bug: [${b.severity}] ${b.title}. Root cause: ${b.rootCause}",
-                                )
-                            }
-                        }
-                        val onApplyFlamePivot: () -> Unit = remember(clearFocusAndHideKeyboard, viewModel) {
-                            {
-                                clearFocusAndHideKeyboard()
-                                viewModel.refreshFlamegraph()
-                            }
-                        }
-
-                        when (state.activeTab) {
-                            AppTab.TIMELINE -> TimelineScreen(
-                                state = state,
-                                loadProgressFlow = viewModel.loadProgress,
-                                isExpanded = isExpanded,
-                                onOpenTrace = openTracePicker,
-                                onDismissError = viewModel::clearLoadError,
-                                onToggleSidebar = viewModel::toggleTrackSidebar,
-                                onToggleGutter = viewModel::toggleTrackGutter,
-                                onZoomIn = viewModel::zoomIn,
-                                onZoomOut = viewModel::zoomOut,
-                                onResetZoom = viewModel::resetZoomFitAll,
-                                onPrevBug = viewModel::jumpPrevBug,
-                                onNextBug = viewModel::jumpNextBug,
-                                onToggleJankOnly = viewModel::toggleJankOnly,
-                                onTogglePinMain = viewModel::togglePinMainThreads,
-                                onCycleClock = viewModel::cycleTimeDisplayMode,
-                                onJumpWorstJank = viewModel::jumpToWorstJank,
-                                onDismissDetails = viewModel::dismissDetailsDrawer,
-                                onSelectProcess = viewModel::selectTargetProcess,
-                                onOpenAppPicker = openAppPicker,
-                                onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
-                                onAskAiSlice = onAskAiSlice,
-                                onCopySlice = viewModel::copySliceContext,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-
-                            AppTab.FLAMEGRAPH -> FlamegraphInfoScreen(
-                                state = state,
-                                onSelectSource = viewModel::setFlameSource,
-                                onPivotQueryChange = viewModel::setFlamePivotQuery,
-                                onApplyPivot = onApplyFlamePivot,
-                                onFilterFocusChanged = viewModel::setSearchFocused,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-
-                            AppTab.BUG_FINDER -> Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(MaterialTheme.colorScheme.background)
-                                    .clickable(
-                                        interactionSource = opaqueCoverInteraction,
-                                        indication = null,
-                                        onClick = onCanvasActionDown,
-                                    ),
-                            ) {
-                                BugFinderScreen(
-                                    state = state,
-                                    onRescan = viewModel::runBugScan,
-                                    onOpenAppPicker = openAppPicker,
-                                    onCopySelectedAppTxt = onCopySelectedAppTxt,
-                                    onExportSelectedAppTxt = onExportSelectedAppTxt,
-                                    onExportAllAppsTxt = onExportAllAppsTxt,
-                                    onShareBugsTxt = onShareBugsTxt,
-                                    onSeverityFilter = viewModel::setSeverityFilter,
-                                    onCategoryFilter = viewModel::setCategoryFilter,
-                                    onJumpToBug = onJumpToBug,
-                                    onCopyBug = viewModel::copyBugFinding,
-                                    onAiDeepFix = onAiDeepFix,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            }
-
-                            AppTab.SQL_PIVOT -> Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(MaterialTheme.colorScheme.background)
-                                    .clickable(
-                                        interactionSource = opaqueCoverInteraction,
-                                        indication = null,
-                                        onClick = onCanvasActionDown,
-                                    ),
-                            ) {
-                                SqlPivotScreen(
-                                    state = state,
-                                    onSqlChanged = viewModel::setSqlText,
-                                    onRunSql = {
-                                        clearFocusAndHideKeyboard()
-                                        viewModel.runSql()
-                                    },
-                                    onRunPreset = viewModel::runSqlPreset,
-                                    onNlToSql = { q ->
-                                        clearFocusAndHideKeyboard()
-                                        viewModel.startAiAnalysis(mode = "natural_language_to_sql", customQuestion = q)
-                                    },
-                                    onPivotGroupChange = viewModel::setPivotGroupBy,
-                                    onPivotSortChange = viewModel::setPivotSortBy,
-                                    onRunPivot = viewModel::runPivot,
-                                    onCopyCsv = { ds -> viewModel.copyGeneratedPayload(uiContext, ExportFormatSpec.CSV, ds) },
-                                    onExport = triggerSave,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            }
-
-                            AppTab.AI_ASSISTANT -> Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(MaterialTheme.colorScheme.background)
-                                    .clickable(
-                                        interactionSource = opaqueCoverInteraction,
-                                        indication = null,
-                                        onClick = onCanvasActionDown,
-                                    ),
-                            ) {
-                                AiAssistantScreen(
-                                    state = state,
-                                    onSelectProvider = viewModel::selectAiProvider,
-                                    onUpdateConfig = viewModel::updateProviderConfig,
-                                    onDiscoverModels = viewModel::discoverModels,
-                                    onModelSearchChange = viewModel::setModelSearchFilter,
-                                    onSelectBudget = viewModel::setTokenBudget,
-                                    onQuestionChange = viewModel::setAiQuestion,
-                                    onRunFullAudit = {
-                                        clearFocusAndHideKeyboard()
-                                        viewModel.startAiAnalysis(mode = "full_audit")
-                                    },
-                                    onRunSecondOpinion = {
-                                        clearFocusAndHideKeyboard()
-                                        viewModel.startAiAnalysis(mode = "second_opinion", useSecondOpinion = true)
-                                    },
-                                    onCancel = viewModel::cancelAiAnalysis,
-                                    onCopyResponse = { viewModel.copyRawText("AI fix", state.aiResponseText) },
-                                    onExportReport = { spec -> triggerSave(spec, "bugs") },
-                                    onRequestLocalNetworkPermission = {
-                                        localNetLauncher.launch(LocalNetworkPermissionHelper.PERMISSION_ACCESS_LOCAL_NETWORK)
-                                    },
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            }
-                        }
+                        ActiveTabOverlayHost(
+                            activeTab = activeTab,
+                            viewModel = viewModel,
+                            isExpanded = isExpanded,
+                            uiContext = uiContext,
+                            opaqueCoverInteraction = opaqueCoverInteraction,
+                            onOpenTrace = openTracePicker,
+                            onOpenAppPicker = openAppPicker,
+                            onCanvasActionDown = onCanvasActionDown,
+                            onClearFocusAndHideKeyboard = clearFocusAndHideKeyboard,
+                            onTriggerSave = triggerSave,
+                            onCopySelectedAppTxt = onCopySelectedAppTxt,
+                            onExportSelectedAppTxt = onExportSelectedAppTxt,
+                            onExportAllAppsTxt = onExportAllAppsTxt,
+                            onShareBugsTxt = onShareBugsTxt,
+                            onJumpToBug = onJumpToBug,
+                            onAiDeepFix = onAiDeepFix,
+                            onAskAiSlice = onAskAiSlice,
+                            onApplyFlamePivot = onApplyFlamePivot,
+                            onRequestLocalNetworkPermission = onRequestLocalNet,
+                        )
                     }
 
                     if (showDetailPane) {
                         VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        val onCopySelectedDetail: () -> Unit = remember(viewModel, uiContext, state.selectedUpid) {
-                            {
-                                viewModel.copyReport(
-                                    context = uiContext,
-                                    format = ExportFormatSpec.SELECTED_APP_BUGS_TXT.wireName,
-                                    targetUpid = state.selectedUpid,
-                                )
-                            }
-                        }
-                        val onShareDetail: () -> Unit = remember(viewModel, uiContext, state.selectedUpid) {
-                            {
-                                val spec = if (state.selectedUpid != null) {
-                                    ExportFormatSpec.SELECTED_APP_BUGS_TXT
-                                } else {
-                                    ExportFormatSpec.ALL_APPS_BUGS_TXT
-                                }
-                                viewModel.shareExport(uiContext, spec, "bugs")
-                            }
-                        }
-                        val onJumpDetail: (com.perfetto.ptbugfinder.ui.BugFindingUi) -> Unit = remember(viewModel) {
-                            { b -> viewModel.jumpToTimeline(b.tsNs, b.durNs, b.sliceId) }
-                        }
-                        val onAiDetail: (com.perfetto.ptbugfinder.ui.BugFindingUi) -> Unit = remember(viewModel) {
-                            { b ->
-                                viewModel.startAiAnalysis(
-                                    mode = "full_audit",
-                                    sliceId = b.sliceId,
-                                    customQuestion = "Deep-fix bug: [${b.severity}] ${b.title}. Root cause: ${b.rootCause}",
-                                )
-                            }
-                        }
-                        BugFinderScreen(
-                            state = state,
-                            onRescan = viewModel::runBugScan,
+                        BugFinderTabHost(
+                            viewModel = viewModel,
                             onOpenAppPicker = openAppPicker,
-                            onCopySelectedAppTxt = onCopySelectedDetail,
-                            onExportSelectedAppTxt = { triggerSave(ExportFormatSpec.SELECTED_APP_BUGS_TXT, "bugs") },
-                            onExportAllAppsTxt = { triggerSave(ExportFormatSpec.ALL_APPS_BUGS_TXT, "bugs") },
-                            onShareBugsTxt = onShareDetail,
-                            onSeverityFilter = viewModel::setSeverityFilter,
-                            onCategoryFilter = viewModel::setCategoryFilter,
-                            onJumpToBug = onJumpDetail,
-                            onCopyBug = viewModel::copyBugFinding,
-                            onAiDeepFix = onAiDetail,
+                            onCopySelectedAppTxt = onCopySelectedAppTxt,
+                            onExportSelectedAppTxt = onExportSelectedAppTxt,
+                            onExportAllAppsTxt = onExportAllAppsTxt,
+                            onShareBugsTxt = onShareBugsTxt,
+                            onJumpToBug = onJumpToBug,
+                            onAiDeepFix = onAiDeepFix,
                             modifier = Modifier.weight(1f).fillMaxHeight(),
                         )
                     }
@@ -780,75 +626,501 @@ private fun PTBugFinderWorkspace(viewModel: MainViewModel) {
 
                 // Docked search dropdown overlay: imePadding() applies ONLY here so neither the top bar
                 // nor the permanent Vulkan SurfaceView shifts, resizes, or zooms when the keyboard opens.
-                if (state.searchResults.isNotEmpty()) {
-                    SearchResultsOverlay(
-                        results = state.searchResults,
-                        onSelectHit = selectSearchHit,
-                        onDismiss = dismissSearch,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .fillMaxWidth()
-                            .imePadding(),
-                    )
-                }
+                SearchResultsHost(
+                    viewModel = viewModel,
+                    onSelectHit = selectSearchHit,
+                    onDismiss = dismissSearch,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .imePadding(),
+                )
             }
         }
 
         // Flat in-window overlays stay strictly inside MainActivity's window (zero new VRI windows,
         // zero BLASTBufferQueue allocs, zero Adreno HWUI shader compilation stalls).
-        if (state.showCommandPalette) {
-            CommandPaletteDialog(
-                onDismiss = { viewModel.setShowCommandPalette(false) },
-                onJumpWorstJank = viewModel::jumpToWorstJank,
-                onRunBugScan = {
-                    viewModel.runBugScan()
-                    viewModel.selectTab(AppTab.BUG_FINDER)
-                },
-                onCycleClock = viewModel::cycleTimeDisplayMode,
-                onPinMainThreads = viewModel::togglePinMainThreads,
-                onOpenSql = { viewModel.selectTab(AppTab.SQL_PIVOT) },
-                onCopyAiPrompt = { viewModel.copyGeneratedPayload(uiContext, ExportFormatSpec.AI_PROMPT) },
-            )
-        }
+        CommandPaletteHost(viewModel = viewModel, uiContext = uiContext)
+        ProcessPickerHost(viewModel = viewModel)
+        CopyExportHost(
+            viewModel = viewModel,
+            uiContext = uiContext,
+            onSaveToDevice = { spec -> triggerSave(spec, "bugs") },
+        )
+    }
+}
 
-        if (state.showProcessPickerSheet) {
-            AndroidAppPickerSheet(
-                processes = state.processes,
-                selectedUpid = state.selectedUpid,
-                query = state.processPickerQuery,
-                appsOnly = state.processPickerAppsOnly,
-                onQueryChange = viewModel::setProcessPickerQuery,
-                onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
-                onSelectProcess = viewModel::selectTargetProcess,
-                onDismiss = { viewModel.setShowProcessPickerSheet(false) },
-            )
-        }
+@Composable
+private fun SnackbarStatusEffect(
+    viewModel: MainViewModel,
+    snackbarHost: SnackbarHostState,
+) {
+    val statusFlow = remember(viewModel) {
+        viewModel.state.map { it.statusMessage }.distinctUntilChanged()
+    }
+    val statusMessage by statusFlow.collectAsStateWithLifecycle(
+        initialValue = viewModel.state.value.statusMessage,
+    )
+    LaunchedEffect(statusMessage) {
+        val msg = statusMessage ?: return@LaunchedEffect
+        snackbarHost.showSnackbar(msg)
+        viewModel.clearStatusMessage()
+    }
+}
 
-        if (state.showCopyExportSheet) {
-            CopyExportBottomSheet(
-                selectedAppLabel = state.selectedProcess?.primaryLabel,
-                hasSelectedApp = state.selectedUpid != null,
-                traceHandle = state.traceHandle,
-                selectedUpid = state.selectedUpid,
-                isExporting = state.isExporting,
-                onDismiss = { viewModel.setShowCopyExportSheet(false) },
-                onCopy = { spec ->
-                    viewModel.copyReport(
-                        context = uiContext,
-                        format = spec.wireName,
-                        targetUpid = if (spec == ExportFormatSpec.ALL_APPS_BUGS_TXT) -1L else state.selectedUpid,
+@Composable
+private fun SearchBackHandler(
+    viewModel: MainViewModel,
+    onDismissSearch: () -> Unit,
+) {
+    val enabledFlow = remember(viewModel) {
+        viewModel.state.map { it.isSearchFocused || it.searchQuery.isNotEmpty() }.distinctUntilChanged()
+    }
+    val enabled by enabledFlow.collectAsStateWithLifecycle(
+        initialValue = viewModel.state.value.let { it.isSearchFocused || it.searchQuery.isNotEmpty() },
+    )
+    BackHandler(enabled = enabled, onBack = onDismissSearch)
+}
+
+@Composable
+private fun WorkspaceOmniboxHost(
+    viewModel: MainViewModel,
+    onOpenTrace: () -> Unit,
+    onSearchDone: () -> Unit,
+    onClearSearch: () -> Unit,
+    onOpenAppPicker: () -> Unit,
+    onOpenCommands: () -> Unit,
+    onOpenExport: () -> Unit,
+) {
+    val sliceFlow = remember(viewModel) {
+        viewModel.state.map { OmniboxSlice(it.searchQuery, it.isSearchFocused) }.distinctUntilChanged()
+    }
+    val slice by sliceFlow.collectAsStateWithLifecycle(
+        initialValue = viewModel.state.value.let { OmniboxSlice(it.searchQuery, it.isSearchFocused) },
+    )
+    WorkspaceOmnibox(
+        searchQuery = slice.searchQuery,
+        isSearchFocused = slice.isSearchFocused,
+        onOpenTrace = onOpenTrace,
+        onSearchChange = viewModel::searchTrace,
+        onSearchFocusChanged = viewModel::setSearchFocused,
+        onSearchDone = onSearchDone,
+        onClearSearch = onClearSearch,
+        onOpenAppPicker = onOpenAppPicker,
+        onOpenCommands = onOpenCommands,
+        onOpenExport = onOpenExport,
+    )
+}
+
+@Composable
+private fun WorkspaceBottomBar(
+    activeTab: AppTab,
+    onSelectTab: (AppTab) -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceContainer)
+                .navigationBarsPadding(),
+        ) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                tonalElevation = 0.dp,
+                windowInsets = WindowInsets(0, 0, 0, 0),
+            ) {
+                AppTab.entries.forEach { tab ->
+                    NavigationBarItem(
+                        selected = activeTab == tab,
+                        onClick = { onSelectTab(tab) },
+                        icon = { TabIcon(tab) },
+                        label = { Text(tab.label, maxLines = 1) },
+                        modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}"),
                     )
-                },
-                onSaveToDevice = { spec -> triggerSave(spec, "bugs") },
-                onShare = { ctx, spec -> viewModel.shareExport(ctx, spec) },
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceNavRail(
+    activeTab: AppTab,
+    onSelectTab: (AppTab) -> Unit,
+) {
+    NavigationRail(
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        windowInsets = WindowInsets(0, 0, 0, 0),
+        modifier = Modifier
+            .fillMaxHeight()
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .navigationBarsPadding(),
+    ) {
+        AppTab.entries.forEach { tab ->
+            NavigationRailItem(
+                selected = activeTab == tab,
+                onClick = { onSelectTab(tab) },
+                icon = { TabIcon(tab) },
+                label = { Text(tab.label, maxLines = 1) },
+                modifier = Modifier.testTag("rail_tab_${tab.name.lowercase()}"),
             )
         }
     }
 }
 
 @Composable
+private fun VulkanSurfaceHost(
+    viewModel: MainViewModel,
+    onCanvasActionDown: () -> Unit,
+) {
+    val lockedFlow = remember(viewModel) {
+        viewModel.state.map { s ->
+            val isCanvasTab = s.activeTab == AppTab.TIMELINE || s.activeTab == AppTab.FLAMEGRAPH
+            val hasTrace = s.summary != null
+            !isCanvasTab ||
+                s.isSearchFocused ||
+                s.showProcessPickerSheet ||
+                s.showCopyExportSheet ||
+                s.showCommandPalette ||
+                (!hasTrace && !s.isLoadingTrace)
+        }.distinctUntilChanged()
+    }
+    val surfaceInputLocked by lockedFlow.collectAsStateWithLifecycle(initialValue = true)
+    val onCanvasTapHitTest: (Float, Float) -> Unit = remember(viewModel) {
+        { x, y ->
+            if (viewModel.state.value.activeTab == AppTab.TIMELINE) {
+                viewModel.onVulkanHitTest(x, y)
+            }
+        }
+    }
+    VulkanTimelineSurfaceView(
+        modifier = Modifier.fillMaxSize(),
+        inputLocked = surfaceInputLocked,
+        onCanvasActionDown = onCanvasActionDown,
+        onSurfaceReady = viewModel::resubmitCurrentViewport,
+        onTapHitTest = onCanvasTapHitTest,
+        onViewportChanged = viewModel::onViewportGestureMoved,
+        onViewportSizeChanged = viewModel::updateViewportSizePx,
+    )
+}
+
+@Composable
+private fun ActiveTabOverlayHost(
+    activeTab: AppTab,
+    viewModel: MainViewModel,
+    isExpanded: Boolean,
+    uiContext: Context,
+    opaqueCoverInteraction: MutableInteractionSource,
+    onOpenTrace: () -> Unit,
+    onOpenAppPicker: () -> Unit,
+    onCanvasActionDown: () -> Unit,
+    onClearFocusAndHideKeyboard: () -> Unit,
+    onTriggerSave: (ExportFormatSpec, String) -> Unit,
+    onCopySelectedAppTxt: () -> Unit,
+    onExportSelectedAppTxt: () -> Unit,
+    onExportAllAppsTxt: () -> Unit,
+    onShareBugsTxt: () -> Unit,
+    onJumpToBug: (BugFindingUi) -> Unit,
+    onAiDeepFix: (BugFindingUi) -> Unit,
+    onAskAiSlice: (SliceDetailUi) -> Unit,
+    onApplyFlamePivot: () -> Unit,
+    onRequestLocalNetworkPermission: () -> Unit,
+) {
+    when (activeTab) {
+        AppTab.TIMELINE -> {
+            val state by viewModel.state.collectAsStateWithLifecycle()
+            TimelineScreen(
+                state = state,
+                loadProgressFlow = viewModel.loadProgress,
+                isExpanded = isExpanded,
+                onOpenTrace = onOpenTrace,
+                onDismissError = viewModel::clearLoadError,
+                onToggleSidebar = viewModel::toggleTrackSidebar,
+                onToggleGutter = viewModel::toggleTrackGutter,
+                onToggleHideEmptyTracks = viewModel::toggleHideEmptyTracks,
+                onZoomIn = viewModel::zoomIn,
+                onZoomOut = viewModel::zoomOut,
+                onResetZoom = viewModel::resetZoomFitAll,
+                onPrevBug = viewModel::jumpPrevBug,
+                onNextBug = viewModel::jumpNextBug,
+                onToggleJankOnly = viewModel::toggleJankOnly,
+                onTogglePinMain = viewModel::togglePinMainThreads,
+                onCycleClock = viewModel::cycleTimeDisplayMode,
+                onJumpWorstJank = viewModel::jumpToWorstJank,
+                onDismissDetails = viewModel::dismissDetailsDrawer,
+                onSelectProcess = viewModel::selectTargetProcess,
+                onOpenAppPicker = onOpenAppPicker,
+                onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
+                onAskAiSlice = onAskAiSlice,
+                onCopySlice = viewModel::copySliceContext,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        AppTab.FLAMEGRAPH -> {
+            val state by viewModel.state.collectAsStateWithLifecycle()
+            FlamegraphInfoScreen(
+                state = state,
+                onSelectSource = viewModel::setFlameSource,
+                onPivotQueryChange = viewModel::setFlamePivotQuery,
+                onApplyPivot = onApplyFlamePivot,
+                onFilterFocusChanged = viewModel::setSearchFocused,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        AppTab.BUG_FINDER -> Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+                .clickable(
+                    interactionSource = opaqueCoverInteraction,
+                    indication = null,
+                    onClick = onCanvasActionDown,
+                ),
+        ) {
+            BugFinderTabHost(
+                viewModel = viewModel,
+                onOpenAppPicker = onOpenAppPicker,
+                onCopySelectedAppTxt = onCopySelectedAppTxt,
+                onExportSelectedAppTxt = onExportSelectedAppTxt,
+                onExportAllAppsTxt = onExportAllAppsTxt,
+                onShareBugsTxt = onShareBugsTxt,
+                onJumpToBug = onJumpToBug,
+                onAiDeepFix = onAiDeepFix,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        AppTab.SQL_PIVOT -> Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+                .clickable(
+                    interactionSource = opaqueCoverInteraction,
+                    indication = null,
+                    onClick = onCanvasActionDown,
+                ),
+        ) {
+            val state by viewModel.state.collectAsStateWithLifecycle()
+            SqlPivotScreen(
+                state = state,
+                onSqlChanged = viewModel::setSqlText,
+                onRunSql = {
+                    onClearFocusAndHideKeyboard()
+                    viewModel.runSql()
+                },
+                onRunPreset = viewModel::runSqlPreset,
+                onNlToSql = { q ->
+                    onClearFocusAndHideKeyboard()
+                    viewModel.startAiAnalysis(mode = "natural_language_to_sql", customQuestion = q)
+                },
+                onPivotGroupChange = viewModel::setPivotGroupBy,
+                onPivotSortChange = viewModel::setPivotSortBy,
+                onRunPivot = viewModel::runPivot,
+                onCopyCsv = { ds -> viewModel.copyGeneratedPayload(uiContext, ExportFormatSpec.CSV, ds) },
+                onExport = onTriggerSave,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        AppTab.AI_ASSISTANT -> Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+                .clickable(
+                    interactionSource = opaqueCoverInteraction,
+                    indication = null,
+                    onClick = onCanvasActionDown,
+                ),
+        ) {
+            val state by viewModel.state.collectAsStateWithLifecycle()
+            AiAssistantScreen(
+                state = state,
+                onSelectProvider = viewModel::selectAiProvider,
+                onUpdateConfig = viewModel::updateProviderConfig,
+                onDiscoverModels = viewModel::discoverModels,
+                onModelSearchChange = viewModel::setModelSearchFilter,
+                onSelectBudget = viewModel::setTokenBudget,
+                onQuestionChange = viewModel::setAiQuestion,
+                onRunFullAudit = {
+                    onClearFocusAndHideKeyboard()
+                    viewModel.startAiAnalysis(mode = "full_audit")
+                },
+                onRunSecondOpinion = {
+                    onClearFocusAndHideKeyboard()
+                    viewModel.startAiAnalysis(mode = "second_opinion", useSecondOpinion = true)
+                },
+                onCancel = viewModel::cancelAiAnalysis,
+                onCopyResponse = { viewModel.copyRawText("AI fix", viewModel.state.value.aiResponseText) },
+                onExportReport = { spec -> onTriggerSave(spec, "bugs") },
+                onRequestLocalNetworkPermission = onRequestLocalNetworkPermission,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun BugFinderTabHost(
+    viewModel: MainViewModel,
+    onOpenAppPicker: () -> Unit,
+    onCopySelectedAppTxt: () -> Unit,
+    onExportSelectedAppTxt: () -> Unit,
+    onExportAllAppsTxt: () -> Unit,
+    onShareBugsTxt: () -> Unit,
+    onJumpToBug: (BugFindingUi) -> Unit,
+    onAiDeepFix: (BugFindingUi) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    BugFinderScreen(
+        state = state,
+        onRescan = viewModel::runBugScan,
+        onOpenAppPicker = onOpenAppPicker,
+        onCopySelectedAppTxt = onCopySelectedAppTxt,
+        onExportSelectedAppTxt = onExportSelectedAppTxt,
+        onExportAllAppsTxt = onExportAllAppsTxt,
+        onShareBugsTxt = onShareBugsTxt,
+        onSeverityFilter = viewModel::setSeverityFilter,
+        onCategoryFilter = viewModel::setCategoryFilter,
+        onJumpToBug = onJumpToBug,
+        onCopyBug = viewModel::copyBugFinding,
+        onAiDeepFix = onAiDeepFix,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun SearchResultsHost(
+    viewModel: MainViewModel,
+    onSelectHit: (SearchHitUi) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val resultsFlow = remember(viewModel) {
+        viewModel.state.map { it.searchResults }.distinctUntilChanged()
+    }
+    val results by resultsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    if (results.isNotEmpty()) {
+        SearchResultsOverlay(
+            results = results,
+            onSelectHit = onSelectHit,
+            onDismiss = onDismiss,
+            modifier = modifier,
+        )
+    }
+}
+
+@Composable
+private fun CommandPaletteHost(
+    viewModel: MainViewModel,
+    uiContext: Context,
+) {
+    val showFlow = remember(viewModel) {
+        viewModel.state.map { it.showCommandPalette }.distinctUntilChanged()
+    }
+    val show by showFlow.collectAsStateWithLifecycle(initialValue = false)
+    if (show) {
+        CommandPaletteDialog(
+            onDismiss = { viewModel.setShowCommandPalette(false) },
+            onJumpWorstJank = viewModel::jumpToWorstJank,
+            onRunBugScan = {
+                viewModel.runBugScan()
+                viewModel.selectTab(AppTab.BUG_FINDER)
+            },
+            onCycleClock = viewModel::cycleTimeDisplayMode,
+            onPinMainThreads = viewModel::togglePinMainThreads,
+            onOpenSql = { viewModel.selectTab(AppTab.SQL_PIVOT) },
+            onCopyAiPrompt = { viewModel.copyGeneratedPayload(uiContext, ExportFormatSpec.AI_PROMPT) },
+        )
+    }
+}
+
+@Composable
+private fun ProcessPickerHost(
+    viewModel: MainViewModel,
+) {
+    val sliceFlow = remember(viewModel) {
+        viewModel.state.map {
+            ProcessPickerSlice(
+                show = it.showProcessPickerSheet,
+                processes = it.processes,
+                selectedUpid = it.selectedUpid,
+                query = it.processPickerQuery,
+                appsOnly = it.processPickerAppsOnly,
+            )
+        }.distinctUntilChanged()
+    }
+    val slice by sliceFlow.collectAsStateWithLifecycle(
+        initialValue = ProcessPickerSlice(false, emptyList(), null, "", true),
+    )
+    if (slice.show) {
+        AndroidAppPickerSheet(
+            processes = slice.processes,
+            selectedUpid = slice.selectedUpid,
+            query = slice.query,
+            appsOnly = slice.appsOnly,
+            onQueryChange = viewModel::setProcessPickerQuery,
+            onToggleAppsOnly = viewModel::setProcessPickerAppsOnly,
+            onSelectProcess = viewModel::selectTargetProcess,
+            onDismiss = { viewModel.setShowProcessPickerSheet(false) },
+        )
+    }
+}
+
+@Composable
+private fun CopyExportHost(
+    viewModel: MainViewModel,
+    uiContext: Context,
+    onSaveToDevice: (ExportFormatSpec) -> Unit,
+) {
+    val sliceFlow = remember(viewModel) {
+        viewModel.state.map {
+            CopyExportSlice(
+                show = it.showCopyExportSheet,
+                selectedAppLabel = it.selectedProcess?.primaryLabel,
+                hasSelectedApp = it.selectedUpid != null,
+                traceHandle = it.traceHandle,
+                selectedUpid = it.selectedUpid,
+                isExporting = it.isExporting,
+            )
+        }.distinctUntilChanged()
+    }
+    val slice by sliceFlow.collectAsStateWithLifecycle(
+        initialValue = CopyExportSlice(false, null, false, -1L, null, false),
+    )
+    if (slice.show) {
+        CopyExportBottomSheet(
+            selectedAppLabel = slice.selectedAppLabel,
+            hasSelectedApp = slice.hasSelectedApp,
+            traceHandle = slice.traceHandle,
+            selectedUpid = slice.selectedUpid,
+            isExporting = slice.isExporting,
+            onDismiss = { viewModel.setShowCopyExportSheet(false) },
+            onCopy = { spec ->
+                viewModel.copyReport(
+                    context = uiContext,
+                    format = spec.wireName,
+                    targetUpid = if (spec == ExportFormatSpec.ALL_APPS_BUGS_TXT) -1L else slice.selectedUpid,
+                )
+            },
+            onSaveToDevice = onSaveToDevice,
+            onShare = { ctx, spec -> viewModel.shareExport(ctx, spec) },
+        )
+    }
+}
+
+@Composable
 private fun WorkspaceOmnibox(
-    state: MainUiState,
+    searchQuery: String,
+    isSearchFocused: Boolean,
     onOpenTrace: () -> Unit,
     onSearchChange: (String) -> Unit,
     onSearchFocusChanged: (Boolean) -> Unit,
@@ -891,7 +1163,7 @@ private fun WorkspaceOmnibox(
                     shape = FlatOverlayShape,
                     border = BorderStroke(
                         width = 1.dp,
-                        color = if (state.isSearchFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                        color = if (isSearchFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
                     ),
                     tonalElevation = 0.dp,
                     shadowElevation = 0.dp,
@@ -902,20 +1174,20 @@ private fun WorkspaceOmnibox(
                     Row(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(start = 10.dp, end = if (state.searchQuery.isNotEmpty()) 0.dp else 10.dp),
+                            .padding(start = 10.dp, end = if (searchQuery.isNotEmpty()) 0.dp else 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Search,
                             contentDescription = null,
-                            tint = if (state.isSearchFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = if (isSearchFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Box(
                             modifier = Modifier.weight(1f),
                             contentAlignment = Alignment.CenterStart,
                         ) {
-                            if (state.searchQuery.isEmpty()) {
+                            if (searchQuery.isEmpty()) {
                                 Text(
                                     text = stringResource(R.string.search_placeholder),
                                     style = MaterialTheme.typography.bodySmall,
@@ -925,7 +1197,7 @@ private fun WorkspaceOmnibox(
                                 )
                             }
                             BasicTextField(
-                                value = state.searchQuery,
+                                value = searchQuery,
                                 onValueChange = onSearchChange,
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
@@ -940,7 +1212,7 @@ private fun WorkspaceOmnibox(
                                     .testTag("omnibox_search_input"),
                             )
                         }
-                        if (state.searchQuery.isNotEmpty()) {
+                        if (searchQuery.isNotEmpty()) {
                             IconButton(
                                 onClick = onClearSearch,
                                 modifier = Modifier.testTag("omnibox_clear_search_button"),
@@ -1158,4 +1430,3 @@ private fun isImeVisible(view: View): Boolean {
         ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true
     }
 }
-

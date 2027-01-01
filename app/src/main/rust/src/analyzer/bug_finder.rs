@@ -9,8 +9,10 @@ use rusqlite::{params, Connection};
 
 use crate::db::open_readonly_at;
 use crate::models::{
-    decode_jank_type_label, is_effective_frame_jank, is_real_jank_type, AnalysisReport,
-    AppHealthScore, BugFinding, EngineResult, ImprovementItem, RuntimeMemoryBudget, Severity,
+    decode_jank_type_label, format_compact_dur, format_compact_rel_time,
+    format_finding_short_subtitle, is_effective_frame_jank, is_real_jank_type, shared_rayon_pool,
+    AnalysisReport, AppHealthScore, BugFinding, EngineResult, ImprovementItem, RuntimeMemoryBudget,
+    Severity,
 };
 
 #[derive(Clone, Copy)]
@@ -92,15 +94,10 @@ pub fn analyze_trace(
         detect_cpu_thermal_and_overhead,
     ];
 
-    // Bound background bug scanning to at most 2 `ptbf-work-*` threads so user interaction
-    // and Vulkan rendering never suffer CPU starvation during trace analysis.
-    let scan_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .thread_name(|i| format!("ptbf-work-{i}"))
-        .build()
-        .ok();
-    let results: Vec<EngineResult<Vec<BugFinding>>> = match scan_pool {
-        Some(ref pool) => pool.install(|| {
+    // Reuse the single shared bounded 2-thread `ptbf-work-*` pool (nice +10) so
+    // repeated scans never spawn extra OS threads or starve Android's UI thread.
+    let results: Vec<EngineResult<Vec<BugFinding>>> = match shared_rayon_pool() {
+        Some(pool) => pool.install(|| {
             detectors
                 .par_iter()
                 .map(|detector| {
@@ -293,9 +290,17 @@ pub fn analyze_trace(
     // Deduplicate repeated identical findings (keep worst instance and note repeat count).
     findings = dedup_findings(findings);
 
-    // Assign stable sequential IDs after parallel merge & deduplication.
+    // Assign stable sequential IDs and pre-format compact UI display strings after merge & dedup.
     for (i, f) in findings.iter_mut().enumerate() {
         f.id = format!("PTB-{:04}", i + 1);
+        f.formatted_time = format_compact_rel_time(f.ts_ns, trace_min_ts);
+        f.formatted_dur = format_compact_dur(f.dur_ns);
+        f.short_subtitle = format_finding_short_subtitle(
+            &f.thread_name,
+            f.tid,
+            &f.formatted_time,
+            &f.formatted_dur,
+        );
     }
 
     let mut critical_count = 0usize;
@@ -570,6 +575,9 @@ fn detect_anrs_and_main_thread_stalls(
                     } else {
                         "Lower background thread priorities (Process.THREAD_PRIORITY_BACKGROUND) and avoid saturating cores during UI frames.".into()
                     },
+                    formatted_time: String::new(),
+                    formatted_dur: String::new(),
+                    short_subtitle: String::new(),
                 });
             }
         }
@@ -728,6 +736,9 @@ fn detect_anrs_and_main_thread_stalls(
                         } else {
                             "Inspect the enclosing active UI/lock/binder slice at this timestamp; move blocking waits off the main thread onto suspending coroutines.".into()
                         },
+                        formatted_time: String::new(),
+                        formatted_dur: String::new(),
+                        short_subtitle: String::new(),
                     });
                 }
             }
@@ -795,6 +806,9 @@ fn detect_anrs_and_main_thread_stalls(
             } else {
                 "Break heavy UI frame work into smaller chunks, defer non-critical work via PostFrameCallback, and hoist allocations out of hot paths.".into()
             },
+            formatted_time: String::new(),
+            formatted_dur: String::new(),
+            short_subtitle: String::new(),
         });
     }
 
@@ -909,6 +923,9 @@ fn detect_jank_compose_and_gpu(
             ),
             root_cause: format!("Frame missed target vsync deadline due to {jank}."),
             improvement_action: "Optimize Measure/Layout/Draw work, avoid unnecessary GPU readbacks/overdraw, and keep UI+RenderThread total < 8.3 ms (120 Hz) or < 16.6 ms (60 Hz).".into(),
+            formatted_time: String::new(),
+            formatted_dur: String::new(),
+            short_subtitle: String::new(),
         };
 
         let lrank = layer_rank_of(&layer);
@@ -1072,6 +1089,9 @@ fn detect_jank_compose_and_gpu(
             evidence_summary,
             root_cause: cause.into(),
             improvement_action: action.into(),
+            formatted_time: String::new(),
+            formatted_dur: String::new(),
+            short_subtitle: String::new(),
         };
         if is_drawframe {
             // Coalesce consecutive DrawFrame spikes within the same 500 ms burst.
@@ -1158,6 +1178,9 @@ fn detect_binder_ipc_and_floods(
             evidence_summary: format!("Sync transaction {iface} -> server '{sname}' (pid {spid}) blocked UI thread for {ms:.2} ms."),
             root_cause: "Synchronous cross-process Binder IPC executed on main UI thread.".into(),
             improvement_action: "Cache repeated system service queries, move Binder calls onto a background dispatcher, or switch to async oneway callbacks.".into(),
+            formatted_time: String::new(),
+            formatted_dur: String::new(),
+            short_subtitle: String::new(),
         });
     }
 
@@ -1198,6 +1221,9 @@ fn detect_binder_ipc_and_floods(
                 evidence_summary: format!("{cnt} outgoing Binder transactions over {span_s:.2} s ({rate:.1} tx/s)."),
                 root_cause: "Unbatched chatty IPC calls triggering kernel binder overhead and Android 17 anomaly risk.".into(),
                 improvement_action: "Batch IPC requests, memoize immutable IPC metadata, and debounce rapid state broadcasts.".into(),
+                formatted_time: String::new(),
+                formatted_dur: String::new(),
+                short_subtitle: String::new(),
             });
         }
     }
@@ -1293,6 +1319,9 @@ fn detect_io_sqlite_and_locks(
             } else {
                 "Shorten critical sections and avoid holding mutexes across I/O, allocations, or callbacks.".into()
             },
+            formatted_time: String::new(),
+            formatted_dur: String::new(),
+            short_subtitle: String::new(),
         });
     }
 
@@ -1348,6 +1377,9 @@ fn detect_memory_leaks_and_gc(
                 evidence_summary: format!("{metric} climbed from {:.1} MB to {max_mb:.1} MB (+{delta_mb:.1} MB) without reclamation.", min_v / (1024.0 * 1024.0)),
                 root_cause: "Possible retained reference leak, unbounded cache, or large bitmap/buffer allocation without eviction.".into(),
                 improvement_action: "Capture a heap graph, inspect dominator classes, release bitmaps/listeners in Lifecycle onStop/onDestroy, and bound LRU caches.".into(),
+                formatted_time: String::new(),
+                formatted_dur: String::new(),
+                short_subtitle: String::new(),
             });
         }
 
@@ -1370,6 +1402,9 @@ fn detect_memory_leaks_and_gc(
                 ),
                 root_cause: "High resident memory footprint risks lmkd kill or Android 17 memory-limit enforcement.".into(),
                 improvement_action: "Implement ComponentCallbacks2.onTrimMemory flushing, call madvise(MADV_DONTNEED) on mmap caches, and shrink SQLite page cache on backgrounding.".into(),
+                formatted_time: String::new(),
+                formatted_dur: String::new(),
+                short_subtitle: String::new(),
             });
         }
     }
@@ -1416,6 +1451,9 @@ fn detect_memory_leaks_and_gc(
             evidence_summary: format!("GC slice '{name}' ran for {ms:.2} ms."),
             root_cause: "High allocation rate triggering garbage collection cycles during active execution.".into(),
             improvement_action: "Reuse objects/buffers in hot loops, eliminate boxing/temporary String allocations per frame, and verify R8 optimizes dead wrappers.".into(),
+            formatted_time: String::new(),
+            formatted_dur: String::new(),
+            short_subtitle: String::new(),
         });
     }
 
@@ -1458,6 +1496,9 @@ fn detect_memory_leaks_and_gc(
             evidence_summary: format!("{objs} live instances retaining {mb:.2} MB self size."),
             root_cause: "Dominant class occupying significant heap budget.".into(),
             improvement_action: "Inspect shortest GC root path in Flamegraph (heap_dominator mode) and ensure static/singleton caches drop unused references.".into(),
+            formatted_time: String::new(),
+            formatted_dur: String::new(),
+            short_subtitle: String::new(),
         });
     }
 
@@ -1528,6 +1569,9 @@ fn detect_startup_bottlenecks(
             } else {
                 "Defer non-essential ContentProvider/SDK init via App Startup lazy initializers and move heavy setup off main thread.".into()
             },
+            formatted_time: String::new(),
+            formatted_dur: String::new(),
+            short_subtitle: String::new(),
         });
     }
     Ok(out)
@@ -1599,6 +1643,9 @@ fn detect_logcat_crashes_and_spam(
                         evidence_summary: msg.chars().take(240).collect(),
                         root_cause: format!("Embedded logcat matched '{needle}'."),
                         improvement_action: action.into(),
+                        formatted_time: String::new(),
+                        formatted_dur: String::new(),
+                        short_subtitle: String::new(),
                     });
                     break;
                 }
@@ -1623,6 +1670,9 @@ fn detect_logcat_crashes_and_spam(
                 evidence_summary: format!("Tag emitted {cnt} log entries in a single second (threshold: 50 msg/s)."),
                 root_cause: "Excessive logging inside a hot frame/network/sensor loop causing CPU & allocation churn.".into(),
                 improvement_action: "Rate-limit or strip verbose/debug log calls in release builds via R8 `-assumenosideeffects`.".into(),
+                formatted_time: String::new(),
+                formatted_dur: String::new(),
+                short_subtitle: String::new(),
             });
         }
     }
@@ -1701,6 +1751,9 @@ fn detect_cpu_thermal_and_overhead(
             evidence_summary: format!("Thread stayed runnable (waiting for a CPU core) for {ms:.2} ms."),
             root_cause: "All eligible CPU cores saturated or thermal throttling reduced capacity.".into(),
             improvement_action: "Bound thread pool concurrency to Runtime.availableProcessors(), avoid busy loops, and adopt ADPF performance hint sessions.".into(),
+            formatted_time: String::new(),
+            formatted_dur: String::new(),
+            short_subtitle: String::new(),
         });
     }
 
@@ -1736,6 +1789,9 @@ fn detect_cpu_thermal_and_overhead(
                 evidence_summary: format!("Frequency ranged from {min_f:.0} kHz to {max_f:.0} kHz."),
                 root_cause: "Possible DVFS idle scaling or thermal throttling during sustained load.".into(),
                 improvement_action: "Monitor AThermalManager headroom and shed background rendering/analysis work when thermal headroom tightens.".into(),
+                formatted_time: String::new(),
+                formatted_dur: String::new(),
+                short_subtitle: String::new(),
             });
         }
     }
@@ -1775,6 +1831,9 @@ fn detect_cpu_thermal_and_overhead(
             evidence_summary: format!("Process spawned {tcnt} unique threads during the trace."),
             root_cause: "Unbounded executor/thread creation increasing scheduler overhead and stack memory.".into(),
             improvement_action: "Share structured Kotlin Coroutine dispatchers or bounded rayon/tokio pools instead of spawning raw threads.".into(),
+            formatted_time: String::new(),
+            formatted_dur: String::new(),
+            short_subtitle: String::new(),
         });
     }
 

@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
-use std::sync::Once;
+use std::sync::OnceLock;
 
 use ahash::AHashMap;
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ pub const THREAD_NAME_PRIO_SCHED_SWITCH: u8 = 3;
 pub const THREAD_NAME_PRIO_PROC_TREE: u8 = 4;
 pub const THREAD_NAME_PRIO_TRACK_DESC: u8 = 5;
 
-static RAYON_INIT: Once = Once::new();
+static RAYON_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
 
 /// Releases freed heap arenas back to the OS without risking crashes across Android 9–17
 /// (Scudo/jemalloc `M_PURGE` resolved dynamically via `dlsym` on Android Bionic;
@@ -189,22 +189,94 @@ pub fn decode_jank_type_label(mask: i32) -> String {
     }
 }
 
-/// Initializes a single bounded global Rayon thread pool using POSIX `sysconf(_SC_NPROCESSORS_ONLN)`
-/// (clamped to `[2, 4]`) so Android 17 never hits `/sys/fs/cgroup` SELinux denials via `available_parallelism()`.
+/// Lowers the calling thread's scheduling priority (nice +10) on Android/Linux so
+/// background parsing, scanning, and AI workers never starve Android's UI/main thread.
+pub fn set_background_thread_priority() {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    // SAFETY: On Android/Linux NPTL, `PRIO_PROCESS` with `who = 0` sets nice value for the calling thread.
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
+
+/// Returns the single shared bounded 2-thread Rayon pool (`ptbf-work-*`, nice +10).
+/// Never calls `available_parallelism()` so Android 17 never hits `/sys/fs/cgroup` SELinux denials.
+pub fn shared_rayon_pool() -> Option<&'static rayon::ThreadPool> {
+    RAYON_POOL
+        .get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .thread_name(|i| format!("ptbf-work-{i}"))
+                .start_handler(|_| set_background_thread_priority())
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+/// Ensures the shared bounded 2-thread Rayon pool is initialized.
 pub fn init_rayon_pool() {
-    RAYON_INIT.call_once(|| {
-        // SAFETY: `sysconf` with `_SC_NPROCESSORS_ONLN` is thread-safe and pure POSIX.
-        let raw_cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
-        let num_threads = if raw_cpus > 0 {
-            (raw_cpus as usize).clamp(2, 4)
-        } else {
-            2
-        };
-        let _ = rayon::ThreadPoolBuilder::new()
-            .num_threads(num_threads)
-            .thread_name(|i| format!("ptbf-work-{i}"))
-            .build_global();
-    });
+    let _ = shared_rayon_pool();
+}
+
+/// Formats large integer counts compactly (e.g., `3142000` -> `"3.1M"`, `12400` -> `"12.4K"`).
+pub fn format_compact_count(n: i64) -> String {
+    let abs = n.unsigned_abs();
+    if abs >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if abs >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Formats a trace-relative timestamp compactly (e.g., `"+223.38s"`).
+pub fn format_compact_rel_time(ts_ns: i64, base_ts_ns: i64) -> String {
+    if ts_ns <= 0 {
+        return String::from("+0.00s");
+    }
+    let delta_s = ts_ns.saturating_sub(base_ts_ns).max(0) as f64 / 1_000_000_000.0;
+    format!("+{delta_s:.2}s")
+}
+
+/// Formats a duration in nanoseconds compactly (e.g., `"87.7 ms"`, `"1.42 s"`, `"420 us"`).
+pub fn format_compact_dur(dur_ns: i64) -> String {
+    if dur_ns <= 0 {
+        return String::from("0 ms");
+    }
+    if dur_ns >= 1_000_000_000 {
+        format!("{:.2} s", dur_ns as f64 / 1_000_000_000.0)
+    } else if dur_ns >= 1_000_000 {
+        format!("{:.1} ms", dur_ns as f64 / 1_000_000.0)
+    } else if dur_ns >= 1_000 {
+        format!("{:.0} us", dur_ns as f64 / 1_000.0)
+    } else {
+        format!("{dur_ns} ns")
+    }
+}
+
+/// Builds a concise UI subtitle for a finding (e.g., `"main (TID 26303) • +223.38s • 87.7 ms"`).
+pub fn format_finding_short_subtitle(
+    thread_name: &str,
+    tid: i32,
+    formatted_time: &str,
+    formatted_dur: &str,
+) -> String {
+    let tlabel = if !thread_name.is_empty() && tid > 0 {
+        format!("{thread_name} (TID {tid})")
+    } else if !thread_name.is_empty() {
+        thread_name.to_string()
+    } else if tid > 0 {
+        format!("TID {tid}")
+    } else {
+        String::from("global")
+    };
+    if formatted_dur == "0 ms" {
+        format!("{tlabel} • {formatted_time}")
+    } else {
+        format!("{tlabel} • {formatted_time} • {formatted_dur}")
+    }
 }
 
 /// Returns true if `s` looks like a canonical Android package name (`com.foo.bar`).
@@ -646,6 +718,8 @@ pub struct ProcessOverviewItem {
     pub name: String,
     #[serde(rename = "slice_count")]
     pub slice_count_snake: i64,
+    #[serde(rename = "formattedStats", default)]
+    pub formatted_stats: String,
 }
 
 /// Returns true for Linux kernel thread names that must never be attributed to user Android apps.
@@ -945,6 +1019,12 @@ pub struct BugFinding {
     pub evidence_summary: String,
     pub root_cause: String,
     pub improvement_action: String,
+    #[serde(rename = "formattedTime", default)]
+    pub formatted_time: String,
+    #[serde(rename = "formattedDur", default)]
+    pub formatted_dur: String,
+    #[serde(rename = "shortSubtitle", default)]
+    pub short_subtitle: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

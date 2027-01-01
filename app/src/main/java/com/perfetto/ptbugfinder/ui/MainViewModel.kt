@@ -17,6 +17,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.perfetto.ptbugfinder.PTBugFinderApp
 import com.perfetto.ptbugfinder.compat.LocalNetworkPermissionHelper
 import com.perfetto.ptbugfinder.nativebridge.AiStreamCallback
 import com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge
@@ -115,6 +116,8 @@ data class ProcessItem(
     val maxTsNs: Long = 0L,
     val appMinNs: Long = 0L,
     val appMaxNs: Long = 0L,
+    val formattedStats: String = "",
+    val compactStats: String = "",
 ) {
     /** Full Android package name first, falling back to displayLabel, processName, or PID. */
     val primaryLabel: String
@@ -179,6 +182,11 @@ data class BugFindingUi(
     val evidenceSummary: String,
     val rootCause: String,
     val improvementAction: String,
+    val formattedTime: String = "",
+    val formattedDur: String = "",
+    val shortSubtitle: String = "",
+    val badgeLabel: String = "",
+    val expandedContextLabel: String = "",
 )
 
 @Immutable
@@ -190,6 +198,7 @@ data class ImprovementUi(
     val findingCount: Int,
     val totalImpactMs: Double,
     val action: String,
+    val formattedHeader: String = "",
 )
 
 @Immutable
@@ -238,6 +247,7 @@ data class SliceDetailUi(
     val tid: Int,
     val processName: String,
     val args: List<Pair<String, String>>,
+    val formattedMetrics: String = "",
 )
 
 @Immutable
@@ -302,6 +312,7 @@ data class MainUiState(
     val timeDisplayMode: TimeDisplayMode = TimeDisplayMode.TRACE,
     val trackSidebarVisible: Boolean = true,
     val trackGutterVisible: Boolean = true,
+    val hideEmptyTracks: Boolean = true,
     val jankOnlyFilter: Boolean = false,
     val pinMainThreads: Boolean = false,
     val selectedSlice: SliceDetailUi? = null,
@@ -434,13 +445,15 @@ private data class ViewportRequestSpec(
 )
 
 class MainViewModel(
-    private val cacheDir: File,
+    private val cacheDirProvider: () -> File,
     private val contentResolver: ContentResolver,
     private val appPackageName: String,
     private val keyStore: SecureKeyStore,
     private val shouldRequestLocalNet: (String) -> Boolean,
     initialDisplayDensity: Float = 2.75f,
 ) : ViewModel() {
+
+    private val cacheDirLazy: File by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { cacheDirProvider() }
 
     private val _state = MutableStateFlow(MainUiState())
     val state: StateFlow<MainUiState> = _state.asStateFlow()
@@ -483,23 +496,31 @@ class MainViewModel(
     private var pendingExportBackup: PendingExportRequest? = null
 
     init {
-        val pageBytes = if (NativeRendererBridge.isLoaded) {
-            NativeRendererBridge.nativeQueryRuntimePageSize()
-        } else {
-            0L
-        }
-        val savedProvider = keyStore.loadSetting("provider_id", "gemini")
-        val preset = BUILTIN_AI_PROVIDERS.firstOrNull { it.id == savedProvider } ?: BUILTIN_AI_PROVIDERS.first()
-        _state.update {
-            it.copy(
-                runtimePageBytes = pageBytes,
-                selectedProviderId = preset.id,
-                providerBaseUrl = keyStore.loadSetting("base_url_${preset.id}", preset.defaultBaseUrl),
-                providerModelId = keyStore.loadSetting("model_${preset.id}", preset.defaultModel),
-                providerApiKey = keyStore.loadSecret("api_key_${preset.id}"),
-            )
-        }
         startViewportPump()
+        // Defer KeyStore, SharedPreferences, and native page-size queries off Dispatchers.Main
+        // to eliminate cold-start main-thread D-state I/O (PTB-0155).
+        viewModelScope.launch(PTBugFinderApp.boundedIoDispatcher) {
+            val pageBytes = if (NativeRendererBridge.isLoaded) {
+                NativeRendererBridge.nativeQueryRuntimePageSize()
+            } else {
+                0L
+            }
+            val savedProvider = keyStore.loadSetting("provider_id", "gemini")
+            val preset = BUILTIN_AI_PROVIDERS.firstOrNull { it.id == savedProvider } ?: BUILTIN_AI_PROVIDERS.first()
+            val baseUrl = keyStore.loadSetting("base_url_${preset.id}", preset.defaultBaseUrl)
+            val modelId = keyStore.loadSetting("model_${preset.id}", preset.defaultModel)
+            val apiKey = keyStore.loadSecret("api_key_${preset.id}")
+            _state.update {
+                it.copy(
+                    runtimePageBytes = pageBytes,
+                    selectedProviderId = preset.id,
+                    providerBaseUrl = baseUrl,
+                    providerModelId = modelId,
+                    providerApiKey = apiKey,
+                    needsLocalNetworkPermission = shouldRequestLocalNet(baseUrl),
+                )
+            }
+        }
     }
 
     override fun onCleared() {
@@ -571,6 +592,17 @@ class MainViewModel(
         if (NativeRendererBridge.isLoaded) {
             NativeRendererBridge.nativeSetTrackGutterVisible(next)
         }
+    }
+    fun toggleHideEmptyTracks() {
+        val next = !_state.value.hideEmptyTracks
+        _state.update { it.copy(hideEmptyTracks = next) }
+        if (_state.value.traceHandle > 0L) {
+            refreshViewportBuffer(
+                includeFlamegraph = _state.value.activeTab == AppTab.FLAMEGRAPH,
+                forceReload = true,
+            )
+        }
+        postStatus(if (next) "Showing active tracks only" else "Showing all tracks")
     }
     fun toggleJankOnly() = _state.update { it.copy(jankOnlyFilter = !it.jankOnlyFilter) }
     fun togglePinMainThreads() {
@@ -733,7 +765,8 @@ class MainViewModel(
         }
 
         viewModelScope.launch {
-            val openResult = withContext(Dispatchers.IO) {
+            val openResult = withContext(PTBugFinderApp.boundedIoDispatcher) {
+                PTBugFinderApp.rustInitReady.await()
                 openTraceFromUriOnIo(uri)
             }
             val handle = openResult.first
@@ -751,7 +784,7 @@ class MainViewModel(
 
             val prev = _state.value.traceHandle
             if (prev > 0L && prev != handle) {
-                withContext(Dispatchers.IO) {
+                withContext(PTBugFinderApp.boundedIoDispatcher) {
                     NativeRustBridge.nativeCloseTrace(prev)
                 }
             }
@@ -824,7 +857,7 @@ class MainViewModel(
         }
 
         // Virtual provider fallback strictly when openFileDescriptor returned null.
-        val importsDir = File(cacheDir, "imports").apply { mkdirs() }
+        val importsDir = File(cacheDirLazy, "imports").apply { mkdirs() }
         val safeName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80).ifEmpty { "trace.bin" }
         val tempFile = File(importsDir, "import_${System.currentTimeMillis()}_$safeName")
         return try {
@@ -865,7 +898,7 @@ class MainViewModel(
 
     private fun pollTraceLoad(handle: Long) {
         loadPollJob?.cancel()
-        loadPollJob = viewModelScope.launch(Dispatchers.Default) {
+        loadPollJob = viewModelScope.launch(PTBugFinderApp.boundedComputeDispatcher) {
             var badJsonCount = 0
             while (true) {
                 val raw = NativeRustBridge.nativeGetLoadProgress(handle)
@@ -1044,6 +1077,23 @@ class MainViewModel(
                     val maxTs = p.optLong("max_ts", p.optLong("maxTs", 0L))
                     val appMinNs = p.optLong("appMinNs", p.optLong("app_min_ns", minTs))
                     val appMaxNs = p.optLong("appMaxNs", p.optLong("app_max_ns", maxTs))
+                    val rustStats = p.optString("formattedStats", "").trim()
+                    val formattedStats = if (rustStats.isNotEmpty()) {
+                        rustStats
+                    } else {
+                        buildString {
+                            append("PID ").append(p.optInt("pid"))
+                            if (p.optInt("uid", 0) > 0) append(" · UID ").append(p.optInt("uid", 0))
+                            if (isApp) append(" · APP")
+                            if (isDebug) append(" · DEBUGGABLE")
+                            append(" · ").append(sliceCount).append(" slices · ").append(frameCount).append(" frames · ").append(threadCount).append(" threads")
+                            if (bugCount > 0) append(" · ").append(bugCount).append(" bugs")
+                        }
+                    }
+                    val compactStats = buildString {
+                        append("PID ").append(p.optInt("pid")).append(" · ").append(sliceCount).append("s · ").append(frameCount).append('f')
+                        if (isDebug) append(" · DBG")
+                    }
                     add(
                         ProcessItem(
                             upid = p.optLong("upid"),
@@ -1062,6 +1112,8 @@ class MainViewModel(
                             maxTsNs = maxTs,
                             appMinNs = appMinNs,
                             appMaxNs = appMaxNs,
+                            formattedStats = formattedStats,
+                            compactStats = compactStats,
                         )
                     )
                 }
@@ -1127,7 +1179,7 @@ class MainViewModel(
         val st = _state.value
         if (st.traceHandle <= 0L || !NativeRustBridge.isLoaded) return
         bugScanJob?.cancel()
-        bugScanJob = viewModelScope.launch(Dispatchers.Default) {
+        bugScanJob = viewModelScope.launch(PTBugFinderApp.boundedComputeDispatcher) {
             _state.update { it.copy(isScanningBugs = true) }
             val raw = NativeRustBridge.nativeRunBugScan(
                 st.traceHandle,
@@ -1142,7 +1194,7 @@ class MainViewModel(
 
     private fun startViewportPump() {
         viewportPumpJob?.cancel()
-        viewportPumpJob = viewModelScope.launch(Dispatchers.Default) {
+        viewportPumpJob = viewModelScope.launch(PTBugFinderApp.boundedComputeDispatcher) {
             for (spec in viewportSignalChannel) {
                 processViewportRequest(spec)
             }
@@ -1203,9 +1255,11 @@ class MainViewModel(
             val scrollYBucket = (liveScrollY / 16f).toInt()
             val flameMetric = if (spec.includeFlamegraph) st.flameSource else ""
             val flameQuery = if (spec.includeFlamegraph) st.flamePivotQuery.trim() else ""
+            val hideEmpty = st.hideEmptyTracks
             val newKey = LastViewportKey(
                 handle = handle,
                 includeFlame = spec.includeFlamegraph,
+                hideEmptyTracks = hideEmpty,
                 targetUpid = upid,
                 fetchStartNs = t0,
                 fetchEndNs = t1,
@@ -1224,6 +1278,7 @@ class MainViewModel(
                 .append(",\"ts_end_ns\":").append(t1)
                 .append(",\"max_slices\":15000")
                 .append(",\"include_flamegraph\":").append(spec.includeFlamegraph)
+                .append(",\"hideEmptyTracks\":").append(hideEmpty)
                 .append(",\"scroll_y\":").append(liveScrollY)
                 .append(",\"viewport_height_px\":").append(viewportHeightPx.coerceAtLeast(240f))
                 .append(",\"track_height_px\":").append(canonicalTrackHeightPx)
@@ -1263,6 +1318,7 @@ class MainViewModel(
     private data class LastViewportKey(
         val handle: Long,
         val includeFlame: Boolean,
+        val hideEmptyTracks: Boolean,
         val targetUpid: Long?,
         val fetchStartNs: Long,
         val fetchEndNs: Long,
@@ -1435,35 +1491,49 @@ class MainViewModel(
         val handle = _state.value.traceHandle
         if (handle <= 0L || !NativeRustBridge.isLoaded) return
         viewModelScope.launch {
-            val raw = withContext(Dispatchers.Default) {
-                NativeRustBridge.nativeGetSliceDetails(handle, sliceId)
-            }
-            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
-            if (obj.has("error")) return@launch
-            val argsList = buildList {
-                val arr = obj.optJSONArray("args")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val a = arr.optJSONObject(i) ?: continue
-                        add(a.optString("key") to a.optString("value"))
+            val detail = withContext(PTBugFinderApp.boundedComputeDispatcher) {
+                val raw = NativeRustBridge.nativeGetSliceDetails(handle, sliceId)
+                val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@withContext null
+                if (obj.has("error")) return@withContext null
+                val argsList = buildList {
+                    val arr = obj.optJSONArray("args")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val a = arr.optJSONObject(i) ?: continue
+                            add(a.optString("key") to a.optString("value"))
+                        }
                     }
                 }
-            }
+                val tsNs = obj.optLong("ts_ns")
+                val durMs = obj.optDouble("dur_ms")
+                val selfDurMs = obj.optDouble("self_dur_ms")
+                val depth = obj.optInt("depth")
+                val formattedMetrics = String.format(
+                    Locale.US,
+                    "dur=%.2f ms · self=%.2f ms · depth=%d · @ %.2f ms",
+                    durMs,
+                    selfDurMs,
+                    depth,
+                    tsNs / 1_000_000.0,
+                )
+                SliceDetailUi(
+                    id = obj.optLong("id"),
+                    name = obj.optString("name"),
+                    category = obj.optString("category"),
+                    tsNs = tsNs,
+                    durMs = durMs,
+                    selfDurMs = selfDurMs,
+                    depth = depth,
+                    threadName = obj.optString("thread_name"),
+                    tid = obj.optInt("tid"),
+                    processName = obj.optString("process_name"),
+                    args = argsList,
+                    formattedMetrics = formattedMetrics,
+                )
+            } ?: return@launch
             _state.update {
                 it.copy(
-                    selectedSlice = SliceDetailUi(
-                        id = obj.optLong("id"),
-                        name = obj.optString("name"),
-                        category = obj.optString("category"),
-                        tsNs = obj.optLong("ts_ns"),
-                        durMs = obj.optDouble("dur_ms"),
-                        selfDurMs = obj.optDouble("self_dur_ms"),
-                        depth = obj.optInt("depth"),
-                        threadName = obj.optString("thread_name"),
-                        tid = obj.optInt("tid"),
-                        processName = obj.optString("process_name"),
-                        args = argsList,
-                    ),
+                    selectedSlice = detail,
                     detailsDrawerVisible = true,
                 )
             }
@@ -1519,7 +1589,7 @@ class MainViewModel(
             return
         }
         viewModelScope.launch {
-            val raw = withContext(Dispatchers.Default) {
+            val raw = withContext(PTBugFinderApp.boundedComputeDispatcher) {
                 NativeRustBridge.nativeSearchTrace(handle, query, 40)
             }
             val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return@launch
@@ -1544,7 +1614,7 @@ class MainViewModel(
         }
         viewModelScope.launch {
             _state.update { it.copy(isRunningSql = true) }
-            val raw = withContext(Dispatchers.Default) {
+            val raw = withContext(PTBugFinderApp.boundedComputeDispatcher) {
                 NativeRustBridge.nativeExecuteSql(handle, query, 500)
             }
             val obj = runCatching { JSONObject(raw) }.getOrNull()
@@ -1594,7 +1664,7 @@ class MainViewModel(
                 .put("track_ids", JSONArray())
                 .apply { st.selectedUpid?.let { put("upid", it) } }
                 .toString()
-            val raw = withContext(Dispatchers.Default) {
+            val raw = withContext(PTBugFinderApp.boundedComputeDispatcher) {
                 NativeRustBridge.nativeRunPivot(st.traceHandle, cfg)
             }
             val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return@launch
@@ -1647,7 +1717,7 @@ class MainViewModel(
                     }
                 }
                 .toString()
-            val raw = withContext(Dispatchers.Default) {
+            val raw = withContext(PTBugFinderApp.boundedComputeDispatcher) {
                 NativeRustBridge.nativeBuildFlamegraph(handle, cfg)
             }
             val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@launch
@@ -1680,19 +1750,21 @@ class MainViewModel(
 
     fun selectAiProvider(providerId: String) {
         val preset = BUILTIN_AI_PROVIDERS.firstOrNull { it.id == providerId } ?: return
-        keyStore.saveSetting("provider_id", preset.id)
-        val url = keyStore.loadSetting("base_url_${preset.id}", preset.defaultBaseUrl)
-        val model = keyStore.loadSetting("model_${preset.id}", preset.defaultModel)
-        val key = keyStore.loadSecret("api_key_${preset.id}")
-        _state.update {
-            it.copy(
-                selectedProviderId = preset.id,
-                providerBaseUrl = url,
-                providerModelId = model,
-                providerApiKey = key,
-                discoveredModels = emptyList(),
-                needsLocalNetworkPermission = shouldRequestLocalNet(url),
-            )
+        viewModelScope.launch(PTBugFinderApp.boundedIoDispatcher) {
+            keyStore.saveSetting("provider_id", preset.id)
+            val url = keyStore.loadSetting("base_url_${preset.id}", preset.defaultBaseUrl)
+            val model = keyStore.loadSetting("model_${preset.id}", preset.defaultModel)
+            val key = keyStore.loadSecret("api_key_${preset.id}")
+            _state.update {
+                it.copy(
+                    selectedProviderId = preset.id,
+                    providerBaseUrl = url,
+                    providerModelId = model,
+                    providerApiKey = key,
+                    discoveredModels = emptyList(),
+                    needsLocalNetworkPermission = shouldRequestLocalNet(url),
+                )
+            }
         }
     }
 
@@ -1702,9 +1774,6 @@ class MainViewModel(
 
     fun updateProviderConfig(baseUrl: String, apiKey: String, modelId: String) {
         val id = _state.value.selectedProviderId
-        keyStore.saveSetting("base_url_$id", baseUrl)
-        keyStore.saveSetting("model_$id", modelId)
-        keyStore.saveSecret("api_key_$id", apiKey)
         _state.update {
             it.copy(
                 providerBaseUrl = baseUrl,
@@ -1712,6 +1781,11 @@ class MainViewModel(
                 providerModelId = modelId,
                 needsLocalNetworkPermission = shouldRequestLocalNet(baseUrl),
             )
+        }
+        viewModelScope.launch(PTBugFinderApp.boundedIoDispatcher) {
+            keyStore.saveSetting("base_url_$id", baseUrl)
+            keyStore.saveSetting("model_$id", modelId)
+            keyStore.saveSecret("api_key_$id", apiKey)
         }
     }
 
@@ -1728,7 +1802,7 @@ class MainViewModel(
         viewModelScope.launch {
             _state.update { it.copy(isFetchingModels = true, aiError = null) }
             val cfg = buildProviderJson(st.selectedProviderId, st.providerBaseUrl, st.providerApiKey, st.providerModelId)
-            val raw = withContext(Dispatchers.IO) { NativeRustBridge.nativeFetchProviderModels(cfg.toString()) }
+            val raw = withContext(PTBugFinderApp.boundedIoDispatcher) { NativeRustBridge.nativeFetchProviderModels(cfg.toString()) }
             val obj = runCatching { JSONObject(raw) }.getOrNull()
             val errCode = obj?.optString("error_code").orEmpty()
             if (errCode == "LOCAL_NETWORK_PERMISSION_REQUIRED") {
@@ -1793,21 +1867,6 @@ class MainViewModel(
                     q?.let { put("user_question", it) }
                 },
             )
-            .apply {
-                if (useSecondOpinion) {
-                    val secPreset = BUILTIN_AI_PROVIDERS.firstOrNull { it.id == st.secondaryProviderId } ?: BUILTIN_AI_PROVIDERS[1]
-                    put(
-                        "secondary_provider",
-                        buildProviderJson(
-                            secPreset.id,
-                            keyStore.loadSetting("base_url_${secPreset.id}", secPreset.defaultBaseUrl),
-                            keyStore.loadSecret("api_key_${secPreset.id}"),
-                            keyStore.loadSetting("model_${secPreset.id}", secPreset.defaultModel),
-                        ),
-                    )
-                }
-            }
-
         _state.update { it.copy(aiStreaming = true, aiResponseText = "", aiError = null) }
         val callback = object : AiStreamCallback {
             override fun onChunk(delta: String) {
@@ -1839,11 +1898,25 @@ class MainViewModel(
                 }
             }
         }
-        val jobId = NativeRustBridge.nativeStartAiAnalysis(st.traceHandle, req.toString(), callback)
-        if (jobId > 0L) {
-            _state.update { it.copy(aiActiveJobId = jobId) }
-        } else {
-            _state.update { it.copy(aiStreaming = false, aiError = "Failed to start AI request ($jobId)") }
+        viewModelScope.launch(PTBugFinderApp.boundedIoDispatcher) {
+            if (useSecondOpinion) {
+                val secPreset = BUILTIN_AI_PROVIDERS.firstOrNull { it.id == st.secondaryProviderId } ?: BUILTIN_AI_PROVIDERS[1]
+                req.put(
+                    "secondary_provider",
+                    buildProviderJson(
+                        secPreset.id,
+                        keyStore.loadSetting("base_url_${secPreset.id}", secPreset.defaultBaseUrl),
+                        keyStore.loadSecret("api_key_${secPreset.id}"),
+                        keyStore.loadSetting("model_${secPreset.id}", secPreset.defaultModel),
+                    ),
+                )
+            }
+            val jobId = NativeRustBridge.nativeStartAiAnalysis(st.traceHandle, req.toString(), callback)
+            if (jobId > 0L) {
+                _state.update { it.copy(aiActiveJobId = jobId) }
+            } else {
+                _state.update { it.copy(aiStreaming = false, aiError = "Failed to start AI request ($jobId)") }
+            }
         }
     }
 
@@ -1931,7 +2004,7 @@ class MainViewModel(
         _state.update { it.copy(isExporting = true) }
         viewModelScope.launch {
             try {
-                val raw = withContext(Dispatchers.IO) {
+                val raw = withContext(PTBugFinderApp.boundedIoDispatcher) {
                     try {
                         NativeRustBridge.nativeGenerateCopyPayload(handle, opts)
                     } catch (t: Throwable) {
@@ -2037,12 +2110,11 @@ class MainViewModel(
             forClipboard = false,
             targetUpidOverride = req.targetUpid,
         )
-        exportToUri(contentResolver, cacheDir, uri, opts)
+        exportToUri(contentResolver, uri, opts)
     }
 
     fun exportToUri(
         contentResolver: ContentResolver,
-        cacheDir: File,
         uri: Uri,
         optionsJson: String,
     ) {
@@ -2056,8 +2128,8 @@ class MainViewModel(
         _state.update { it.copy(isExporting = true) }
         viewModelScope.launch {
             val status = try {
-                withContext(Dispatchers.IO) {
-                    val tmpFile = File(cacheDir, "export_${System.nanoTime()}.tmp")
+                withContext(PTBugFinderApp.boundedIoDispatcher) {
+                    val tmpFile = File(cacheDirLazy, "export_${System.nanoTime()}.tmp")
                     try {
                         val resultJson = NativeRustBridge.nativeExportToPath(handle, optionsJson, tmpFile.absolutePath)
                         Log.i(UI_LOG_TAG, "nativeExportToPath -> $resultJson, tmpLen=${tmpFile.length()}")
@@ -2128,8 +2200,8 @@ class MainViewModel(
         _state.update { it.copy(isExporting = true) }
         viewModelScope.launch {
             val file = try {
-                withContext(Dispatchers.IO) {
-                    val dir = File(cacheDir, "exports").apply { mkdirs() }
+                withContext(PTBugFinderApp.boundedIoDispatcher) {
+                    val dir = File(cacheDirLazy, "exports").apply { mkdirs() }
                     val cleanName = suggestedExportFileName(format)
                         .replace(Regex("[^A-Za-z0-9._-]"), "_")
                         .trim('_')
@@ -2243,20 +2315,58 @@ class MainViewModel(
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val f = arr.optJSONObject(i) ?: continue
+                    val severity = f.optString("severity", "Low")
+                    val category = f.optString("category")
+                    val tsNs = f.optLong("ts_ns")
+                    val durNs = f.optLong("dur_ns")
+                    val threadName = f.optString("thread_name")
+                    val tid = f.optInt("tid")
+                    val rootCause = f.optString("root_cause")
+                    val rustFormattedTime = f.optString("formattedTime", "").trim()
+                    val rustFormattedDur = f.optString("formattedDur", "").trim()
+                    val rustShortSubtitle = f.optString("shortSubtitle", "").trim()
+                    val formattedDur = if (rustFormattedDur.isNotEmpty()) {
+                        rustFormattedDur
+                    } else {
+                        String.format(Locale.US, "%.2f ms @ %.1f ms", durNs / 1_000_000.0, tsNs / 1_000_000.0)
+                    }
+                    val formattedTime = if (rustFormattedTime.isNotEmpty()) {
+                        rustFormattedTime
+                    } else {
+                        String.format(Locale.US, "%.3f ms", tsNs / 1_000_000.0)
+                    }
+                    val shortSubtitle = if (rustShortSubtitle.isNotEmpty()) {
+                        rustShortSubtitle
+                    } else {
+                        "Thread: $threadName (tid=$tid) — $rootCause"
+                    }
+                    val expandedContext = String.format(
+                        Locale.US,
+                        "%s (tid=%d) · start=%s · dur=%.3f ms",
+                        threadName,
+                        tid,
+                        formattedTime,
+                        durNs / 1_000_000.0,
+                    )
                     add(
                         BugFindingUi(
                             id = f.optString("id"),
-                            severity = f.optString("severity", "Low"),
-                            category = f.optString("category"),
+                            severity = severity,
+                            category = category,
                             title = f.optString("title"),
-                            tsNs = f.optLong("ts_ns"),
-                            durNs = f.optLong("dur_ns"),
-                            threadName = f.optString("thread_name"),
-                            tid = f.optInt("tid"),
+                            tsNs = tsNs,
+                            durNs = durNs,
+                            threadName = threadName,
+                            tid = tid,
                             sliceId = if (f.isNull("slice_id")) null else f.optLong("slice_id"),
                             evidenceSummary = f.optString("evidence_summary"),
-                            rootCause = f.optString("root_cause"),
+                            rootCause = rootCause,
                             improvementAction = f.optString("improvement_action"),
+                            formattedTime = formattedTime,
+                            formattedDur = formattedDur,
+                            shortSubtitle = shortSubtitle,
+                            badgeLabel = "${severity.uppercase(Locale.US)} · $category",
+                            expandedContextLabel = expandedContext,
                         )
                     )
                 }
@@ -2267,15 +2377,27 @@ class MainViewModel(
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val im = arr.optJSONObject(i) ?: continue
+                    val rank = im.optInt("rank")
+                    val title = im.optString("title")
+                    val findingCount = im.optInt("finding_count")
+                    val totalImpactMs = im.optDouble("total_impact_ms")
                     add(
                         ImprovementUi(
-                            rank = im.optInt("rank"),
+                            rank = rank,
                             category = im.optString("category"),
                             priority = im.optString("priority"),
-                            title = im.optString("title"),
-                            findingCount = im.optInt("finding_count"),
-                            totalImpactMs = im.optDouble("total_impact_ms"),
+                            title = title,
+                            findingCount = findingCount,
+                            totalImpactMs = totalImpactMs,
                             action = im.optString("action"),
+                            formattedHeader = String.format(
+                                Locale.US,
+                                "#%d %s (%d× · %.1f ms)",
+                                rank,
+                                title,
+                                findingCount,
+                                totalImpactMs,
+                            ),
                         )
                     )
                 }
@@ -2322,7 +2444,7 @@ class MainViewModel(
                         "Unknown ViewModel class: ${modelClass.name}"
                     }
                     return MainViewModel(
-                        cacheDir = appCtx.cacheDir,
+                        cacheDirProvider = { appCtx.cacheDir },
                         contentResolver = appCtx.contentResolver,
                         appPackageName = appCtx.packageName,
                         keyStore = SecureKeyStore(appCtx),

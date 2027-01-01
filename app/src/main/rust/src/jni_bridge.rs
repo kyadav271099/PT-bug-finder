@@ -332,6 +332,7 @@ fn spawn_load_job(display_name: String, source: LoadSource) -> Result<i64, Strin
     let spawn_res = std::thread::Builder::new()
         .name(String::from("ptbf-parse"))
         .spawn(move || {
+            crate::models::set_background_thread_priority();
             let mut db = match TraceDatabase::create_or_reset(&trace_dir, budget) {
                 Ok(d) => d,
                 Err(e) => {
@@ -403,6 +404,7 @@ fn spawn_load_job(display_name: String, source: LoadSource) -> Result<i64, Strin
                     let scan_spawn = std::thread::Builder::new()
                         .name(String::from("ptbf-scan"))
                         .spawn(move || {
+                            crate::models::set_background_thread_priority();
                             if scan_handle.progress.is_cancelled() {
                                 scan_handle
                                     .bug_scan_state
@@ -592,10 +594,16 @@ struct ViewportRequest {
     viewport_height_px: f32,
     #[serde(default, alias = "trackHeightPx")]
     track_height_px: f32,
+    #[serde(default = "default_true", alias = "hideEmptyTracks")]
+    hide_empty_tracks: bool,
 }
 
 fn default_max_slices() -> usize {
     15_000
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[no_mangle]
@@ -1289,6 +1297,7 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
             scroll_y: req.scroll_y,
             viewport_height_px: req.viewport_height_px,
             track_height_px: req.track_height_px,
+            hide_empty_tracks: req.hide_empty_tracks,
         };
         match export_viewport_culled(
             &conn,
@@ -1607,18 +1616,9 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
                 }
             }
         };
-        match std::thread::Builder::new()
-            .name(String::from("ptbf-export"))
-            .spawn(run_copy)
-        {
-            Ok(jh) => jh.join().unwrap_or_else(|_| {
-                log::error!("Export/Copy error: fn=nativeGenerateCopyPayload handle={handle_id} err=worker_panic");
-                copy_error_json("Panic in ptbf-export worker")
-            }),
-            Err(e) => {
-                log::error!("Export/Copy error: fn=nativeGenerateCopyPayload spawn err={e}");
-                copy_error_json(format!("Failed to spawn ptbf-export thread: {e}"))
-            }
+        match crate::models::shared_rayon_pool() {
+            Some(pool) => pool.install(run_copy),
+            None => run_copy(),
         }
     }))
     .unwrap_or_else(|_| {
@@ -1687,18 +1687,9 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
                 }
             }
         };
-        match std::thread::Builder::new()
-            .name(String::from("ptbf-export"))
-            .spawn(run_export)
-        {
-            Ok(jh) => jh.join().unwrap_or_else(|_| {
-                log::error!("Export/Copy error: fn=nativeExportToPath handle={handle_id} err=worker_panic");
-                export_error_json("unknown", "Panic in ptbf-export worker")
-            }),
-            Err(e) => {
-                log::error!("Export/Copy error: fn=nativeExportToPath spawn err={e}");
-                export_error_json("unknown", format!("Failed to spawn ptbf-export thread: {e}"))
-            }
+        match crate::models::shared_rayon_pool() {
+            Some(pool) => pool.install(run_export),
+            None => run_export(),
         }
     }))
     .unwrap_or_else(|_| {

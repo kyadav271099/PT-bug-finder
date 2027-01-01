@@ -103,11 +103,17 @@ void VkRenderer::verify_and_log_render_thread_name(const char* phase) noexcept {
 }
 
 void VkRenderer::on_render_mode_switched(std::int32_t mode) noexcept {
+    reset_backpressure_state();
     __android_log_print(
         ANDROID_LOG_INFO, kTag,
         "Seamless render mode switch -> %s (0 swapchain/pipeline/SSBO teardown)",
         mode == 1 ? "FLAMEGRAPH" : "TIMELINE"
     );
+}
+
+void VkRenderer::reset_backpressure_state() noexcept {
+    last_present_duration_ns_ = 0;
+    skip_next_present_for_backpressure_ = false;
 }
 
 bool VkRenderer::rebuild_pipelines() {
@@ -792,9 +798,35 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         return FrameRenderStatus::Skipped;
     }
 
+    // Backpressure guard: if the previous vkQueuePresentKHR took > 8 ms, skip this vsync
+    // cleanly so SurfaceFlinger drains its BLAST queue instead of causing BufferStuffing.
+    if (skip_next_present_for_backpressure_) {
+        skip_next_present_for_backpressure_ = false;
+        last_present_duration_ns_ = 0;
+        return FrameRenderStatus::Skipped;
+    }
+
     auto& vk = ctx_.loader();
     VkDevice dev = ctx_.device();
     auto& fr = frames_[frame_index_];
+
+    // Strict single-in-flight backpressure guard: wait on the most recently submitted frame
+    // fence (16 ms timeout) BEFORE calling vkAcquireNextImageKHR so at most 1 GPU frame is
+    // in flight on top of SurfaceFlinger's BLAST swapchain queue.
+    if (last_submitted_slot_ >= 0 &&
+        static_cast<std::uint32_t>(last_submitted_slot_) < kMaxFramesInFlight) {
+        auto& prev_fr = frames_[static_cast<std::size_t>(last_submitted_slot_)];
+        if (prev_fr.fence_submitted) {
+            const VkResult prev_wait = vk.vkWaitForFences(dev, 1, &prev_fr.in_flight, VK_TRUE, kFenceTimeoutNs);
+            if (prev_wait == VK_TIMEOUT || prev_wait == VK_NOT_READY) {
+                return FrameRenderStatus::TimedOut;
+            }
+            if (prev_wait != VK_SUCCESS) {
+                return FrameRenderStatus::Error;
+            }
+            prev_fr.fence_submitted = false;
+        }
+    }
 
     // Non-blocking 16 ms per-frame fence wait before touching command buffer or SSBOs.
     if (fr.fence_submitted) {
@@ -1000,6 +1032,7 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         return FrameRenderStatus::Error;
     }
     fr.fence_submitted = true;
+    last_submitted_slot_ = static_cast<int>(frame_index_);
 
     VkSwapchainKHR sc_handle = ctx_.swapchain();
     VkPresentInfoKHR pi{};
@@ -1013,7 +1046,13 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         render_thread_name_verified_ = true;
         verify_and_log_render_thread_name("vkQueuePresentKHR");
     }
+    const auto present_t0 = std::chrono::steady_clock::now();
     const VkResult pr = vk.vkQueuePresentKHR(ctx_.graphics_queue(), &pi);
+    const auto present_t1 = std::chrono::steady_clock::now();
+    last_present_duration_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(present_t1 - present_t0).count();
+    if (last_present_duration_ns_ > kPresentBackpressureThresholdNs) {
+        skip_next_present_for_backpressure_ = true;
+    }
     if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
         ctx_.mark_swapchain_suboptimal(true);
         out_need_recreate_swapchain = true;
@@ -1170,6 +1209,8 @@ void VkRenderer::shutdown() noexcept {
     if (cmd_pool_ != VK_NULL_HANDLE) { vk.vkDestroyCommandPool(dev, cmd_pool_, nullptr); cmd_pool_ = VK_NULL_HANDLE; }
     initialized_ = false;
     render_thread_name_verified_ = false;
+    last_submitted_slot_ = -1;
+    reset_backpressure_state();
 }
 
 } // namespace ptbf::vk

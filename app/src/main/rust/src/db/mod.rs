@@ -64,7 +64,7 @@ impl TraceDatabase {
              PRAGMA synchronous = OFF;
              PRAGMA locking_mode = EXCLUSIVE;
              PRAGMA temp_store = FILE;
-             PRAGMA cache_size = -2048;
+             PRAGMA cache_size = -1024;
              PRAGMA mmap_size = 0;
              PRAGMA foreign_keys = OFF;
              PRAGMA busy_timeout = 5000;"
@@ -402,15 +402,16 @@ fn init_schema(conn: &Connection) -> EngineResult<()> {
 
 fn create_secondary_indexes(conn: &Connection) -> EngineResult<()> {
     // Force SQLite's index sorter to spill to disk inside `<cacheDir>/sqlite_tmp` with a
-    // tiny 2 MiB cache so building indexes on multi-million-row traces stays well under 140 MB RSS.
+    // strictly bounded 1 MiB cache to prevent Scudo size-class-64 page exhaustion on large traces.
     conn.execute_batch(
         "PRAGMA temp_store = FILE;
-         PRAGMA cache_size = -2048;
+         PRAGMA cache_size = -1024;
          PRAGMA mmap_size = 0;",
     )?;
 
-    // Build essential indexes ONE BY ONE, deliberately omitting `idx_slice_parent`
+    // Build essential indexes sequentially, deliberately omitting `idx_slice_parent`
     // (children use `idx_slice_track_ts` and parent hops use O(1) ROWID lookup).
+    // Shrink SQLite cache and purge allocator pages after each large index.
     let t0 = std::time::Instant::now();
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_slice_track_ts ON slice(track_id, ts, dur);")?;
     let _ = conn.execute_batch("PRAGMA shrink_memory;");
@@ -423,12 +424,27 @@ fn create_secondary_indexes(conn: &Connection) -> EngineResult<()> {
     purge_allocator_pages();
     log::info!("Index idx_sched_cpu_ts built in {} ms", t1.elapsed().as_millis());
 
+    let t2 = std::time::Instant::now();
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_state_utid_ts ON thread_state(utid, ts);")?;
+    let _ = conn.execute_batch("PRAGMA shrink_memory;");
+    purge_allocator_pages();
+    log::info!("Index idx_state_utid_ts built in {} ms", t2.elapsed().as_millis());
+
+    let t3 = std::time::Instant::now();
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_counter_track_ts ON counter(track_id, ts);")?;
+    let _ = conn.execute_batch("PRAGMA shrink_memory;");
+    purge_allocator_pages();
+    log::info!("Index idx_counter_track_ts built in {} ms", t3.elapsed().as_millis());
+
+    let t4 = std::time::Instant::now();
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_frame_upid_ts ON frame_timeline(upid, ts);")?;
+    log::info!("Index idx_frame_upid_ts built in {} ms", t4.elapsed().as_millis());
+
+    let t5 = std::time::Instant::now();
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_args_set_id ON args(arg_set_id, key);")?;
     let _ = conn.execute_batch("PRAGMA shrink_memory;");
     purge_allocator_pages();
+    log::info!("Index idx_args_set_id built in {} ms", t5.elapsed().as_millis());
     Ok(())
 }
 
@@ -655,14 +671,23 @@ pub fn list_processes_rich(
              COALESCE(sc.min_ts, 0) AS s_min,
              COALESCE(sc.max_ts, 0) AS s_max,
              COALESCE(fc.min_ts, 0) AS f_min,
-             COALESCE(fc.max_ts, 0) AS f_max
+             COALESCE(fc.max_ts, 0) AS f_max,
+             COALESCE(fc.jank_cnt, 0) AS jank_cnt
          FROM process p
          LEFT JOIN (
              SELECT upid, COUNT(*) AS cnt, MIN(ts) AS min_ts, MAX(ts + MAX(dur, 0)) AS max_ts
              FROM slice WHERE upid IS NOT NULL AND ts > 0 GROUP BY upid
          ) sc ON sc.upid = p.upid
          LEFT JOIN (
-             SELECT upid, COUNT(*) AS cnt, MIN(ts) AS min_ts, MAX(ts + MAX(dur, 0)) AS max_ts
+             SELECT upid,
+                    COUNT(*) AS cnt,
+                    MIN(ts) AS min_ts,
+                    MAX(ts + MAX(dur, 0)) AS max_ts,
+                    SUM(CASE
+                        WHEN is_expected = 0
+                         AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)
+                         AND ((jank_type & ~2049) != 0 OR present_type = 'DROPPED' OR (present_type = 'LATE' AND dur > 16666667))
+                        THEN 1 ELSE 0 END) AS jank_cnt
              FROM frame_timeline WHERE upid IS NOT NULL AND ts > 0 GROUP BY upid
          ) fc ON fc.upid = p.upid
          LEFT JOIN (SELECT upid, COUNT(*) AS cnt FROM thread GROUP BY upid) tc
@@ -685,6 +710,7 @@ pub fn list_processes_rich(
         let s_max: i64 = r.get(11)?;
         let f_min: i64 = r.get(12)?;
         let f_max: i64 = r.get(13)?;
+        let jank_count: i64 = r.get(14)?;
         let bug_count = bug_counts.get(&upid).copied().unwrap_or(0);
 
         let min_ts = match (s_min > 0, f_min > 0) {
@@ -703,6 +729,31 @@ pub fn list_processes_rich(
             format!("pid_{pid}")
         };
         let display_label = format!("{process_name} (PID {pid})");
+        let formatted_stats = if slice_count > 0 && jank_count > 0 {
+            format!(
+                "{} slices • {} janks",
+                crate::models::format_compact_count(slice_count),
+                crate::models::format_compact_count(jank_count)
+            )
+        } else if slice_count > 0 && frame_count > 0 {
+            format!(
+                "{} slices • {} frames",
+                crate::models::format_compact_count(slice_count),
+                crate::models::format_compact_count(frame_count)
+            )
+        } else if slice_count > 0 {
+            format!("{} slices", crate::models::format_compact_count(slice_count))
+        } else if jank_count > 0 {
+            format!(
+                "{} frames • {} janks",
+                crate::models::format_compact_count(frame_count),
+                crate::models::format_compact_count(jank_count)
+            )
+        } else if frame_count > 0 {
+            format!("{} frames", crate::models::format_compact_count(frame_count))
+        } else {
+            format!("{} threads", crate::models::format_compact_count(thread_count))
+        };
         items.push(ProcessOverviewItem {
             upid,
             pid,
@@ -722,6 +773,7 @@ pub fn list_processes_rich(
             app_min_ns: min_ts,
             app_max_ns: max_ts,
             slice_count_snake: slice_count,
+            formatted_stats,
         });
     }
 

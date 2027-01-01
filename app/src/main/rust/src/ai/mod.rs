@@ -30,10 +30,12 @@ fn runtime() -> EngineResult<&'static Runtime> {
     let opt = TOKIO_RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(2)
             .thread_name_fn(|| {
                 static NEXT_TOKIO_ID: AtomicUsize = AtomicUsize::new(1);
                 format!("ptbf-tokio-{}", NEXT_TOKIO_ID.fetch_add(1, Ordering::Relaxed))
             })
+            .on_thread_start(crate::models::set_background_thread_priority)
             .enable_all()
             .build()
             .ok()

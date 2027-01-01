@@ -1,6 +1,7 @@
 package com.perfetto.ptbugfinder.storage
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -16,10 +17,20 @@ import javax.crypto.spec.GCMParameterSpec
  *
  * Strictly reuses ONE master key alias (`ptbf_master_aes_key`) across all AI providers
  * to avoid Android 17 Keystore `ERROR_TOO_MANY_KEYS` exhaustion.
+ *
+ * `SharedPreferences` and `KeyStore` initialization are deferred lazily and cached in memory
+ * so constructing this class on the main thread performs zero disk or Binder I/O.
  */
 class SecureKeyStore(context: Context) {
 
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext: Context = context.applicationContext
+
+    private val prefs: SharedPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    @Volatile
+    private var cachedMasterKey: SecretKey? = null
 
     fun saveSecret(slot: String, plaintext: String) {
         if (plaintext.isEmpty()) {
@@ -67,7 +78,8 @@ class SecureKeyStore(context: Context) {
 
     @Synchronized
     private fun getOrCreateMasterKey(): SecretKey? {
-        return runCatching {
+        cachedMasterKey?.let { return it }
+        val resolved = runCatching {
             val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
             val existing = ks.getKey(MASTER_KEY_ALIAS, null) as? SecretKey
             if (existing != null) return@runCatching existing
@@ -85,6 +97,8 @@ class SecureKeyStore(context: Context) {
             gen.init(spec)
             gen.generateKey()
         }.getOrNull()
+        cachedMasterKey = resolved
+        return resolved
     }
 
     companion object {

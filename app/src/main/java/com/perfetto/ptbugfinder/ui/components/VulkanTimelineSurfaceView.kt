@@ -15,10 +15,10 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.viewinterop.AndroidView
+import com.perfetto.ptbugfinder.PTBugFinderApp
 import com.perfetto.ptbugfinder.nativebridge.NativeRendererBridge
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -40,8 +40,8 @@ private const val FLING_STABLE_TICKS_TO_STOP = 3
  *
  * Gesture deltas (`onScroll`, `onScale`, `onDoubleTap`, `onFling`) forward straight to lock-free
  * C++20 atomics with zero per-event allocations and throttle viewport refresh signals to at most
- * once every 32 ms. Inertial fling polling runs exclusively on a lightweight `Dispatchers.Default`
- * coroutine (zero main-thread `postDelayed` loops) and cancels cleanly on touch, lock, or detach.
+ * once every 32 ms. Inertial fling polling runs exclusively on the shared bounded compute
+ * dispatcher (zero main-thread `postDelayed` loops) and cancels cleanly on touch, lock, or detach.
  */
 @SuppressLint("ClickableViewAccessibility")
 @Composable
@@ -380,7 +380,7 @@ fun VulkanTimelineSurfaceView(
 }
 
 private class SurfaceViewState {
-    val flingScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val flingScope: CoroutineScope = CoroutineScope(SupervisorJob() + PTBugFinderApp.boundedComputeDispatcher)
     val lastRefreshSignalMs: AtomicLong = AtomicLong(0L)
     var flingJob: Job? = null
     var callback: SurfaceHolder.Callback? = null

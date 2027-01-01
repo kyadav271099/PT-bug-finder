@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -51,18 +52,17 @@ import com.perfetto.ptbugfinder.ui.BugFindingUi
 import com.perfetto.ptbugfinder.ui.MainUiState
 import com.perfetto.ptbugfinder.ui.ProcessItem
 import com.perfetto.ptbugfinder.ui.theme.PtSemanticColors
-import java.util.Locale
 
 private val BUG_CATEGORIES = listOf(
     "ANR", "Jank", "Binder", "IO", "Memory", "Startup", "Crash", "CPU",
 )
 
 private val SEVERITY_OPTIONS = listOf(
-    null to "All",
-    "Critical" to "Critical",
-    "High" to "High",
-    "Medium" to "Medium",
-    "Low" to "Low",
+    Triple<String?, String, String>(null, "All", "sev_filter_all"),
+    Triple("Critical", "Critical", "sev_filter_critical"),
+    Triple("High", "High", "sev_filter_high"),
+    Triple("Medium", "Medium", "sev_filter_medium"),
+    Triple("Low", "Low", "sev_filter_low"),
 )
 
 @Composable
@@ -282,18 +282,22 @@ fun BugFinderScreen(
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
                         )
                         report.improvements.take(5).forEach { imp ->
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = "#${imp.rank} ${imp.title} (${imp.findingCount}× · ${String.format(Locale.US, "%.1f", imp.totalImpactMs)} ms)",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                )
-                                Text(
-                                    text = imp.action,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                            Text(
+                                text = imp.formattedHeader.ifEmpty {
+                                    "#${imp.rank} ${imp.title} (${imp.findingCount}×)"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = imp.action,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
@@ -305,12 +309,14 @@ fun BugFinderScreen(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SEVERITY_OPTIONS.forEach { (key, label) ->
+                SEVERITY_OPTIONS.forEach { (key, label, tag) ->
                     FilterChip(
                         selected = state.severityFilter == key,
                         onClick = { onSeverityFilter(key) },
                         label = { Text(label) },
-                        modifier = Modifier.testTag("sev_filter_${label.lowercase(Locale.US)}"),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag(tag),
                     )
                 }
             }
@@ -325,12 +331,14 @@ fun BugFinderScreen(
                     selected = state.categoryFilter == null,
                     onClick = { onCategoryFilter(null) },
                     label = { Text("All Categories") },
+                    modifier = Modifier.heightIn(min = 48.dp),
                 )
                 BUG_CATEGORIES.forEach { cat ->
                     FilterChip(
                         selected = state.categoryFilter == cat,
                         onClick = { onCategoryFilter(if (state.categoryFilter == cat) null else cat) },
                         label = { Text(cat) },
+                        modifier = Modifier.heightIn(min = 48.dp),
                     )
                 }
             }
@@ -447,6 +455,11 @@ private fun ScanningAppHeaderBanner(
     }
 }
 
+/**
+ * Lean 2-level bug card: a single `Column` with one header `Row` (fixed-size severity badge,
+ * pre-formatted Rust timing string, expand chevron), flat `Text` lines, and one action `Row`.
+ * Zero `String.format` or locale casing runs during composition.
+ */
 @Composable
 private fun BugFindingCard(
     bug: BugFindingUi,
@@ -456,19 +469,16 @@ private fun BugFindingCard(
     onCopy: () -> Unit,
     onAiFix: () -> Unit,
 ) {
-    val badgeColor: Color = remember(bug.severity) {
-        when (bug.severity) {
-            "Critical" -> PtSemanticColors.Critical
-            "High" -> PtSemanticColors.High
-            "Medium" -> PtSemanticColors.Medium
-            else -> PtSemanticColors.Low
-        }
+    val badgeColor: Color = when (bug.severity) {
+        "Critical" -> PtSemanticColors.Critical
+        "High" -> PtSemanticColors.High
+        "Medium" -> PtSemanticColors.Medium
+        else -> PtSemanticColors.Low
     }
-    val badgeLabel = remember(bug.severity, bug.category) {
-        "${bug.severity.uppercase(Locale.US)} · ${bug.category}"
-    }
-    val headerTiming = remember(bug.tsNs, bug.durNs) {
-        String.format(Locale.US, "%.2f ms @ %.1f ms", bug.durNs / 1_000_000.0, bug.tsNs / 1_000_000.0)
+    val badgeText = bug.badgeLabel.ifEmpty { "${bug.severity} · ${bug.category}" }
+    val timingText = bug.formattedDur.ifEmpty { bug.formattedTime }
+    val subtitleText = bug.shortSubtitle.ifEmpty {
+        "Thread: ${bug.threadName} (tid=${bug.tid}) — ${bug.rootCause}"
     }
 
     Card(
@@ -481,42 +491,45 @@ private fun BugFindingCard(
             .testTag("bug_card_${bug.id}"),
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHighest,
                     shape = MaterialTheme.shapes.small,
                     tonalElevation = 0.dp,
                     shadowElevation = 0.dp,
+                    modifier = Modifier.widthIn(min = 72.dp, max = 180.dp),
                 ) {
                     Text(
-                        text = badgeLabel,
+                        text = badgeText,
                         color = badgeColor,
                         style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = headerTiming,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Icon(
-                        imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                        contentDescription = if (expanded) "Collapse bug details" else "Expand bug details",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                Text(
+                    text = timingText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                    contentDescription = if (expanded) "Collapse bug details" else "Expand bug details",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
 
             Text(
@@ -524,13 +537,15 @@ private fun BugFindingCard(
                 style = MaterialTheme.typography.titleSmall,
                 maxLines = if (expanded) 4 else 2,
                 overflow = TextOverflow.Ellipsis,
+                softWrap = true,
             )
             Text(
-                text = "Thread: ${bug.threadName} (tid=${bug.tid}) — ${bug.rootCause}",
+                text = subtitleText,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = if (expanded) 10 else 2,
                 overflow = TextOverflow.Ellipsis,
+                softWrap = true,
             )
 
             if (expanded) {
@@ -539,24 +554,43 @@ private fun BugFindingCard(
                     modifier = Modifier.padding(vertical = 4.dp),
                 )
                 if (bug.evidenceSummary.isNotBlank()) {
-                    DetailSectionLine(
-                        label = "Call Chain / Evidence",
-                        value = bug.evidenceSummary,
-                        monospace = true,
+                    Text(
+                        text = "Call Chain / Evidence",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = bug.evidenceSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        softWrap = true,
                     )
                 }
-                val expandedContext = remember(bug.threadName, bug.tid, bug.tsNs, bug.durNs) {
-                    "${bug.threadName} (tid=${bug.tid}) · start=${String.format(Locale.US, "%.3f", bug.tsNs / 1_000_000.0)} ms · dur=${String.format(Locale.US, "%.3f", bug.durNs / 1_000_000.0)} ms"
-                }
-                DetailSectionLine(
-                    label = "Thread State / Context",
-                    value = expandedContext,
-                    monospace = true,
+                Text(
+                    text = "Thread State / Context",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                DetailSectionLine(
-                    label = "Fix Action",
-                    value = bug.improvementAction,
-                    valueColor = MaterialTheme.colorScheme.primary,
+                Text(
+                    text = bug.expandedContextLabel.ifEmpty {
+                        "${bug.threadName} (tid=${bug.tid}) · ${bug.formattedTime}"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    softWrap = true,
+                )
+                Text(
+                    text = "Fix Action",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = bug.improvementAction,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    softWrap = true,
                 )
             } else {
                 Text(
@@ -565,6 +599,7 @@ private fun BugFindingCard(
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                    softWrap = true,
                 )
             }
 
@@ -582,37 +617,15 @@ private fun BugFindingCard(
                     onClick = onCopy,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Copy")
+                    Text("Copy", maxLines = 1)
                 }
                 OutlinedButton(
                     onClick = onAiFix,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("AI Fix")
+                    Text("AI Fix", maxLines = 1)
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun DetailSectionLine(
-    label: String,
-    value: String,
-    valueColor: Color = MaterialTheme.colorScheme.onSurface,
-    monospace: Boolean = false,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodySmall,
-            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
-            color = valueColor,
-        )
     }
 }

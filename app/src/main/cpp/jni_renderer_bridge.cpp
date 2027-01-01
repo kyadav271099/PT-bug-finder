@@ -134,7 +134,6 @@ public:
         consecutive_acquire_timeouts_ = 0u;
         consecutive_suboptimal_recreates_ = 0u;
         controller_.set_viewport_size(static_cast<float>(width), static_cast<float>(height), density_);
-        controller_.mark_dirty();
         wake_render_thread(true);
     }
 
@@ -168,7 +167,6 @@ public:
         consecutive_suboptimal_recreates_ = 0u;
         // Horizontal [viewStartNs, viewEndNs] stays strictly invariant on surface resize.
         controller_.set_viewport_size(static_cast<float>(width), static_cast<float>(height), density_);
-        controller_.mark_dirty();
         wake_render_thread(true);
     }
 
@@ -240,6 +238,7 @@ public:
             local_renderer = renderer_;
         }
 
+        const std::uint64_t gen_before = controller_.scene_generation();
         bool ok = false;
         if (local_renderer != nullptr) {
             ok = local_renderer->submit_viewport_buffer(data, len, controller_);
@@ -247,8 +246,10 @@ public:
             ok = submit_viewport_fallback(data, len);
         }
 
-        if (ok) {
-            request_render();
+        if (ok && controller_.scene_generation() != gen_before) {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            consecutive_acquire_timeouts_ = 0u;
+            wake_render_thread(true);
         }
         return ok;
     }
@@ -260,10 +261,7 @@ public:
             std::lock_guard<std::mutex> lock(state_mu_);
             pending_mode_switch_.store(mode, std::memory_order_release);
             consecutive_acquire_timeouts_ = 0u;
-            controller_.mark_dirty();
             wake_render_thread(true);
-        } else {
-            request_render();
         }
     }
 
@@ -276,7 +274,7 @@ public:
         } else {
             std::lock_guard<std::mutex> lock(state_mu_);
             consecutive_acquire_timeouts_ = 0u;
-            controller_.mark_dirty();
+            controller_.bump_scene_generation();
             wake_render_thread(true);
         }
     }
@@ -311,8 +309,16 @@ public:
     void request_render() {
         std::lock_guard<std::mutex> lock(state_mu_);
         consecutive_acquire_timeouts_ = 0u;
-        controller_.mark_dirty();
+        controller_.bump_scene_generation();
         wake_render_thread(true);
+    }
+
+    void wake_if_scene_changed(std::uint64_t gen_before) {
+        if (controller_.scene_generation() != gen_before || controller_.has_active_animation()) {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            consecutive_acquire_timeouts_ = 0u;
+            wake_render_thread(true);
+        }
     }
 
     void trim_memory(int level) {
@@ -544,10 +550,11 @@ private:
                 } else if (just_init_device) {
                     ptbf::vk::VkRenderer::verify_and_log_render_thread_name("init");
                 }
+                local_renderer->reset_backpressure_state();
                 float lw = static_cast<float>(w), lh = static_cast<float>(h);
                 vk_ctx_.get_logical_extent(lw, lh);
                 controller_.set_viewport_size(lw, lh, density_);
-                controller_.mark_dirty();
+                controller_.bump_scene_generation();
                 last_frame_ns_ = 0;
                 consecutive_acquire_timeouts_ = 0u;
                 consecutive_suboptimal_recreates_ = 0u;
@@ -575,7 +582,7 @@ private:
                     float lw = static_cast<float>(w), lh = static_cast<float>(h);
                     vk_ctx_.get_logical_extent(lw, lh);
                     controller_.set_viewport_size(lw, lh, density_);
-                    controller_.mark_dirty();
+                    controller_.bump_scene_generation();
                     consecutive_acquire_timeouts_ = 0u;
                     consecutive_suboptimal_recreates_ = 0u;
                     if (surface_attached_.load(std::memory_order_acquire)) {
@@ -589,6 +596,9 @@ private:
             last_frame_ns_ = 0;
             consecutive_acquire_timeouts_ = 0u;
             consecutive_suboptimal_recreates_ = 0u;
+            if (renderer_ != nullptr) {
+                renderer_->reset_backpressure_state();
+            }
             vk_ctx_.detach_surface();
             adpf_.reset_frame_rate_cache();
             if (active_window_ != nullptr) {
@@ -601,19 +611,18 @@ private:
         }
     }
 
-    ptbf::vk::FrameRenderStatus render_one_frame(std::int64_t now_ns) {
+    ptbf::vk::FrameRenderStatus render_one_frame(
+        std::int64_t now_ns,
+        float dt_sec,
+        bool animating,
+        std::uint64_t target_gen
+    ) {
         if (!surface_attached_.load(std::memory_order_acquire) ||
             renderer_ == nullptr ||
             !vk_ctx_.has_swapchain() ||
             active_window_ == nullptr) {
             return ptbf::vk::FrameRenderStatus::Skipped;
         }
-        const float dt_sec = (last_frame_ns_ > 0)
-            ? static_cast<float>(now_ns - last_frame_ns_) * 1e-9f
-            : 0.008333f;
-        last_frame_ns_ = now_ns;
-
-        const bool animating = controller_.step_physics(dt_sec);
         const float headroom = adpf_.poll_thermal_headroom(now_ns);
         const bool throttled = adpf_.is_thermally_throttled();
         const float desired_hz = (animating || controller_.has_active_animation()) ? 120.0f : 0.0f;
@@ -634,9 +643,7 @@ private:
             // Skip frame cleanly without wedging render thread; retry only while attached and under cap.
             if (surface_attached_.load(std::memory_order_acquire) && vk_ctx_.has_swapchain()) {
                 ++consecutive_acquire_timeouts_;
-                if (consecutive_acquire_timeouts_ < kMaxConsecutiveAcquireTimeouts) {
-                    controller_.mark_dirty();
-                } else {
+                if (consecutive_acquire_timeouts_ >= kMaxConsecutiveAcquireTimeouts) {
                     __android_log_print(
                         ANDROID_LOG_WARN, kRendTag,
                         "vkAcquireNextImageKHR timed out %u times; pausing retries until next event",
@@ -647,7 +654,12 @@ private:
             return render_status;
         }
 
+        if (render_status == ptbf::vk::FrameRenderStatus::Skipped) {
+            return render_status;
+        }
+
         if (render_status == ptbf::vk::FrameRenderStatus::Presented) {
+            last_presented_generation_ = target_gen;
             consecutive_acquire_timeouts_ = 0u;
             if (!need_recreate) {
                 consecutive_suboptimal_recreates_ = 0u;
@@ -662,7 +674,7 @@ private:
             }
             if (consecutive_suboptimal_recreates_ < 2u) {
                 ++consecutive_suboptimal_recreates_;
-                controller_.mark_dirty();
+                controller_.bump_scene_generation();
             }
         }
 
@@ -724,7 +736,7 @@ private:
                 if (renderer_ != nullptr) {
                     renderer_->on_render_mode_switched(switched_mode);
                 }
-                controller_.mark_dirty();
+                controller_.bump_scene_generation();
             }
 
             const bool paused = render_paused_.load(std::memory_order_acquire);
@@ -734,7 +746,7 @@ private:
                                   renderer_ != nullptr;
             if (attached && !paused) {
                 const bool need_draw = controller_.has_pending_input() ||
-                                       controller_.is_dirty() ||
+                                       controller_.scene_generation() != last_presented_generation_ ||
                                        controller_.has_active_animation();
                 if (need_draw) {
                     // Anti-wedge guard only if a driver/display drops a Choreographer callback.
@@ -748,8 +760,9 @@ private:
                         }
                     }
 
-                    // Strict 1-frame-per-vsync gate: drain batched wait-free touch inputs ONCE per vsync
-                    // and never submit a second frame inside the same vsync period (prevents BufferStuffing).
+                    // Strict 1-frame-per-vsync + generation gate: drain batched wait-free touch inputs
+                    // ONCE per vsync and NEVER call vkAcquireNextImageKHR/vkQueuePresentKHR unless
+                    // scene_generation_ != last_presented_generation_.
                     if (vsync_fired_.exchange(false, std::memory_order_acq_rel)) {
                         if (detach_requested_.load(std::memory_order_acquire) ||
                             stop_requested_.load(std::memory_order_acquire)) {
@@ -780,41 +793,75 @@ private:
                             continue;
                         }
 
-                        last_present_start_ns_ = frame_now_ns;
                         (void)controller_.drain_pending_inputs();
-                        (void)controller_.consume_dirty();
-                        const auto status = render_one_frame(frame_now_ns);
-                        if (status == ptbf::vk::FrameRenderStatus::Presented) {
-                            last_present_done_ns_ = now_monotonic_ns();
-                            if (vsync_ts_ns > 0) {
-                                last_presented_vsync_ns_.store(vsync_ts_ns, std::memory_order_release);
-                            }
-                        }
-                        if (detach_requested_.load(std::memory_order_acquire) ||
-                            stop_requested_.load(std::memory_order_acquire)) {
-                            continue;
-                        }
-                        if (status == ptbf::vk::FrameRenderStatus::TimedOut) {
-                            if (!render_paused_.load(std::memory_order_acquire) &&
-                                surface_attached_.load(std::memory_order_acquire) &&
-                                consecutive_acquire_timeouts_ < kMaxConsecutiveAcquireTimeouts) {
+                        const float dt_sec = (last_frame_ns_ > 0)
+                            ? static_cast<float>(frame_now_ns - last_frame_ns_) * 1e-9f
+                            : 0.008333f;
+                        last_frame_ns_ = frame_now_ns;
+                        const bool animating = controller_.step_physics(dt_sec);
+                        const std::uint64_t current_gen = controller_.scene_generation();
+
+                        if (current_gen == last_presented_generation_) {
+                            if (animating || controller_.has_pending_input()) {
+                                // Still accumulating sub-0.25 px motion or pending input: tick next vsync
+                                // WITHOUT acquiring/presenting a duplicate frame.
                                 schedule_vsync_if_needed();
-                                ALooper_pollOnce(16, nullptr, nullptr, nullptr);
+                                if (!detach_requested_.load(std::memory_order_acquire) &&
+                                    !stop_requested_.load(std::memory_order_acquire)) {
+                                    ALooper_pollOnce(16, nullptr, nullptr, nullptr);
+                                }
                                 continue;
                             }
-                        } else if ((controller_.has_pending_input() ||
-                                    controller_.has_active_animation() ||
-                                    controller_.is_dirty()) &&
-                                   !render_paused_.load(std::memory_order_acquire) &&
-                                   surface_attached_.load(std::memory_order_acquire)) {
-                            schedule_vsync_if_needed();
-                            ALooper_pollOnce(16, nullptr, nullptr, nullptr);
-                            continue;
-                        } else {
-                            // Animation settled and frame clean: cease vsync callbacks & drop ARR hint to 0 Hz.
+                            // True 0 FPS idle: nothing visibly changed and animation settled.
+                            (void)controller_.consume_dirty();
                             last_frame_ns_ = 0;
                             if (active_window_ != nullptr) {
                                 adpf_.apply_frame_rate_hint(active_window_, 0.0f, false);
+                            }
+                        } else {
+                            last_present_start_ns_ = frame_now_ns;
+                            (void)controller_.consume_dirty();
+                            const auto status = render_one_frame(frame_now_ns, dt_sec, animating, current_gen);
+                            if (status == ptbf::vk::FrameRenderStatus::Presented) {
+                                last_present_done_ns_ = now_monotonic_ns();
+                                if (vsync_ts_ns > 0) {
+                                    last_presented_vsync_ns_.store(vsync_ts_ns, std::memory_order_release);
+                                }
+                            }
+                            if (detach_requested_.load(std::memory_order_acquire) ||
+                                stop_requested_.load(std::memory_order_acquire)) {
+                                continue;
+                            }
+                            if (status == ptbf::vk::FrameRenderStatus::Skipped) {
+                                // Backpressure skip after >8 ms vkQueuePresentKHR: retry cleanly next vsync.
+                                if (!render_paused_.load(std::memory_order_acquire) &&
+                                    surface_attached_.load(std::memory_order_acquire)) {
+                                    schedule_vsync_if_needed();
+                                    ALooper_pollOnce(16, nullptr, nullptr, nullptr);
+                                    continue;
+                                }
+                            } else if (status == ptbf::vk::FrameRenderStatus::TimedOut) {
+                                if (!render_paused_.load(std::memory_order_acquire) &&
+                                    surface_attached_.load(std::memory_order_acquire) &&
+                                    consecutive_acquire_timeouts_ < kMaxConsecutiveAcquireTimeouts) {
+                                    schedule_vsync_if_needed();
+                                    ALooper_pollOnce(16, nullptr, nullptr, nullptr);
+                                    continue;
+                                }
+                            } else if ((controller_.has_pending_input() ||
+                                        controller_.has_active_animation() ||
+                                        controller_.scene_generation() != last_presented_generation_) &&
+                                       !render_paused_.load(std::memory_order_acquire) &&
+                                       surface_attached_.load(std::memory_order_acquire)) {
+                                schedule_vsync_if_needed();
+                                ALooper_pollOnce(16, nullptr, nullptr, nullptr);
+                                continue;
+                            } else {
+                                // Animation settled and frame presented: cease vsync callbacks & drop ARR hint to 0 Hz.
+                                last_frame_ns_ = 0;
+                                if (active_window_ != nullptr) {
+                                    adpf_.apply_frame_rate_hint(active_window_, 0.0f, false);
+                                }
                             }
                         }
                     } else {
@@ -937,6 +984,7 @@ private:
 
     std::int64_t start_ns_ = 0;
     std::int64_t last_frame_ns_ = 0;
+    std::uint64_t last_presented_generation_ = 0u;
 
     mutable std::mutex stats_mu_;
     ptbf::timeline::PerfStats stats_{};
@@ -1256,12 +1304,13 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeFocusRange
 ) {
     try {
         auto& eng = get_engine();
+        const std::uint64_t gen_before = eng.controller().scene_generation();
         eng.controller().focus_range(
             static_cast<std::int64_t>(ts_start_ns),
             static_cast<std::int64_t>(ts_end_ns),
             static_cast<std::int64_t>(track_id)
         );
-        eng.request_render();
+        eng.wake_if_scene_changed(gen_before);
     } catch (...) {
     }
 }
@@ -1273,7 +1322,7 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeZoomByFact
     try {
         auto& eng = get_engine();
         if (eng.controller().zoom_by_factor(static_cast<float>(factor))) {
-            eng.request_render();
+            eng.wake_if_scene_changed(0u);
         }
     } catch (...) {
     }
@@ -1285,8 +1334,9 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeResetViewp
 ) {
     try {
         auto& eng = get_engine();
+        const std::uint64_t gen_before = eng.controller().scene_generation();
         eng.controller().reset_viewport();
-        eng.request_render();
+        eng.wake_if_scene_changed(gen_before);
     } catch (...) {
     }
 }
@@ -1297,12 +1347,13 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeFocusBug(
 ) {
     try {
         auto& eng = get_engine();
+        const std::uint64_t gen_before = eng.controller().scene_generation();
         eng.controller().focus_bug(
             static_cast<std::int64_t>(ts_ns),
             static_cast<std::int64_t>(dur_ns),
             static_cast<std::int64_t>(track_id)
         );
-        eng.request_render();
+        eng.wake_if_scene_changed(gen_before);
     } catch (...) {
     }
 }
@@ -1313,8 +1364,9 @@ Java_com_perfetto_ptbugfinder_nativebridge_NativeRendererBridge_nativeSetTrackGu
 ) {
     try {
         auto& eng = get_engine();
+        const std::uint64_t gen_before = eng.controller().scene_generation();
         eng.controller().set_track_gutter_visible(visible == JNI_TRUE);
-        eng.request_render();
+        eng.wake_if_scene_changed(gen_before);
     } catch (...) {
     }
 }

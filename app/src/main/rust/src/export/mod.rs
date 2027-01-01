@@ -17,8 +17,8 @@ use crate::models::{AnalysisReport, EngineError, EngineResult, PivotRequest, Tra
 use crate::query::{compute_pivot, run_sql};
 
 pub const CLIPBOARD_MAX_BYTES: usize = 350_000;
-const ENRICHMENT_BUDGET_MS: u64 = 450;
-const PER_FINDING_BUDGET_MS: u64 = 20;
+const ENRICHMENT_BUDGET_MS: u64 = 800;
+const PER_FINDING_BUDGET_MS: u64 = 35;
 const MAX_ENRICHED_FINDINGS: usize = 25;
 const THREAD_STATE_LOOKBACK_NS: i64 = 2_000_000_000;
 pub const CLIPBOARD_TRUNCATION_FOOTER: &str =
@@ -1388,146 +1388,481 @@ fn format_mem_counter_val(val: f64, unit: &str, track_name: &str, peak_val: f64)
     }
 }
 
-fn write_memory_trajectory(
-    out: &mut String,
-    conn: &Connection,
-    f: &crate::models::BugFinding,
-    scope_upid: i64,
-    base_ts: i64,
-    finding_deadline: Instant,
-) {
-    if Instant::now() >= finding_deadline {
-        return;
-    }
-    let mut candidates: Vec<(i64, String, String)> = Vec::new();
-    let sql = if scope_upid > 0 {
-        "SELECT id, name, COALESCE(unit, '') FROM track
-         WHERE track_type = 'counter' AND upid = ?1
-         ORDER BY CASE name
-             WHEN 'mem.rss' THEN 0
-             WHEN 'mem.rss.anon' THEN 1
-             WHEN 'mem.rss.file' THEN 2
-             WHEN 'mem.swap' THEN 3
-             ELSE 4 END
-         LIMIT 24"
-    } else {
-        "SELECT id, name, COALESCE(unit, '') FROM track
-         WHERE track_type = 'counter'
-         ORDER BY CASE name
-             WHEN 'mem.rss' THEN 0
-             WHEN 'mem.rss.anon' THEN 1
-             WHEN 'mem.rss.file' THEN 2
-             WHEN 'mem.swap' THEN 3
-             ELSE 4 END
-         LIMIT 24"
-    };
-    if let Ok(mut stmt) = conn.prepare(sql) {
-        let qres = if scope_upid > 0 {
-            stmt.query(params![scope_upid])
-        } else {
-            stmt.query([])
+#[derive(Debug, Clone, Copy)]
+struct TablePresence {
+    has_logs: bool,
+    has_binder: bool,
+    has_args: bool,
+    has_frames: bool,
+    has_sched: bool,
+    has_thread_state: bool,
+    has_counters: bool,
+}
+
+impl TablePresence {
+    fn probe(conn: &Connection) -> Self {
+        let has_row = |sql: &str| -> bool {
+            conn.query_row(sql, [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+                != 0
         };
-        if let Ok(mut rows) = qres {
-            while let Ok(Some(r)) = rows.next() {
-                if let (Ok(id), Ok(name), Ok(unit)) = (
-                    r.get::<_, i64>(0),
-                    r.get::<_, String>(1),
-                    r.get::<_, String>(2),
-                ) {
-                    candidates.push((id, name, unit));
+        Self {
+            has_logs: has_row("SELECT EXISTS(SELECT 1 FROM android_logs LIMIT 1)"),
+            has_binder: has_row("SELECT EXISTS(SELECT 1 FROM binder_txns LIMIT 1)"),
+            has_args: has_row("SELECT EXISTS(SELECT 1 FROM args LIMIT 1)"),
+            has_frames: has_row("SELECT EXISTS(SELECT 1 FROM frame_timeline LIMIT 1)"),
+            has_sched: has_row("SELECT EXISTS(SELECT 1 FROM sched LIMIT 1)"),
+            has_thread_state: has_row("SELECT EXISTS(SELECT 1 FROM thread_state LIMIT 1)"),
+            has_counters: has_row("SELECT EXISTS(SELECT 1 FROM counter LIMIT 1)"),
+        }
+    }
+}
+
+/// Reusable prepared SQLite statements for enriching all top-25 deep findings in `< 120 ms`
+/// without per-finding SQL re-compilation or touching empty tables.
+struct EnrichmentStmts<'c> {
+    scope_upid: i64,
+    stmt_slice_by_id: Option<rusqlite::Statement<'c>>,
+    stmt_frame_slice: Option<rusqlite::Statement<'c>>,
+    stmt_utid_for_tid: Option<rusqlite::Statement<'c>>,
+    stmt_track_for_utid: Option<rusqlite::Statement<'c>>,
+    stmt_enclosing_slice: Option<rusqlite::Statement<'c>>,
+    stmt_parent_by_id: Option<rusqlite::Statement<'c>>,
+    stmt_children: Option<rusqlite::Statement<'c>>,
+    stmt_children_depth: Option<rusqlite::Statement<'c>>,
+    stmt_sched_sum: Option<rusqlite::Statement<'c>>,
+    stmt_state_sum: Option<rusqlite::Statement<'c>>,
+    stmt_args: Option<rusqlite::Statement<'c>>,
+    stmt_corr_frames: Option<rusqlite::Statement<'c>>,
+    stmt_corr_binder: Option<rusqlite::Statement<'c>>,
+    stmt_corr_gc: Option<rusqlite::Statement<'c>>,
+    stmt_corr_logs: Option<rusqlite::Statement<'c>>,
+    stmt_recurrence_stats: Option<rusqlite::Statement<'c>>,
+    stmt_recurrence_worst: Option<rusqlite::Statement<'c>>,
+    mem_candidates: Vec<(i64, String, String)>,
+    stmt_mem_stats: Option<rusqlite::Statement<'c>>,
+    stmt_mem_start: Option<rusqlite::Statement<'c>>,
+    stmt_mem_end: Option<rusqlite::Statement<'c>>,
+    stmt_mem_peak: Option<rusqlite::Statement<'c>>,
+}
+
+impl<'c> EnrichmentStmts<'c> {
+    fn prepare(
+        conn: &'c Connection,
+        scope_upid: i64,
+        app_track_ids: &[i64],
+        presence: TablePresence,
+    ) -> Self {
+        let slice_sql = if scope_upid > 0 {
+            "SELECT name, ts, dur, self_dur, track_id, parent_id, arg_set_id, utid, depth
+             FROM slice WHERE id = ?1 AND upid = ?2"
+        } else {
+            "SELECT name, ts, dur, self_dur, track_id, parent_id, arg_set_id, utid, depth
+             FROM slice WHERE id = ?1"
+        };
+        let parent_sql = if scope_upid > 0 {
+            "SELECT name, dur, parent_id FROM slice WHERE id = ?1 AND upid = ?2"
+        } else {
+            "SELECT name, dur, parent_id FROM slice WHERE id = ?1"
+        };
+        let child_sql = if scope_upid > 0 {
+            "SELECT name, dur FROM slice
+             WHERE track_id = ?1 AND upid = ?5 AND parent_id = ?2
+               AND ts >= ?3 AND ts <= ?4 AND COALESCE(is_incomplete, 0) = 0
+             ORDER BY dur DESC LIMIT 4"
+        } else {
+            "SELECT name, dur FROM slice
+             WHERE track_id = ?1 AND parent_id = ?2
+               AND ts >= ?3 AND ts <= ?4 AND COALESCE(is_incomplete, 0) = 0
+             ORDER BY dur DESC LIMIT 4"
+        };
+        let child_fb_sql = if scope_upid > 0 {
+            "SELECT name, dur FROM slice
+             WHERE track_id = ?1 AND upid = ?5 AND depth = ?6 AND id != ?2
+               AND ts >= ?3 AND ts <= ?4 AND dur > 0 AND COALESCE(is_incomplete, 0) = 0
+             ORDER BY dur DESC LIMIT 4"
+        } else {
+            "SELECT name, dur FROM slice
+             WHERE track_id = ?1 AND depth = ?5 AND id != ?2
+               AND ts >= ?3 AND ts <= ?4 AND dur > 0 AND COALESCE(is_incomplete, 0) = 0
+             ORDER BY dur DESC LIMIT 4"
+        };
+        let state_sql = if scope_upid > 0 {
+            "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, COALESCE(ts.blocked_function, '')
+             FROM thread_state ts
+             JOIN thread t ON t.utid = ts.utid
+             WHERE ts.utid = ?1 AND t.upid = ?4 AND ts.dur > 0
+               AND ts.ts >= ?5 AND ts.ts <= ?3 AND (ts.ts + ts.dur) >= ?2
+             LIMIT 256"
+        } else {
+            "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, COALESCE(ts.blocked_function, '')
+             FROM thread_state ts
+             WHERE ts.utid = ?1 AND ts.dur > 0
+               AND ts.ts >= ?4 AND ts.ts <= ?3 AND (ts.ts + ts.dur) >= ?2
+             LIMIT 256"
+        };
+
+        let stmt_frame_slice = if scope_upid > 0 && presence.has_frames {
+            let mut ui_track_ids: Vec<i64> = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT tr.id FROM track tr
+                 JOIN thread t ON t.utid = tr.utid
+                 WHERE tr.upid = ?1 AND tr.track_type = 'thread'
+                   AND (t.is_main_thread = 1 OR t.name LIKE '%RenderThread%')
+                 LIMIT 8",
+            ) {
+                if let Ok(mut rows) = stmt.query(params![scope_upid]) {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Ok(tid) = r.get::<_, i64>(0) {
+                            ui_track_ids.push(tid);
+                        }
+                    }
+                }
+            }
+            if ui_track_ids.is_empty() {
+                None
+            } else {
+                let joined_ui = ui_track_ids
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let frame_sql = format!(
+                    "SELECT s.id, s.name, s.ts, s.dur, s.self_dur, s.track_id, s.parent_id, s.arg_set_id, s.utid, s.depth
+                     FROM slice s
+                     WHERE s.track_id IN ({joined_ui})
+                       AND s.ts >= ?1 AND s.ts <= ?3 AND (s.ts + MAX(s.dur, 0)) >= ?2
+                       AND COALESCE(s.is_incomplete, 0) = 0
+                       AND (s.name LIKE '%Choreographer#doFrame%' OR s.name LIKE '%DrawFrame%')
+                     ORDER BY CASE WHEN s.name LIKE '%Choreographer#doFrame%' THEN 0 ELSE 1 END, s.dur DESC
+                     LIMIT 1"
+                );
+                conn.prepare(&frame_sql).ok()
+            }
+        } else {
+            None
+        };
+
+        let joined_tracks = if app_track_ids.is_empty() {
+            String::new()
+        } else {
+            app_track_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let stmt_corr_gc = if scope_upid > 0 && !joined_tracks.is_empty() {
+            let gc_sql = format!(
+                "SELECT ts, dur, name FROM slice
+                 WHERE track_id IN ({joined_tracks}) AND upid = ?1 AND COALESCE(is_incomplete, 0) = 0
+                   AND ts >= ?2 AND ts <= ?3
+                   AND (name LIKE '%GC%' OR name LIKE '%concurrent copying%' OR name LIKE '%CollectorTransition%')
+                 ORDER BY dur DESC LIMIT 3"
+            );
+            conn.prepare(&gc_sql).ok()
+        } else {
+            None
+        };
+
+        let track_scope = if !joined_tracks.is_empty() {
+            if scope_upid > 0 {
+                format!("s.track_id IN ({joined_tracks}) AND s.upid = ?1")
+            } else {
+                format!("s.track_id IN ({joined_tracks})")
+            }
+        } else if scope_upid > 0 {
+            String::from("s.upid = ?1")
+        } else {
+            String::from("1 = 1")
+        };
+        let rec_stats_sql = if scope_upid > 0 {
+            format!(
+                "SELECT COUNT(*), COALESCE(SUM(s.dur), 0), COALESCE(AVG(s.dur), 0), COALESCE(MAX(s.dur), 0)
+                 FROM slice s
+                 WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?2"
+            )
+        } else {
+            format!(
+                "SELECT COUNT(*), COALESCE(SUM(s.dur), 0), COALESCE(AVG(s.dur), 0), COALESCE(MAX(s.dur), 0)
+                 FROM slice s
+                 WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?1"
+            )
+        };
+        let rec_worst_sql = if scope_upid > 0 {
+            format!(
+                "SELECT s.ts, s.dur FROM slice s
+                 WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?2 AND s.dur > 0
+                 ORDER BY s.dur DESC LIMIT 3"
+            )
+        } else {
+            format!(
+                "SELECT s.ts, s.dur FROM slice s
+                 WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?1 AND s.dur > 0
+                 ORDER BY s.dur DESC LIMIT 3"
+            )
+        };
+
+        let mut mem_candidates: Vec<(i64, String, String)> = Vec::new();
+        if presence.has_counters {
+            let mem_sql = if scope_upid > 0 {
+                "SELECT id, name, COALESCE(unit, '') FROM track
+                 WHERE track_type = 'counter' AND upid = ?1
+                 ORDER BY CASE name
+                     WHEN 'mem.rss' THEN 0
+                     WHEN 'mem.rss.anon' THEN 1
+                     WHEN 'mem.rss.file' THEN 2
+                     WHEN 'mem.swap' THEN 3
+                     ELSE 4 END
+                 LIMIT 24"
+            } else {
+                "SELECT id, name, COALESCE(unit, '') FROM track
+                 WHERE track_type = 'counter'
+                 ORDER BY CASE name
+                     WHEN 'mem.rss' THEN 0
+                     WHEN 'mem.rss.anon' THEN 1
+                     WHEN 'mem.rss.file' THEN 2
+                     WHEN 'mem.swap' THEN 3
+                     ELSE 4 END
+                 LIMIT 24"
+            };
+            if let Ok(mut stmt) = conn.prepare(mem_sql) {
+                let qres = if scope_upid > 0 {
+                    stmt.query(params![scope_upid])
+                } else {
+                    stmt.query([])
+                };
+                if let Ok(mut rows) = qres {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let (Ok(id), Ok(name), Ok(unit)) = (
+                            r.get::<_, i64>(0),
+                            r.get::<_, String>(1),
+                            r.get::<_, String>(2),
+                        ) {
+                            mem_candidates.push((id, name, unit));
+                        }
+                    }
                 }
             }
         }
+        let has_mem_candidates = !mem_candidates.is_empty();
+
+        Self {
+            scope_upid,
+            stmt_slice_by_id: conn.prepare(slice_sql).ok(),
+            stmt_frame_slice,
+            stmt_utid_for_tid: if scope_upid > 0 {
+                conn.prepare("SELECT utid FROM thread WHERE upid = ?1 AND tid = ?2 LIMIT 1")
+                    .ok()
+            } else {
+                None
+            },
+            stmt_track_for_utid: conn
+                .prepare("SELECT id FROM track WHERE utid = ?1 AND track_type = 'thread' LIMIT 1")
+                .ok(),
+            stmt_enclosing_slice: conn
+                .prepare(
+                    "SELECT name, dur FROM slice
+                     WHERE track_id = ?1 AND ts >= ?2 AND ts <= ?3
+                       AND (ts + MAX(dur, 0)) > ?3
+                       AND COALESCE(is_incomplete, 0) = 0
+                       AND name NOT LIKE '%epoll%'
+                       AND name NOT LIKE '%nativePollOnce%'
+                       AND name NOT LIKE '%waitForever%'
+                       AND name NOT LIKE '%Looper%'
+                     ORDER BY dur DESC
+                     LIMIT 1",
+                )
+                .ok(),
+            stmt_parent_by_id: conn.prepare(parent_sql).ok(),
+            stmt_children: conn.prepare(child_sql).ok(),
+            stmt_children_depth: conn.prepare(child_fb_sql).ok(),
+            stmt_sched_sum: if presence.has_sched {
+                conn.prepare(
+                    "SELECT COALESCE(SUM(MIN(ts + dur, ?3) - MAX(ts, ?2)), 0)
+                     FROM sched
+                     WHERE utid = ?1 AND dur > 0
+                       AND ts >= ?4 AND ts <= ?3 AND (ts + dur) >= ?2",
+                )
+                .ok()
+            } else {
+                None
+            },
+            stmt_state_sum: if presence.has_thread_state {
+                conn.prepare(state_sql).ok()
+            } else {
+                None
+            },
+            stmt_args: if presence.has_args {
+                conn.prepare(
+                    "SELECT key, COALESCE(string_value, CAST(int_value AS TEXT), CAST(real_value AS TEXT), '')
+                     FROM args WHERE arg_set_id = ?1 LIMIT 8",
+                )
+                .ok()
+            } else {
+                None
+            },
+            stmt_corr_frames: if scope_upid > 0 && presence.has_frames {
+                conn.prepare(
+                    "SELECT ts, dur, jank_label FROM frame_timeline
+                     WHERE upid = ?1 AND upid > 0 AND is_expected = 0
+                       AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)
+                       AND ((jank_type & ~2049) != 0 OR present_type = 'DROPPED' OR (present_type = 'LATE' AND dur > 16666667))
+                       AND ts >= ?2 AND ts <= ?3
+                     ORDER BY dur DESC LIMIT 4",
+                )
+                .ok()
+            } else {
+                None
+            },
+            stmt_corr_binder: if scope_upid > 0 && presence.has_binder {
+                conn.prepare(
+                    "SELECT b.ts, b.dur, b.interface_name FROM binder_txns b
+                     JOIN thread t ON t.utid = b.client_utid
+                     WHERE b.client_upid = ?1 AND b.client_upid > 0 AND b.is_reply = 0
+                       AND (b.flags & 1) = 0 AND t.is_main_thread = 1
+                       AND b.ts >= ?2 AND b.ts <= ?3
+                     ORDER BY b.dur DESC LIMIT 4",
+                )
+                .ok()
+            } else {
+                None
+            },
+            stmt_corr_gc,
+            stmt_corr_logs: if scope_upid > 0 && presence.has_logs {
+                conn.prepare(
+                    "SELECT ts, prio, tag, msg FROM android_logs
+                     WHERE upid = ?1 AND prio >= 5 AND ts >= ?2 AND ts <= ?3
+                     ORDER BY ts ASC LIMIT 4",
+                )
+                .ok()
+            } else {
+                None
+            },
+            stmt_recurrence_stats: conn.prepare(&rec_stats_sql).ok(),
+            stmt_recurrence_worst: conn.prepare(&rec_worst_sql).ok(),
+            mem_candidates,
+            stmt_mem_stats: if has_mem_candidates {
+                conn.prepare(
+                    "SELECT COUNT(*), MIN(ts), MAX(ts), MIN(value) FROM counter WHERE track_id = ?1",
+                )
+                .ok()
+            } else {
+                None
+            },
+            stmt_mem_start: if has_mem_candidates {
+                conn.prepare("SELECT value FROM counter WHERE track_id = ?1 ORDER BY ts ASC LIMIT 1")
+                    .ok()
+            } else {
+                None
+            },
+            stmt_mem_end: if has_mem_candidates {
+                conn.prepare(
+                    "SELECT value FROM counter WHERE track_id = ?1 ORDER BY ts DESC LIMIT 1",
+                )
+                .ok()
+            } else {
+                None
+            },
+            stmt_mem_peak: if has_mem_candidates {
+                conn.prepare(
+                    "SELECT ts, value FROM counter WHERE track_id = ?1 ORDER BY value DESC LIMIT 1",
+                )
+                .ok()
+            } else {
+                None
+            },
+        }
     }
-    if candidates.is_empty() || Instant::now() >= finding_deadline {
+}
+
+fn write_memory_trajectory(
+    out: &mut String,
+    stmts: &mut EnrichmentStmts<'_>,
+    f: &crate::models::BugFinding,
+    base_ts: i64,
+    finding_deadline: Instant,
+) {
+    if stmts.mem_candidates.is_empty() || Instant::now() >= finding_deadline {
         return;
     }
 
     let hay = format!("{} {}", f.title, f.evidence_summary).to_ascii_lowercase();
-    let chosen = candidates
+    let Some((track_id, track_name, unit)) = stmts
+        .mem_candidates
         .iter()
         .filter(|(_, nm, _)| !nm.is_empty() && hay.contains(&nm.to_ascii_lowercase()))
         .max_by_key(|(_, nm, _)| nm.len())
-        .or_else(|| candidates.first());
-    let Some((track_id, track_name, unit)) = chosen else {
+        .or_else(|| stmts.mem_candidates.first())
+        .cloned()
+    else {
         return;
     };
 
-    let stats_res = conn.query_row(
-        "SELECT COUNT(*), MIN(ts), MAX(ts) FROM counter WHERE track_id = ?1",
-        params![track_id],
-        |r| {
-            Ok((
-                r.get::<_, i64>(0).unwrap_or(0),
-                r.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                r.get::<_, Option<i64>>(2)?.unwrap_or(0),
-            ))
-        },
-    );
-    let Ok((cnt, min_ts, max_ts)) = stats_res else {
+    let Some(ref mut stats_stmt) = stmts.stmt_mem_stats else {
+        return;
+    };
+    let stats_res = stats_stmt.query_row(params![track_id], |r| {
+        Ok((
+            r.get::<_, i64>(0).unwrap_or(0),
+            r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+            r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+            r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
+        ))
+    });
+    let Ok((cnt, _min_ts, max_ts, min_val)) = stats_res else {
         return;
     };
     if cnt <= 0 || Instant::now() >= finding_deadline {
         return;
     }
 
-    let start_val: f64 = conn
-        .query_row(
-            "SELECT value FROM counter WHERE track_id = ?1 ORDER BY ts ASC LIMIT 1",
-            params![track_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0.0);
-    let end_val: f64 = conn
-        .query_row(
-            "SELECT value FROM counter WHERE track_id = ?1 ORDER BY ts DESC LIMIT 1",
-            params![track_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(start_val);
-    let mid_ts = min_ts.saturating_add(max_ts.saturating_sub(min_ts) / 2);
-    let mid_val: f64 = conn
-        .query_row(
-            "SELECT value FROM counter WHERE track_id = ?1 AND ts >= ?2 ORDER BY ts ASC LIMIT 1",
-            params![track_id, mid_ts],
-            |r| r.get(0),
-        )
+    let start_val: f64 = stmts
+        .stmt_mem_start
+        .as_mut()
+        .and_then(|s| s.query_row(params![track_id], |r| r.get(0)).ok())
+        .unwrap_or(min_val);
+    let end_val: f64 = stmts
+        .stmt_mem_end
+        .as_mut()
+        .and_then(|s| s.query_row(params![track_id], |r| r.get(0)).ok())
         .unwrap_or(start_val);
     let (peak_ts, peak_val): (i64, f64) = if Instant::now() < finding_deadline {
-        conn.query_row(
-            "SELECT ts, value FROM counter WHERE track_id = ?1 ORDER BY value DESC LIMIT 1",
-            params![track_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap_or((max_ts, start_val.max(mid_val).max(end_val)))
+        stmts
+            .stmt_mem_peak
+            .as_mut()
+            .and_then(|s| {
+                s.query_row(params![track_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .ok()
+            })
+            .unwrap_or((max_ts, start_val.max(min_val).max(end_val)))
     } else {
-        (max_ts, start_val.max(mid_val).max(end_val))
+        (max_ts, start_val.max(min_val).max(end_val))
     };
     let peak_rel_s = peak_ts.saturating_sub(base_ts).max(0) as f64 / 1_000_000_000.0;
     out.push_str(&format!(
-        "   Memory Trajectory ({track_name}, {cnt} samples): Start={} -> Mid={} -> Peak={} (@ +{peak_rel_s:.1}s) -> End={}\n",
-        format_mem_counter_val(start_val, unit, track_name, peak_val),
-        format_mem_counter_val(mid_val, unit, track_name, peak_val),
-        format_mem_counter_val(peak_val, unit, track_name, peak_val),
-        format_mem_counter_val(end_val, unit, track_name, peak_val),
+        "   Memory Trajectory ({track_name}, {cnt} samples): Start={} -> Min={} -> Peak={} (@ +{peak_rel_s:.1}s) -> End={}\n",
+        format_mem_counter_val(start_val, &unit, &track_name, peak_val),
+        format_mem_counter_val(min_val, &unit, &track_name, peak_val),
+        format_mem_counter_val(peak_val, &unit, &track_name, peak_val),
+        format_mem_counter_val(end_val, &unit, &track_name, peak_val),
     ));
 }
 
 #[allow(clippy::too_many_arguments)]
 fn write_deep_finding(
     out: &mut String,
-    conn: &Connection,
+    stmts: &mut EnrichmentStmts<'_>,
     idx: usize,
     f: &crate::models::BugFinding,
-    scope_upid: i64,
     main_utid: Option<i64>,
     base_ts: i64,
     do_deep_sql: bool,
     deadline: Instant,
     thread_meta: &HashMap<i32, (String, bool)>,
-    app_track_ids: &[i64],
     hotspot_map: &HashMap<String, (i64, i64, f64, i64)>,
 ) {
+    let scope_upid = stmts.scope_upid;
     let rel = fmt_rel_time(f.ts_ns, base_ts);
     let dur_ms = f.dur_ns.max(0) as f64 / 1_000_000.0;
     let finding_deadline = deadline.min(Instant::now() + Duration::from_millis(PER_FINDING_BUDGET_MS));
@@ -1562,112 +1897,57 @@ fn write_deep_finding(
 
     if within_budget && !is_counter_memory_finding {
         if let Some(sid) = f.slice_id {
-            let row_res = if scope_upid > 0 {
-                conn.query_row(
-                    "SELECT name, ts, dur, self_dur, track_id, parent_id, arg_set_id, utid, depth
-                     FROM slice WHERE id = ?1 AND upid = ?2",
-                    params![sid, scope_upid],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, i64>(4)?,
-                            r.get::<_, Option<i64>>(5)?,
-                            r.get::<_, Option<i64>>(6)?,
-                            r.get::<_, Option<i64>>(7)?,
-                            r.get::<_, i32>(8).unwrap_or(0),
-                        ))
-                    },
-                )
-            } else {
-                conn.query_row(
-                    "SELECT name, ts, dur, self_dur, track_id, parent_id, arg_set_id, utid, depth
-                     FROM slice WHERE id = ?1",
-                    params![sid],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, i64>(4)?,
-                            r.get::<_, Option<i64>>(5)?,
-                            r.get::<_, Option<i64>>(6)?,
-                            r.get::<_, Option<i64>>(7)?,
-                            r.get::<_, i32>(8).unwrap_or(0),
-                        ))
-                    },
-                )
-            };
-            if let Ok((nm, ts, d, sd, trid, pid_opt, asid, utid, depth)) = row_res {
-                slice_name = nm;
-                slice_ts = ts;
-                slice_dur = d.max(0);
-                self_dur_ns = sd.clamp(0, slice_dur);
-                slice_track_id = Some(trid);
-                slice_parent_id = pid_opt;
-                slice_arg_set_id = asid;
-                slice_utid = utid;
-                slice_depth = depth;
-            }
-        } else if is_frame_finding && scope_upid > 0 && f.ts_ns > 0 {
-            // Frame-backed findings ONLY: use strictly indexed lookup on app main/RenderThread tracks.
-            let mut ui_track_ids: Vec<i64> = Vec::new();
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT tr.id FROM track tr
-                 JOIN thread t ON t.utid = tr.utid
-                 WHERE tr.upid = ?1 AND tr.track_type = 'thread'
-                   AND (t.is_main_thread = 1 OR t.name LIKE '%RenderThread%')
-                 LIMIT 8",
-            ) {
-                if let Ok(mut rows) = stmt.query(params![scope_upid]) {
-                    while let Ok(Some(r)) = rows.next() {
-                        if let Ok(tid) = r.get::<_, i64>(0) {
-                            ui_track_ids.push(tid);
-                        }
-                    }
+            if let Some(ref mut stmt) = stmts.stmt_slice_by_id {
+                let mapper = |r: &rusqlite::Row<'_>| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                        r.get::<_, i32>(8).unwrap_or(0),
+                    ))
+                };
+                let row_res = if scope_upid > 0 {
+                    stmt.query_row(params![sid, scope_upid], mapper)
+                } else {
+                    stmt.query_row(params![sid], mapper)
+                };
+                if let Ok((nm, ts, d, sd, trid, pid_opt, asid, utid, depth)) = row_res {
+                    slice_name = nm;
+                    slice_ts = ts;
+                    slice_dur = d.max(0);
+                    self_dur_ns = sd.clamp(0, slice_dur);
+                    slice_track_id = Some(trid);
+                    slice_parent_id = pid_opt;
+                    slice_arg_set_id = asid;
+                    slice_utid = utid;
+                    slice_depth = depth;
                 }
             }
-            if !ui_track_ids.is_empty() && Instant::now() < finding_deadline {
+        } else if is_frame_finding && scope_upid > 0 && f.ts_ns > 0 {
+            if let Some(ref mut stmt) = stmts.stmt_frame_slice {
                 let pad = 5_000_000i64;
                 let w0 = f.ts_ns.saturating_sub(pad);
                 let w1 = f.ts_ns.saturating_add(f.dur_ns.max(0)).saturating_add(pad);
                 let w_lo_seek = w0.saturating_sub(25_000_000);
-                let joined_ui = ui_track_ids
-                    .iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let frame_sql = format!(
-                    "SELECT s.id, s.name, s.ts, s.dur, s.self_dur, s.track_id, s.parent_id, s.arg_set_id, s.utid, s.depth
-                     FROM slice s
-                     WHERE s.track_id IN ({joined_ui})
-                       AND s.ts >= ?1 AND s.ts <= ?3 AND (s.ts + MAX(s.dur, 0)) >= ?2
-                       AND COALESCE(s.is_incomplete, 0) = 0
-                       AND (s.name LIKE '%Choreographer#doFrame%' OR s.name LIKE '%DrawFrame%')
-                     ORDER BY CASE WHEN s.name LIKE '%Choreographer#doFrame%' THEN 0 ELSE 1 END, s.dur DESC
-                     LIMIT 1"
-                );
-                let frame_slice_res = conn.query_row(
-                    &frame_sql,
-                    params![w_lo_seek, w0, w1],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, i64>(4)?,
-                            r.get::<_, i64>(5)?,
-                            r.get::<_, Option<i64>>(6)?,
-                            r.get::<_, Option<i64>>(7)?,
-                            r.get::<_, Option<i64>>(8)?,
-                            r.get::<_, i32>(9).unwrap_or(0),
-                        ))
-                    },
-                );
+                let frame_slice_res = stmt.query_row(params![w_lo_seek, w0, w1], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                        r.get::<_, Option<i64>>(8)?,
+                        r.get::<_, i32>(9).unwrap_or(0),
+                    ))
+                });
                 if let Ok((sid, nm, ts, d, sd, trid, pid_opt, asid, utid, depth)) = frame_slice_res
                 {
                     effective_slice_id = Some(sid);
@@ -1684,42 +1964,32 @@ fn write_deep_finding(
             }
         } else if is_thread_state_finding && scope_upid > 0 && f.ts_ns > 0 {
             let target_utid_opt = if f.tid > 0 {
-                conn.query_row(
-                    "SELECT utid FROM thread WHERE upid = ?1 AND tid = ?2 LIMIT 1",
-                    params![scope_upid, f.tid],
-                    |r| r.get::<_, i64>(0),
-                )
-                .ok()
+                stmts.stmt_utid_for_tid.as_mut().and_then(|s| {
+                    s.query_row(params![scope_upid, f.tid], |r| r.get::<_, i64>(0))
+                        .ok()
+                })
             } else {
                 None
             }
             .or(main_utid);
             if let Some(t_utid) = target_utid_opt {
-                if let Ok(tr_id) = conn.query_row(
-                    "SELECT id FROM track WHERE utid = ?1 AND track_type = 'thread' LIMIT 1",
-                    params![t_utid],
-                    |r| r.get::<_, i64>(0),
-                ) {
-                    let s_lo = f.ts_ns.saturating_sub(30_000_000_000);
-                    let enc_res = conn.query_row(
-                        "SELECT name, dur FROM slice
-                         WHERE track_id = ?1 AND ts >= ?2 AND ts <= ?3
-                           AND (ts + MAX(dur, 0)) > ?3
-                           AND COALESCE(is_incomplete, 0) = 0
-                           AND name NOT LIKE '%epoll%'
-                           AND name NOT LIKE '%nativePollOnce%'
-                           AND name NOT LIKE '%waitForever%'
-                           AND name NOT LIKE '%Looper%'
-                         ORDER BY dur DESC
-                         LIMIT 1",
-                        params![tr_id, s_lo, f.ts_ns],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-                    );
-                    if let Ok((ename, edur)) = enc_res {
-                        enclosing_slice_label = Some(format!(
-                            "{ename} ({:.2} ms)",
-                            edur.max(0) as f64 / 1_000_000.0
-                        ));
+                if let Some(tr_id) = stmts
+                    .stmt_track_for_utid
+                    .as_mut()
+                    .and_then(|s| s.query_row(params![t_utid], |r| r.get::<_, i64>(0)).ok())
+                {
+                    if let Some(ref mut enc_stmt) = stmts.stmt_enclosing_slice {
+                        let s_lo = f.ts_ns.saturating_sub(30_000_000_000);
+                        if let Ok((ename, edur)) =
+                            enc_stmt.query_row(params![tr_id, s_lo, f.ts_ns], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                            })
+                        {
+                            enclosing_slice_label = Some(format!(
+                                "{ename} ({:.2} ms)",
+                                edur.max(0) as f64 / 1_000_000.0
+                            ));
+                        }
                     }
                 }
             }
@@ -1761,7 +2031,7 @@ fn write_deep_finding(
     // Counter-only memory findings: emit fast counter trajectory and skip slice/frame scans completely.
     if is_counter_memory_finding {
         if within_budget {
-            write_memory_trajectory(out, conn, f, scope_upid, base_ts, finding_deadline);
+            write_memory_trajectory(out, stmts, f, base_ts, finding_deadline);
         }
         out.push_str(&format!("   Evidence: {}\n", f.evidence_summary));
         out.push_str(&format!("   Root Cause: {}\n", f.root_cause));
@@ -1778,56 +2048,34 @@ fn write_deep_finding(
         if let (Some(sid), Some(trid)) = (effective_slice_id, slice_track_id) {
             let mut parents: Vec<String> = Vec::new();
             let mut cur_parent = slice_parent_id;
-            for _ in 0..4 {
-                let Some(pid_val) = cur_parent else { break };
-                let pres = if scope_upid > 0 {
-                    conn.query_row(
-                        "SELECT name, dur, parent_id FROM slice WHERE id = ?1 AND upid = ?2",
-                        params![pid_val, scope_upid],
-                        |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, i64>(1)?,
-                                r.get::<_, Option<i64>>(2)?,
-                            ))
-                        },
-                    )
-                } else {
-                    conn.query_row(
-                        "SELECT name, dur, parent_id FROM slice WHERE id = ?1",
-                        params![pid_val],
-                        |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, i64>(1)?,
-                                r.get::<_, Option<i64>>(2)?,
-                            ))
-                        },
-                    )
-                };
-                if let Ok((pname, pdur, next_p)) = pres {
-                    parents.push(format!("{pname} ({:.2}ms)", pdur as f64 / 1_000_000.0));
-                    cur_parent = next_p;
-                } else {
-                    break;
+            if let Some(ref mut pstmt) = stmts.stmt_parent_by_id {
+                for _ in 0..4 {
+                    let Some(pid_val) = cur_parent else { break };
+                    let mapper = |r: &rusqlite::Row<'_>| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                        ))
+                    };
+                    let pres = if scope_upid > 0 {
+                        pstmt.query_row(params![pid_val, scope_upid], mapper)
+                    } else {
+                        pstmt.query_row(params![pid_val], mapper)
+                    };
+                    if let Ok((pname, pdur, next_p)) = pres {
+                        parents.push(format!("{pname} ({:.2}ms)", pdur as f64 / 1_000_000.0));
+                        cur_parent = next_p;
+                    } else {
+                        break;
+                    }
                 }
             }
             parents.reverse();
 
             let mut children: Vec<String> = Vec::new();
             let end_ts = slice_ts.saturating_add(slice_dur);
-            let child_sql = if scope_upid > 0 {
-                "SELECT name, dur FROM slice
-                 WHERE track_id = ?1 AND upid = ?5 AND parent_id = ?2
-                   AND ts >= ?3 AND ts <= ?4 AND COALESCE(is_incomplete, 0) = 0
-                 ORDER BY dur DESC LIMIT 4"
-            } else {
-                "SELECT name, dur FROM slice
-                 WHERE track_id = ?1 AND parent_id = ?2
-                   AND ts >= ?3 AND ts <= ?4 AND COALESCE(is_incomplete, 0) = 0
-                 ORDER BY dur DESC LIMIT 4"
-            };
-            if let Ok(mut stmt) = conn.prepare(child_sql) {
+            if let Some(ref mut stmt) = stmts.stmt_children {
                 let qres = if scope_upid > 0 {
                     stmt.query(params![trid, sid, slice_ts, end_ts, scope_upid])
                 } else {
@@ -1843,19 +2091,8 @@ fn write_deep_finding(
             }
             // Fallback strictly to direct children (depth == slice_depth + 1) when parent_id links are absent.
             if children.is_empty() && slice_dur > 0 && Instant::now() < finding_deadline {
-                let child_depth = slice_depth.saturating_add(1);
-                let fb_sql = if scope_upid > 0 {
-                    "SELECT name, dur FROM slice
-                     WHERE track_id = ?1 AND upid = ?5 AND depth = ?6 AND id != ?2
-                       AND ts >= ?3 AND ts <= ?4 AND dur > 0 AND COALESCE(is_incomplete, 0) = 0
-                     ORDER BY dur DESC LIMIT 4"
-                } else {
-                    "SELECT name, dur FROM slice
-                     WHERE track_id = ?1 AND depth = ?5 AND id != ?2
-                       AND ts >= ?3 AND ts <= ?4 AND dur > 0 AND COALESCE(is_incomplete, 0) = 0
-                     ORDER BY dur DESC LIMIT 4"
-                };
-                if let Ok(mut stmt) = conn.prepare(fb_sql) {
+                if let Some(ref mut stmt) = stmts.stmt_children_depth {
+                    let child_depth = slice_depth.saturating_add(1);
                     let qres = if scope_upid > 0 {
                         stmt.query(params![trid, sid, slice_ts, end_ts, scope_upid, child_depth])
                     } else {
@@ -1894,12 +2131,10 @@ fn write_deep_finding(
         let target_utid = slice_utid
             .or_else(|| {
                 if scope_upid > 0 && f.tid > 0 {
-                    conn.query_row(
-                        "SELECT utid FROM thread WHERE upid = ?1 AND tid = ?2 LIMIT 1",
-                        params![scope_upid, f.tid],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .ok()
+                    stmts.stmt_utid_for_tid.as_mut().and_then(|s| {
+                        s.query_row(params![scope_upid, f.tid], |r| r.get::<_, i64>(0))
+                            .ok()
+                    })
                 } else {
                     None
                 }
@@ -1908,15 +2143,13 @@ fn write_deep_finding(
         if let (Some(utid), true) = (target_utid, slice_ts > 0 && slice_dur > 0) {
             let end_ts = slice_ts.saturating_add(slice_dur);
             let lookback = slice_ts.saturating_sub(THREAD_STATE_LOOKBACK_NS);
-            let mut run_ns = conn
-                .query_row(
-                    "SELECT COALESCE(SUM(MIN(ts + dur, ?3) - MAX(ts, ?2)), 0)
-                     FROM sched
-                     WHERE utid = ?1 AND dur > 0
-                       AND ts >= ?4 AND ts <= ?3 AND (ts + dur) >= ?2",
-                    params![utid, slice_ts, end_ts, lookback],
-                    |r| r.get::<_, i64>(0),
-                )
+            let mut run_ns = stmts
+                .stmt_sched_sum
+                .as_mut()
+                .and_then(|s| {
+                    s.query_row(params![utid, slice_ts, end_ts, lookback], |r| r.get::<_, i64>(0))
+                        .ok()
+                })
                 .unwrap_or(0)
                 .max(0);
             let mut ts_run_ns = 0i64;
@@ -1924,99 +2157,86 @@ fn write_deep_finding(
             let mut sleep_ns = 0i64;
             let mut d_ns = 0i64;
             let mut blocked_fns: HashMap<String, i64> = HashMap::new();
-            let st_sql = if scope_upid > 0 {
-                "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, COALESCE(ts.blocked_function, '')
-                 FROM thread_state ts
-                 JOIN thread t ON t.utid = ts.utid
-                 WHERE ts.utid = ?1 AND t.upid = ?4 AND ts.dur > 0
-                   AND ts.ts >= ?5 AND ts.ts <= ?3 AND (ts.ts + ts.dur) >= ?2
-                 LIMIT 256"
-            } else {
-                "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, COALESCE(ts.blocked_function, '')
-                 FROM thread_state ts
-                 WHERE ts.utid = ?1 AND ts.dur > 0
-                   AND ts.ts >= ?4 AND ts.ts <= ?3 AND (ts.ts + ts.dur) >= ?2
-                 LIMIT 256"
-            };
-            if let Ok(mut stmt) = conn.prepare(st_sql) {
+            if let Some(ref mut stmt) = stmts.stmt_state_sum {
                 let qres = if scope_upid > 0 {
                     stmt.query(params![utid, slice_ts, end_ts, scope_upid, lookback])
                 } else {
                     stmt.query(params![utid, slice_ts, end_ts, lookback])
                 };
                 if let Ok(mut rows) = qres {
-                while let Ok(Some(r)) = rows.next() {
-                    if let (Ok(ts), Ok(d), Ok(st), Ok(io_w), Ok(bf)) = (
-                        r.get::<_, i64>(0),
-                        r.get::<_, i64>(1),
-                        r.get::<_, String>(2),
-                        r.get::<_, i32>(3),
-                        r.get::<_, String>(4),
-                    ) {
-                        let ov = ts.saturating_add(d).min(end_ts).saturating_sub(ts.max(slice_ts)).max(0);
-                        match st.trim().to_ascii_lowercase().as_str() {
-                            "running" | "run" => ts_run_ns = ts_run_ns.saturating_add(ov),
-                            "r" | "r+" | "runnable" => runnable_ns = runnable_ns.saturating_add(ov),
-                            "d" | "dk" | "uninterruptible" | "uninterruptible sleep"
-                            | "uninterruptible_sleep" => {
-                                d_ns = d_ns.saturating_add(ov);
+                    while let Ok(Some(r)) = rows.next() {
+                        if let (Ok(ts), Ok(d), Ok(st), Ok(io_w), Ok(bf)) = (
+                            r.get::<_, i64>(0),
+                            r.get::<_, i64>(1),
+                            r.get::<_, String>(2),
+                            r.get::<_, i32>(3),
+                            r.get::<_, String>(4),
+                        ) {
+                            let ov = ts
+                                .saturating_add(d)
+                                .min(end_ts)
+                                .saturating_sub(ts.max(slice_ts))
+                                .max(0);
+                            match st.trim().to_ascii_lowercase().as_str() {
+                                "running" | "run" => ts_run_ns = ts_run_ns.saturating_add(ov),
+                                "r" | "r+" | "runnable" => runnable_ns = runnable_ns.saturating_add(ov),
+                                "d" | "dk" | "uninterruptible" | "uninterruptible sleep"
+                                | "uninterruptible_sleep" => {
+                                    d_ns = d_ns.saturating_add(ov);
+                                }
+                                _ if io_w != 0 => d_ns = d_ns.saturating_add(ov),
+                                _ => sleep_ns = sleep_ns.saturating_add(ov),
                             }
-                            _ if io_w != 0 => d_ns = d_ns.saturating_add(ov),
-                            _ => sleep_ns = sleep_ns.saturating_add(ov),
-                        }
-                        if !bf.is_empty() && ov > 0 {
-                            *blocked_fns.entry(bf).or_insert(0) += ov;
+                            if !bf.is_empty() && ov > 0 {
+                                *blocked_fns.entry(bf).or_insert(0) += ov;
+                            }
                         }
                     }
                 }
-            };
-        }
-        if run_ns == 0 && ts_run_ns > 0 {
-            run_ns = ts_run_ns;
-        }
-        if run_ns + runnable_ns + sleep_ns + d_ns > 0 {
-            let mut bf_vec: Vec<(String, i64)> = blocked_fns.into_iter().collect();
-            bf_vec.sort_by(|a, b| b.1.cmp(&a.1));
-            let bf_str = if bf_vec.is_empty() {
-                String::new()
-            } else {
-                let joined = bf_vec
-                    .iter()
-                    .take(3)
-                    .map(|(n, ns)| format!("{n}({:.2}ms)", *ns as f64 / 1_000_000.0))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(" | blocked_function=[{joined}]")
-            };
-            out.push_str(&format!(
-                "   Thread State Breakdown: Running={:.2} ms | Runnable={:.2} ms | Sleeping={:.2} ms | D-state/IO={:.2} ms{bf_str}\n",
-                run_ns as f64 / 1_000_000.0,
-                runnable_ns as f64 / 1_000_000.0,
-                sleep_ns as f64 / 1_000_000.0,
-                d_ns as f64 / 1_000_000.0
-            ));
-        }
+            }
+            if run_ns == 0 && ts_run_ns > 0 {
+                run_ns = ts_run_ns;
+            }
+            if run_ns + runnable_ns + sleep_ns + d_ns > 0 {
+                let mut bf_vec: Vec<(String, i64)> = blocked_fns.into_iter().collect();
+                bf_vec.sort_by(|a, b| b.1.cmp(&a.1));
+                let bf_str = if bf_vec.is_empty() {
+                    String::new()
+                } else {
+                    let joined = bf_vec
+                        .iter()
+                        .take(3)
+                        .map(|(n, ns)| format!("{n}({:.2}ms)", *ns as f64 / 1_000_000.0))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" | blocked_function=[{joined}]")
+                };
+                out.push_str(&format!(
+                    "   Thread State Breakdown: Running={:.2} ms | Runnable={:.2} ms | Sleeping={:.2} ms | D-state/IO={:.2} ms{bf_str}\n",
+                    run_ns as f64 / 1_000_000.0,
+                    runnable_ns as f64 / 1_000_000.0,
+                    sleep_ns as f64 / 1_000_000.0,
+                    d_ns as f64 / 1_000_000.0
+                ));
+            }
         }
     }
 
     // Slice Args (when present and > 0, uses idx_args_set_id).
     if within_budget && Instant::now() < finding_deadline {
         if let Some(asid) = slice_arg_set_id.filter(|&id| id > 0) {
-            let mut arg_pairs: Vec<String> = Vec::new();
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT key, COALESCE(string_value, CAST(int_value AS TEXT), CAST(real_value AS TEXT), '')
-                 FROM args WHERE arg_set_id = ?1 LIMIT 8",
-            ) {
+            if let Some(ref mut stmt) = stmts.stmt_args {
+                let mut arg_pairs: Vec<String> = Vec::new();
                 if let Ok(mut rows) = stmt.query(params![asid]) {
                     while let Ok(Some(r)) = rows.next() {
                         if let (Ok(k), Ok(v)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
                             arg_pairs.push(format!("{k}={v}"));
                         }
                     }
-                };
-            }
-            if !arg_pairs.is_empty() {
-                out.push_str(&format!("   Slice Args: {}\n", arg_pairs.join(", ")));
+                }
+                if !arg_pairs.is_empty() {
+                    out.push_str(&format!("   Slice Args: {}\n", arg_pairs.join(", ")));
+                }
             }
         }
     }
@@ -2028,14 +2248,7 @@ fn write_deep_finding(
         let w1 = f.ts_ns.saturating_add(f.dur_ns.max(0)).saturating_add(pad);
         let mut nearby: Vec<String> = Vec::new();
 
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT ts, dur, jank_label FROM frame_timeline
-             WHERE upid = ?1 AND upid > 0 AND is_expected = 0
-               AND NOT ((jank_type & 2048) != 0 AND (jank_type & ~2049) = 0)
-               AND ((jank_type & ~2049) != 0 OR present_type = 'DROPPED' OR (present_type = 'LATE' AND dur > 16666667))
-               AND ts >= ?2 AND ts <= ?3
-             ORDER BY dur DESC LIMIT 4",
-        ) {
+        if let Some(ref mut stmt) = stmts.stmt_corr_frames {
             if let Ok(mut rows) = stmt.query(params![scope_upid, w0, w1]) {
                 while let Ok(Some(r)) = rows.next() {
                     if let (Ok(ts), Ok(d), Ok(jl)) = (
@@ -2051,16 +2264,9 @@ fn write_deep_finding(
                         ));
                     }
                 }
-            };
+            }
         }
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT b.ts, b.dur, b.interface_name FROM binder_txns b
-             JOIN thread t ON t.utid = b.client_utid
-             WHERE b.client_upid = ?1 AND b.client_upid > 0 AND b.is_reply = 0
-               AND (b.flags & 1) = 0 AND t.is_main_thread = 1
-               AND b.ts >= ?2 AND b.ts <= ?3
-             ORDER BY b.dur DESC LIMIT 4",
-        ) {
+        if let Some(ref mut stmt) = stmts.stmt_corr_binder {
             if let Ok(mut rows) = stmt.query(params![scope_upid, w0, w1]) {
                 while let Ok(Some(r)) = rows.next() {
                     if let (Ok(ts), Ok(d), Ok(iface)) = (
@@ -2076,22 +2282,10 @@ fn write_deep_finding(
                         ));
                     }
                 }
-            };
+            }
         }
-        if !app_track_ids.is_empty() && Instant::now() < finding_deadline {
-            let joined = app_track_ids
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            let gc_sql = format!(
-                "SELECT ts, dur, name FROM slice
-                 WHERE track_id IN ({joined}) AND upid = ?1 AND COALESCE(is_incomplete, 0) = 0
-                   AND ts >= ?2 AND ts <= ?3
-                   AND (name LIKE '%GC%' OR name LIKE '%concurrent copying%' OR name LIKE '%CollectorTransition%')
-                 ORDER BY dur DESC LIMIT 3"
-            );
-            if let Ok(mut stmt) = conn.prepare(&gc_sql) {
+        if Instant::now() < finding_deadline {
+            if let Some(ref mut stmt) = stmts.stmt_corr_gc {
                 if let Ok(mut rows) = stmt.query(params![scope_upid, w0, w1]) {
                     while let Ok(Some(r)) = rows.next() {
                         if let (Ok(ts), Ok(d), Ok(nm)) = (
@@ -2107,15 +2301,11 @@ fn write_deep_finding(
                             ));
                         }
                     }
-                };
+                }
             }
         }
         if Instant::now() < finding_deadline {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT ts, prio, tag, msg FROM android_logs
-                 WHERE upid = ?1 AND prio >= 5 AND ts >= ?2 AND ts <= ?3
-                 ORDER BY ts ASC LIMIT 4",
-            ) {
+            if let Some(ref mut stmt) = stmts.stmt_corr_logs {
                 if let Ok(mut rows) = stmt.query(params![scope_upid, w0, w1]) {
                     while let Ok(Some(r)) = rows.next() {
                         if let (Ok(ts), Ok(prio), Ok(tag), Ok(msg)) = (
@@ -2136,7 +2326,7 @@ fn write_deep_finding(
                             ));
                         }
                     }
-                };
+                }
             }
         }
         if !nearby.is_empty() {
@@ -2150,75 +2340,29 @@ fn write_deep_finding(
     // Recurrence stats: reuse hotspot_map when available, otherwise query exact app-scoped stats,
     // and attach up to 3 worst timestamps (`+X.XXs`).
     if !slice_name.is_empty() && within_budget && Instant::now() < finding_deadline {
-        let track_scope = if !app_track_ids.is_empty() {
-            let joined = app_track_ids
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            if scope_upid > 0 {
-                format!("s.track_id IN ({joined}) AND s.upid = ?1")
-            } else {
-                format!("s.track_id IN ({joined})")
-            }
-        } else if scope_upid > 0 {
-            String::from("s.upid = ?1")
-        } else {
-            String::from("1 = 1")
-        };
-
         let stats_opt: Option<(i64, i64, f64, i64)> = hotspot_map.get(&slice_name).copied().or_else(|| {
-            if scope_upid > 0 {
-                let sql = format!(
-                    "SELECT COUNT(*), COALESCE(SUM(s.dur), 0), COALESCE(AVG(s.dur), 0), COALESCE(MAX(s.dur), 0)
-                     FROM slice s
-                     WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?2"
-                );
-                conn.query_row(&sql, params![scope_upid, slice_name], |r| {
+            stmts.stmt_recurrence_stats.as_mut().and_then(|s| {
+                let mapper = |r: &rusqlite::Row<'_>| {
                     Ok((
                         r.get::<_, i64>(0).unwrap_or(0),
                         r.get::<_, i64>(1).unwrap_or(0),
                         r.get::<_, f64>(2).unwrap_or(0.0),
                         r.get::<_, i64>(3).unwrap_or(0),
                     ))
-                })
-                .ok()
-            } else {
-                let sql = format!(
-                    "SELECT COUNT(*), COALESCE(SUM(s.dur), 0), COALESCE(AVG(s.dur), 0), COALESCE(MAX(s.dur), 0)
-                     FROM slice s
-                     WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?1"
-                );
-                conn.query_row(&sql, params![slice_name], |r| {
-                    Ok((
-                        r.get::<_, i64>(0).unwrap_or(0),
-                        r.get::<_, i64>(1).unwrap_or(0),
-                        r.get::<_, f64>(2).unwrap_or(0.0),
-                        r.get::<_, i64>(3).unwrap_or(0),
-                    ))
-                })
-                .ok()
-            }
+                };
+                if scope_upid > 0 {
+                    s.query_row(params![scope_upid, slice_name], mapper).ok()
+                } else {
+                    s.query_row(params![slice_name], mapper).ok()
+                }
+            })
         });
 
         if let Some((cnt, tot, avg_d, max_d)) = stats_opt {
             if cnt > 0 {
                 let mut worst_hits: Vec<String> = Vec::new();
                 if Instant::now() < finding_deadline {
-                    let worst_sql = if scope_upid > 0 {
-                        format!(
-                            "SELECT s.ts, s.dur FROM slice s
-                             WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?2 AND s.dur > 0
-                             ORDER BY s.dur DESC LIMIT 3"
-                        )
-                    } else {
-                        format!(
-                            "SELECT s.ts, s.dur FROM slice s
-                             WHERE {track_scope} AND COALESCE(s.is_incomplete, 0) = 0 AND s.name = ?1 AND s.dur > 0
-                             ORDER BY s.dur DESC LIMIT 3"
-                        )
-                    };
-                    if let Ok(mut stmt) = conn.prepare(&worst_sql) {
+                    if let Some(ref mut stmt) = stmts.stmt_recurrence_worst {
                         let qres = if scope_upid > 0 {
                             stmt.query(params![scope_upid, slice_name])
                         } else {
@@ -2231,7 +2375,7 @@ fn write_deep_finding(
                                     worst_hits.push(format!("+{delta_s:.2}s ({:.1}ms)", d as f64 / 1_000_000.0));
                                 }
                             }
-                        };
+                        }
                     }
                 }
                 let worst_suffix = if worst_hits.is_empty() {
@@ -2344,6 +2488,7 @@ fn render_all_apps_bugs_txt(
     ));
     out.push_str("============================================================\n\n");
 
+    let presence = TablePresence::probe(conn);
     let deadline = Instant::now() + Duration::from_millis(ENRICHMENT_BUDGET_MS);
     let mut enriched_total = 0usize;
     let write_group = |buf: &mut String,
@@ -2382,21 +2527,19 @@ fn render_all_apps_bugs_txt(
         let enrich_set = select_top_enriched_indices(items, remaining_enrich);
         *enriched_so_far = enriched_so_far.saturating_add(enrich_set.len());
         let main_utid = resolve_main_utid(conn, upid);
-        // Fresh 400 ms post-scan enrichment budget dedicated exclusively to the top-25 deep findings.
+        let mut stmts = EnrichmentStmts::prepare(conn, upid, &app_track_ids, presence);
         let enrich_deadline = Instant::now() + Duration::from_millis(ENRICHMENT_BUDGET_MS);
         for (i, f) in items.iter().enumerate() {
             write_deep_finding(
                 buf,
-                conn,
+                &mut stmts,
                 i,
                 f,
-                upid,
                 main_utid,
                 base_ts,
                 enrich_set.contains(&i),
                 enrich_deadline,
                 &thread_meta,
-                &app_track_ids,
                 &hotspot_map,
             );
         }
@@ -2510,8 +2653,9 @@ fn render_selected_app_bugs_txt(
         deadline,
     );
 
+    let presence = TablePresence::probe(conn);
     if filtered.is_empty() {
-        write_same_app_error_logs(&mut out, conn, target_upid, base_ts);
+        write_same_app_error_logs(&mut out, conn, target_upid, base_ts, presence.has_logs);
         return out;
     }
 
@@ -2521,31 +2665,35 @@ fn render_selected_app_bugs_txt(
     out.push_str("------------------------------------------------------------\n");
     let enrich_set = select_top_enriched_indices(&filtered, MAX_ENRICHED_FINDINGS);
     let main_utid = resolve_main_utid(conn, target_upid);
-    // Fresh 400 ms post-scan enrichment budget dedicated exclusively to the top-25 deep findings.
+    let mut stmts = EnrichmentStmts::prepare(conn, target_upid, &app_track_ids, presence);
     let enrich_deadline = Instant::now() + Duration::from_millis(ENRICHMENT_BUDGET_MS);
     for (i, f) in filtered.iter().enumerate() {
         write_deep_finding(
             &mut out,
-            conn,
+            &mut stmts,
             i,
             f,
-            target_upid,
             main_utid,
             base_ts,
             enrich_set.contains(&i),
             enrich_deadline,
             &thread_meta,
-            &app_track_ids,
             &hotspot_map,
         );
     }
 
-    write_same_app_error_logs(&mut out, conn, target_upid, base_ts);
+    write_same_app_error_logs(&mut out, conn, target_upid, base_ts, presence.has_logs);
     out
 }
 
-fn write_same_app_error_logs(out: &mut String, conn: &Connection, upid: i64, base_ts: i64) {
-    if upid <= 0 {
+fn write_same_app_error_logs(
+    out: &mut String,
+    conn: &Connection,
+    upid: i64,
+    base_ts: i64,
+    has_logs: bool,
+) {
+    if upid <= 0 || !has_logs {
         return;
     }
     let mut err_logs = Vec::new();
@@ -2708,6 +2856,9 @@ mod tests {
                     evidence_summary: String::from("Inflated alpha_main.xml on UI thread"),
                     root_cause: String::from("Deep synchronous XML inflation"),
                     improvement_action: String::from("Flatten hierarchy or use Compose"),
+                    formatted_time: String::from("+0.01s"),
+                    formatted_dur: String::from("100.0 ms"),
+                    short_subtitle: String::from("main (TID 1001) • +0.01s • 100.0 ms"),
                 },
                 BugFinding {
                     id: String::from("BETA-1"),
@@ -2724,6 +2875,9 @@ mod tests {
                     evidence_summary: String::from("BetaSecretEvidence"),
                     root_cause: String::from("BetaSecretCause"),
                     improvement_action: String::from("BetaSecretFix"),
+                    formatted_time: String::from("+0.00s"),
+                    formatted_dur: String::from("150.0 ms"),
+                    short_subtitle: String::from("main (TID 2002) • +0.00s • 150.0 ms"),
                 },
             ],
             top_improvements: Vec::new(),

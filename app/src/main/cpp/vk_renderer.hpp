@@ -16,6 +16,7 @@ namespace ptbf::vk {
 inline constexpr std::uint32_t kMaxFramesInFlight = 2u;
 inline constexpr std::uint64_t kAcquireTimeoutNs = 16'000'000ULL; // 16 ms non-blocking acquire timeout
 inline constexpr std::uint64_t kFenceTimeoutNs = 16'000'000ULL;   // 16 ms non-blocking fence timeout
+inline constexpr std::int64_t kPresentBackpressureThresholdNs = 8'000'000LL; // 8 ms present backpressure cutoff
 
 struct PushConstants {
     float viewport_w;
@@ -90,10 +91,15 @@ public:
     /// Seamless TIMELINE <-> FLAMEGRAPH switch keeping swapchain, pipelines, SSBOs, and font atlas intact.
     void on_render_mode_switched(std::int32_t mode) noexcept;
 
-    /// Uploads geometry and submits one frame using strict 16 ms fence/acquire timeouts.
-    /// Callers MUST gate submissions on AChoreographer vsync ticks and
-    /// `controller.is_dirty() || has_active_animation()` so at most one frame per vsync
-    /// is presented and idle surfaces submit zero frames.
+    /// Resets transient present-backpressure state on surface attach/detach.
+    void reset_backpressure_state() noexcept;
+    [[nodiscard]] std::int64_t last_present_duration_ns() const noexcept { return last_present_duration_ns_; }
+    [[nodiscard]] bool is_backpressure_skip_pending() const noexcept { return skip_next_present_for_backpressure_; }
+
+    /// Uploads geometry and submits one frame using strict single-in-flight 16 ms fence/acquire
+    /// timeouts and >8 ms vkQueuePresentKHR backpressure skipping. Callers MUST gate submissions
+    /// on AChoreographer vsync ticks and `scene_generation() != last_presented_generation_`
+    /// so at most one frame per vsync is presented and idle surfaces submit zero frames.
     FrameRenderStatus render_frame_ex(
         const timeline::FrameGeometry& geom,
         float time_sec,
@@ -163,6 +169,9 @@ private:
 
     std::array<FrameResources, kMaxFramesInFlight> frames_{};
     std::uint32_t frame_index_ = 0;
+    int last_submitted_slot_ = -1;
+    std::int64_t last_present_duration_ns_ = 0;
+    bool skip_next_present_for_backpressure_ = false;
     bool initialized_ = false;
     bool render_thread_name_verified_ = false;
 
