@@ -234,6 +234,12 @@ private:
     std::uint32_t draining_staging_slot_ = kNoStagingSlot;
     std::uint32_t pending_staging_slot_ = kNoStagingSlot;
     std::atomic<bool> has_pending_viewport_{ false };
+    std::atomic<std::int32_t> current_mode_{ 0 };
+    bool has_last_uploaded_ = false;
+    std::size_t last_uploaded_len_ = 0u;
+    std::uint64_t last_uploaded_hash_ = 0u;
+    std::int32_t last_uploaded_mode_ = -1;
+    bool last_uploaded_flame_mode_ = false;
     std::chrono::steady_clock::time_point last_upload_log_time_{};
     bool has_logged_upload_ = false;
     bool last_logged_flame_mode_ = false;

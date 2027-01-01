@@ -408,6 +408,26 @@ fn init_schema(conn: &Connection) -> EngineResult<()> {
 }
 
 fn create_secondary_indexes(conn: &Connection) -> EngineResult<()> {
+    struct SoftHeapLimitGuard(i64);
+    impl Drop for SoftHeapLimitGuard {
+        fn drop(&mut self) {
+            let restore = if self.0 > 0 && self.0 < 16 * 1024 * 1024 {
+                self.0
+            } else {
+                16 * 1024 * 1024
+            };
+            // SAFETY: `sqlite3_soft_heap_limit64` is thread-safe and accepts positive limits.
+            unsafe {
+                rusqlite::ffi::sqlite3_soft_heap_limit64(restore);
+            }
+        }
+    }
+
+    // Temporarily cap SQLite soft heap to 8 MiB while building secondary indexes on large traces.
+    // SAFETY: `sqlite3_soft_heap_limit64` is thread-safe and returns the previous soft heap limit.
+    let prev_soft_limit = unsafe { rusqlite::ffi::sqlite3_soft_heap_limit64(8 * 1024 * 1024) };
+    let _heap_guard = SoftHeapLimitGuard(prev_soft_limit);
+
     // Force SQLite's index sorter to spill to disk inside `<cacheDir>/sqlite_tmp` with a
     // strictly bounded 1 MiB cache to prevent Scudo size-class-64 page exhaustion on large traces.
     conn.execute_batch(
@@ -445,6 +465,8 @@ fn create_secondary_indexes(conn: &Connection) -> EngineResult<()> {
 
     let t4 = std::time::Instant::now();
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_frame_upid_ts ON frame_timeline(upid, ts);")?;
+    let _ = conn.execute_batch("PRAGMA shrink_memory;");
+    purge_allocator_pages();
     log::info!("Index idx_frame_upid_ts built in {} ms", t4.elapsed().as_millis());
 
     let t5 = std::time::Instant::now();

@@ -179,7 +179,10 @@ internal class RootCanvasHostLayout(
 
     private val surfaceFrameRect = Rect()
     private val pendingSurfaceFrameRect = Rect()
-    private val canvasInteractiveRect = Rect()
+    private var canvasLeft: Int = 0
+    private var canvasTop: Int = 0
+    private var canvasRight: Int = 0
+    private var canvasBottom: Int = 0
     private var canvasInteractive: Boolean = false
     private var dispatchingToCanvas: Boolean = false
 
@@ -221,15 +224,14 @@ internal class RootCanvasHostLayout(
         surfaceView.setInputLocked(!interactive)
     }
 
-    fun updateCanvasInteractiveRect(left: Int, top: Int, right: Int, bottom: Int) {
-        if (canvasInteractiveRect.left == left &&
-            canvasInteractiveRect.top == top &&
-            canvasInteractiveRect.right == right &&
-            canvasInteractiveRect.bottom == bottom
-        ) {
+    fun setCanvasInteractiveRect(left: Int, top: Int, right: Int, bottom: Int) {
+        if (canvasLeft == left && canvasTop == top && canvasRight == right && canvasBottom == bottom) {
             return
         }
-        canvasInteractiveRect.set(left, top, right, bottom)
+        canvasLeft = left
+        canvasTop = top
+        canvasRight = right
+        canvasBottom = bottom
     }
 
     fun updateSurfaceFrame(left: Int, top: Int, right: Int, bottom: Int) {
@@ -273,9 +275,13 @@ internal class RootCanvasHostLayout(
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         val action = ev.actionMasked
         if (action == MotionEvent.ACTION_DOWN) {
+            val x = ev.x.toInt()
+            val y = ev.y.toInt()
             dispatchingToCanvas = canvasInteractive &&
-                !canvasInteractiveRect.isEmpty &&
-                canvasInteractiveRect.contains(ev.x.toInt(), ev.y.toInt())
+                canvasRight > canvasLeft &&
+                canvasBottom > canvasTop &&
+                x >= canvasLeft && x < canvasRight &&
+                y >= canvasTop && y < canvasBottom
         }
         if (dispatchingToCanvas) {
             val ox = -surfaceView.left.toFloat()
@@ -593,9 +599,9 @@ private fun PTBugFinderWorkspace(
         }
     }
 
-    var previousTab by remember { mutableStateOf<AppTab?>(null) }
+    val previousTabRef = remember { arrayOfNulls<AppTab>(1) }
     LaunchedEffect(activeTab) {
-        val prev = previousTab
+        val prev = previousTabRef[0]
         if (prev != null && prev != activeTab) {
             if (prev == AppTab.SQL_PIVOT || prev == AppTab.AI_ASSISTANT) {
                 clearFocusOnTabExit()
@@ -606,7 +612,7 @@ private fun PTBugFinderWorkspace(
                 clearFocusAndHideKeyboard()
             }
         }
-        previousTab = activeTab
+        previousTabRef[0] = activeTab
     }
 
     val openDocLauncher = rememberLauncherForActivityResult(
@@ -910,7 +916,7 @@ private fun PTBugFinderWorkspace(
                             onOpenTrace = openTracePicker,
                             onOpenAppPicker = openAppPicker,
                             onCanvasActionDown = onCanvasActionDown,
-                            onCanvasRectChanged = rootHost::updateCanvasInteractiveRect,
+                            onCanvasRectChanged = rootHost::setCanvasInteractiveRect,
                             onClearFocusAndHideKeyboard = clearFocusAndHideKeyboard,
                             onTriggerSave = triggerSave,
                             onCopySelectedAppTxt = onCopySelectedAppTxt,

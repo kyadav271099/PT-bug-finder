@@ -1,20 +1,16 @@
 # Baseline Profile for PT bug finder (com.perfetto.ptbugfinder).
 # Covers cold startup, JNI native bridge loading, ViewModel trace orchestration,
-# native FrameLayout + Vulkan SurfaceView host, gesture hot paths, and Compose UI lambdas.
+# native FrameLayout + Vulkan SurfaceView host, gesture hot paths, and Compose UI/text hot paths.
 
-# Broad hot-path wildcard rules so ART AOT-compiles app & Compose UI lambdas at install time.
-HSPLcom/perfetto/ptbugfinder/PTBugFinderApp;->**(**)**
-HSPLcom/perfetto/ptbugfinder/MainActivity**;->**(**)**
-HSPLcom/perfetto/ptbugfinder/RootCanvasHostLayout**;->**(**)**
-HSPLcom/perfetto/ptbugfinder/nativebridge/**;->**(**)**
-HSPLcom/perfetto/ptbugfinder/ui/**;->**(**)**
-HSPLcom/perfetto/ptbugfinder/storage/**;->**(**)**
-HSPLcom/perfetto/ptbugfinder/compat/**;->**(**)**
-
-# Compose text measurement, layout, and rendering hot paths to eliminate Baseline JIT spikes.
+# Compose text measurement, layout, LazyColumn, and Recomposer hot paths (eliminates Baseline JIT spikes).
+HSPLandroidx/compose/foundation/text/BasicTextKt;->**(**)**
+HSPLandroidx/compose/foundation/text/modifiers/TextStringSimpleNode;->**(**)**
 HSPLandroidx/compose/foundation/text/**;->**(**)**
 HSPLandroidx/compose/ui/text/**;->**(**)**
-HSPLandroidx/compose/material3/Text**;->**(**)**
+HSPLandroidx/compose/material3/TextKt;->**(**)**
+HSPLandroidx/compose/foundation/lazy/LazyListMeasureKt;->**(**)**
+HSPLandroidx/compose/runtime/Recomposer;->**(**)**
+HSPLcom/perfetto/ptbugfinder/**;->**(**)**
 
 # Explicit class descriptors for fast startup class loading / pre-initialization.
 Lcom/perfetto/ptbugfinder/PTBugFinderApp;

@@ -61,15 +61,32 @@ struct CachedTrackOrder {
     has_logcat_virtual: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ViewportCacheKey {
+    trace_lo: i64,
+    trace_hi: i64,
+    db_track_count: i64,
+    mode: u8,
+    target_upid: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedViewportEntry {
+    query_hash: u64,
+    bytes_len: usize,
+    content_hash: u64,
+}
+
 static TRACK_ORDER_CACHE: OnceLock<Mutex<Option<CachedTrackOrder>>> = OnceLock::new();
-static LAST_VIEWPORT_HASH: OnceLock<Mutex<Option<u64>>> = OnceLock::new();
+static LAST_VIEWPORT_CACHE: OnceLock<Mutex<AHashMap<ViewportCacheKey, CachedViewportEntry>>> =
+    OnceLock::new();
 
 fn track_order_store() -> &'static Mutex<Option<CachedTrackOrder>> {
     TRACK_ORDER_CACHE.get_or_init(|| Mutex::new(None))
 }
 
-fn last_viewport_hash_store() -> &'static Mutex<Option<u64>> {
-    LAST_VIEWPORT_HASH.get_or_init(|| Mutex::new(None))
+fn last_viewport_cache_store() -> &'static Mutex<AHashMap<ViewportCacheKey, CachedViewportEntry>> {
+    LAST_VIEWPORT_CACHE.get_or_init(|| Mutex::new(AHashMap::new()))
 }
 
 #[inline]
@@ -82,6 +99,25 @@ fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
 }
 
 #[inline]
+fn hash_pod<T: Copy>(h: u64, value: &T) -> u64 {
+    let sz = size_of::<T>();
+    // SAFETY: `T` is `#[repr(C)]` POD of fixed little-endian scalar fields.
+    let src = unsafe { std::slice::from_raw_parts((value as *const T) as *const u8, sz) };
+    fnv1a_update(h, src)
+}
+
+#[inline]
+fn hash_pod_slice<T: Copy>(h: u64, items: &[T]) -> u64 {
+    if items.is_empty() {
+        return h;
+    }
+    let byte_len = items.len() * size_of::<T>();
+    // SAFETY: `T` is `#[repr(C)]` POD; slice memory is valid and initialized for `byte_len`.
+    let src = unsafe { std::slice::from_raw_parts(items.as_ptr() as *const u8, byte_len) };
+    fnv1a_update(h, src)
+}
+
+#[inline]
 fn compute_viewport_hash(
     mode: u8,
     target_upid: Option<i64>,
@@ -91,7 +127,6 @@ fn compute_viewport_hash(
     hide_empty_tracks: bool,
     db_track_count: i64,
     max_slices: usize,
-    dst_len: usize,
     flame_sig: (usize, u64),
 ) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64;
@@ -102,7 +137,6 @@ fn compute_viewport_hash(
     h = fnv1a_update(h, &win_end.to_le_bytes());
     h = fnv1a_update(h, &db_track_count.to_le_bytes());
     h = fnv1a_update(h, &(max_slices as u64).to_le_bytes());
-    h = fnv1a_update(h, &(dst_len as u64).to_le_bytes());
     h = fnv1a_update(h, &(flame_sig.0 as u64).to_le_bytes());
     fnv1a_update(h, &flame_sig.1.to_le_bytes())
 }
@@ -113,8 +147,8 @@ pub fn clear_track_order_cache() {
     if let Ok(mut guard) = track_order_store().lock() {
         *guard = None;
     }
-    if let Ok(mut guard) = last_viewport_hash_store().lock() {
-        *guard = None;
+    if let Ok(mut guard) = last_viewport_cache_store().lock() {
+        guard.clear();
     }
 }
 
@@ -892,6 +926,13 @@ pub fn export_viewport_culled(
         Some(fg) if filter.mode == VIEWPORT_MODE_FLAMEGRAPH => (fg.nodes.len(), fg.total_value.to_bits()),
         _ => (0, 0),
     };
+    let cache_key = ViewportCacheKey {
+        trace_lo,
+        trace_hi,
+        db_track_count,
+        mode: filter.mode,
+        target_upid: target_upid_opt.unwrap_or(0),
+    };
     let mut viewport_hash: u64 = 0;
 
     if filter.mode == VIEWPORT_MODE_FLAMEGRAPH {
@@ -904,12 +945,13 @@ pub fn export_viewport_culled(
             filter.hide_empty_tracks,
             db_track_count,
             max_slices,
-            dst.len(),
             flame_sig,
         );
-        if let Ok(guard) = last_viewport_hash_store().lock() {
-            if *guard == Some(viewport_hash) {
-                return Ok(0);
+        if let Ok(guard) = last_viewport_cache_store().lock() {
+            if let Some(prev) = guard.get(&cache_key) {
+                if prev.query_hash == viewport_hash && prev.bytes_len <= dst.len() {
+                    return Ok(0);
+                }
             }
         }
         // Flamegraph-only mode: skip ALL timeline SQL queries and pack compact rects (< 60 KB).
@@ -980,12 +1022,13 @@ pub fn export_viewport_culled(
             filter.hide_empty_tracks,
             db_track_count,
             max_slices,
-            dst.len(),
             flame_sig,
         );
-        if let Ok(guard) = last_viewport_hash_store().lock() {
-            if *guard == Some(viewport_hash) {
-                return Ok(0);
+        if let Ok(guard) = last_viewport_cache_store().lock() {
+            if let Some(prev) = guard.get(&cache_key) {
+                if prev.query_hash == viewport_hash && prev.bytes_len <= dst.len() {
+                    return Ok(0);
+                }
             }
         }
 
@@ -1433,6 +1476,39 @@ pub fn export_viewport_culled(
         total_content_height_px,
     };
 
+    // Hash exact serialized payload sections (excluding uninitialized alignment gap bytes)
+    // so identical viewport content is never re-uploaded to Vulkan.
+    let mut content_hash = 0xCBF2_9CE4_8422_2325u64;
+    content_hash = hash_pod(content_hash, &header);
+    content_hash = hash_pod_slice(content_hash, &tracks);
+    content_hash = hash_pod_slice(content_hash, &slices);
+    content_hash = hash_pod_slice(content_hash, &scheds);
+    content_hash = hash_pod_slice(content_hash, &states);
+    content_hash = hash_pod_slice(content_hash, &counters);
+    content_hash = hash_pod_slice(content_hash, &janks);
+    content_hash = hash_pod_slice(content_hash, &flows);
+    content_hash = hash_pod_slice(content_hash, &flame_rects);
+    content_hash = fnv1a_update(content_hash, &pool.buf);
+
+    if let Ok(mut guard) = last_viewport_cache_store().lock() {
+        if let Some(prev) = guard.get(&cache_key) {
+            if prev.bytes_len == total_bytes && prev.content_hash == content_hash {
+                return Ok(0);
+            }
+        }
+        if guard.len() > 16 {
+            guard.clear();
+        }
+        guard.insert(
+            cache_key,
+            CachedViewportEntry {
+                query_hash: viewport_hash,
+                bytes_len: total_bytes,
+                content_hash,
+            },
+        );
+    }
+
     // Write header and sections cleanly as little-endian bytes.
     write_pod(&mut dst[..size_of::<ViewportHeader>()], &header);
     write_pod_slice(&mut dst[track_offset..], &tracks);
@@ -1444,9 +1520,6 @@ pub fn export_viewport_culled(
     write_pod_slice(&mut dst[flow_offset..], &flows);
     write_pod_slice(&mut dst[flame_offset..], &flame_rects);
     dst[string_pool_offset..string_pool_offset + pool.buf.len()].copy_from_slice(&pool.buf);
-    if let Ok(mut guard) = last_viewport_hash_store().lock() {
-        *guard = Some(viewport_hash);
-    }
 
     Ok(total_bytes)
 }

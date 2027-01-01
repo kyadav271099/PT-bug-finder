@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -103,6 +104,17 @@ private val PickerMonoTitleTextStyle = TextStyle(
 private val PickerStatsTextStyle = TextStyle(
     fontSize = 10.sp,
     lineHeight = 14.sp,
+    fontWeight = FontWeight.Medium,
+    fontFamily = FontFamily.Monospace,
+)
+private val SidebarLabelTextStyle = TextStyle(
+    fontSize = 12.sp,
+    lineHeight = 16.sp,
+    fontWeight = FontWeight.Medium,
+)
+private val SidebarMonoLabelTextStyle = TextStyle(
+    fontSize = 12.sp,
+    lineHeight = 16.sp,
     fontWeight = FontWeight.Medium,
     fontFamily = FontFamily.Monospace,
 )
@@ -707,6 +719,10 @@ private fun FloatingSliceDetailsDrawer(
                         )
                         if (slice.args.isNotEmpty()) {
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            val argColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            val argTextStyle = remember(argColor) {
+                                PickerStatsTextStyle.copy(color = argColor)
+                            }
                             LazyColumn(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -718,11 +734,9 @@ private fun FloatingSliceDetailsDrawer(
                                     key = { idx, arg -> "${idx}_${arg.first}" },
                                     contentType = { _, _ -> "slice_arg" },
                                 ) { _, (k, v) ->
-                                    Text(
+                                    BasicText(
                                         text = "$k: $v",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = argTextStyle,
                                     )
                                 }
                             }
@@ -955,6 +969,12 @@ fun AndroidAppPickerSheet(
                 val defaultTextColor = MaterialTheme.colorScheme.onSurface
                 val variantTextColor = MaterialTheme.colorScheme.onSurfaceVariant
                 val primaryColor = MaterialTheme.colorScheme.primary
+                val titleSelectedStyle = remember(selectedTextColor) { PickerTitleTextStyle.copy(color = selectedTextColor) }
+                val titleDefaultStyle = remember(defaultTextColor) { PickerTitleTextStyle.copy(color = defaultTextColor) }
+                val monoTitleSelectedStyle = remember(selectedTextColor) { PickerMonoTitleTextStyle.copy(color = selectedTextColor) }
+                val monoTitleDefaultStyle = remember(defaultTextColor) { PickerMonoTitleTextStyle.copy(color = defaultTextColor) }
+                val statsDefaultStyle = remember(variantTextColor) { PickerStatsTextStyle.copy(color = variantTextColor) }
+                val statsDebugStyle = remember { PickerStatsTextStyle.copy(color = PtSemanticColors.High) }
 
                 LazyColumn(
                     modifier = Modifier
@@ -1044,9 +1064,12 @@ fun AndroidAppPickerSheet(
                                 isSelected = selectedUpid == proc.upid,
                                 selectedRowBg = selectedRowBg,
                                 defaultRowBg = defaultRowBg,
-                                selectedTextColor = selectedTextColor,
-                                defaultTextColor = defaultTextColor,
-                                variantTextColor = variantTextColor,
+                                titleSelectedStyle = titleSelectedStyle,
+                                titleDefaultStyle = titleDefaultStyle,
+                                monoTitleSelectedStyle = monoTitleSelectedStyle,
+                                monoTitleDefaultStyle = monoTitleDefaultStyle,
+                                statsDefaultStyle = statsDefaultStyle,
+                                statsDebugStyle = statsDebugStyle,
                                 primaryColor = primaryColor,
                                 onClick = { selectAndHide(proc.upid) },
                             )
@@ -1073,12 +1096,25 @@ private fun ProcessPickerRow(
     isSelected: Boolean,
     selectedRowBg: Color,
     defaultRowBg: Color,
-    selectedTextColor: Color,
-    defaultTextColor: Color,
-    variantTextColor: Color,
+    titleSelectedStyle: TextStyle,
+    titleDefaultStyle: TextStyle,
+    monoTitleSelectedStyle: TextStyle,
+    monoTitleDefaultStyle: TextStyle,
+    statsDefaultStyle: TextStyle,
+    statsDebugStyle: TextStyle,
     primaryColor: Color,
     onClick: () -> Unit,
 ) {
+    val titleStyle = if (proc.isAndroidApp) {
+        if (isSelected) monoTitleSelectedStyle else monoTitleDefaultStyle
+    } else {
+        if (isSelected) titleSelectedStyle else titleDefaultStyle
+    }
+    val statsText = remember(proc.formattedStats, proc.pid, proc.sliceCount, proc.frameCount) {
+        proc.formattedStats.ifEmpty {
+            "PID ${proc.pid} · ${proc.sliceCount} slices · ${proc.frameCount} frames"
+        }
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1095,19 +1131,15 @@ private fun ProcessPickerRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
+            BasicText(
                 text = proc.primaryLabel,
-                style = if (proc.isAndroidApp) PickerMonoTitleTextStyle else PickerTitleTextStyle,
-                color = if (isSelected) selectedTextColor else defaultTextColor,
+                style = titleStyle,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = proc.formattedStats.ifEmpty {
-                    "PID ${proc.pid} · ${proc.sliceCount} slices · ${proc.frameCount} frames"
-                },
-                style = PickerStatsTextStyle,
-                color = if (proc.isDebuggable) PtSemanticColors.High else variantTextColor,
+            BasicText(
+                text = statsText,
+                style = if (proc.isDebuggable) statsDebugStyle else statsDefaultStyle,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1223,6 +1255,17 @@ private fun TrackSidebarPane(
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 )
             }
+            val selBg = MaterialTheme.colorScheme.primaryContainer
+            val defBg = MaterialTheme.colorScheme.surfaceContainer
+            val selFg = MaterialTheme.colorScheme.onPrimaryContainer
+            val defFg = MaterialTheme.colorScheme.onSurface
+            val varFg = MaterialTheme.colorScheme.onSurfaceVariant
+            val sTitleSel = remember(selFg) { SidebarLabelTextStyle.copy(color = selFg) }
+            val sTitleDef = remember(defFg) { SidebarLabelTextStyle.copy(color = defFg) }
+            val sMonoSel = remember(selFg) { SidebarMonoLabelTextStyle.copy(color = selFg) }
+            val sMonoDef = remember(defFg) { SidebarMonoLabelTextStyle.copy(color = defFg) }
+            val sStats = remember(varFg) { PickerStatsTextStyle.copy(color = varFg) }
+
             LazyColumn(
                 modifier = Modifier
                     .weight(1f)
@@ -1230,43 +1273,70 @@ private fun TrackSidebarPane(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 item(key = "proc_all", contentType = "proc_all") {
-                    FilterChip(
-                        selected = selectedUpid == null,
-                        onClick = { onSelectProcess(null) },
-                        shape = FlatCardShape,
-                        label = { Text("All processes") },
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("proc_all_chip"),
-                    )
+                    val isSelected = selectedUpid == null
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .background(if (isSelected) selBg else defBg, FlatCardShape)
+                            .clickable(
+                                interactionSource = null,
+                                indication = null,
+                                onClick = { onSelectProcess(null) },
+                            )
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                            .testTag("proc_all_chip"),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        BasicText(
+                            text = "All processes",
+                            style = if (isSelected) sTitleSel else sTitleDef,
+                            maxLines = 1,
+                        )
+                    }
                 }
                 items(
                     items = visibleProcesses,
                     key = { it.upid },
-                    contentType = { "proc_chip" },
+                    contentType = { "proc_row" },
                 ) { proc ->
-                    FilterChip(
-                        selected = selectedUpid == proc.upid,
-                        onClick = { onSelectProcess(proc.upid) },
-                        shape = FlatCardShape,
-                        label = {
-                            Column {
-                                Text(
-                                    text = proc.primaryLabel,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    fontFamily = if (proc.isAndroidApp) FontFamily.Monospace else FontFamily.Default,
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                                Text(
-                                    text = proc.compactStats.ifEmpty {
-                                        "PID ${proc.pid} · ${proc.sliceCount}s · ${proc.frameCount}f"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1,
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    )
+                    val isSelected = selectedUpid == proc.upid
+                    val labelStyle = if (proc.isAndroidApp) {
+                        if (isSelected) sMonoSel else sMonoDef
+                    } else {
+                        if (isSelected) sTitleSel else sTitleDef
+                    }
+                    val compactText = remember(proc.compactStats, proc.pid, proc.sliceCount, proc.frameCount) {
+                        proc.compactStats.ifEmpty {
+                            "PID ${proc.pid} · ${proc.sliceCount}s · ${proc.frameCount}f"
+                        }
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .background(if (isSelected) selBg else defBg, FlatCardShape)
+                            .clickable(
+                                interactionSource = null,
+                                indication = null,
+                                onClick = { onSelectProcess(proc.upid) },
+                            )
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        BasicText(
+                            text = proc.primaryLabel,
+                            style = labelStyle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        BasicText(
+                            text = compactText,
+                            style = sStats,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }

@@ -25,8 +25,9 @@ constexpr std::uint32_t kHeaderFlagFlamegraphOnly = 1u;
 
 constexpr double kPxFixedScale = 1024.0;
 constexpr double kLogZoomFixedScale = 1'048'576.0;
-constexpr float kFlingStopSpeedPxS = 40.0f;
-constexpr double kCameraChangeThresholdPx = 0.25;
+constexpr float kFlingStopSpeedPxS = 55.0f;
+constexpr float kPanMicroJitterDeadbandPx = 0.5f;
+constexpr double kCameraChangeThresholdPx = 0.5;
 
 inline std::uint64_t fnv1a_hash64(const void* data, std::size_t len) noexcept {
     const auto* bytes = static_cast<const std::uint8_t*>(data);
@@ -1047,26 +1048,30 @@ bool TimelineController::drain_pending_inputs() noexcept {
     if (dx_fp != 0 || dy_fp != 0) {
         const float dx_px = static_cast<float>(static_cast<double>(dx_fp) / kPxFixedScale);
         const float dy_px = static_cast<float>(static_cast<double>(dy_fp) / kPxFixedScale);
-        flinging_ = false;
-        focusing_ = false;
-        if (!flame_mode && dx_px != 0.0f) {
-            const float chart_w = std::max(1.0f, viewport_w_ - header_w_);
-            const std::int64_t trace_span = has_timeline_bounds_
-                ? std::max<std::int64_t>(kMinZoomSpanNs, trace_end_ns_ - trace_start_ns_)
-                : std::max<std::int64_t>(kMinZoomSpanNs, view_end_ns_ - view_start_ns_);
-            const std::int64_t span = std::clamp(view_end_ns_ - view_start_ns_, kMinZoomSpanNs, trace_span);
-            const auto dt_ns = static_cast<std::int64_t>(
-                (static_cast<double>(dx_px) / static_cast<double>(chart_w)) * static_cast<double>(span)
-            );
-            const std::int64_t max_start = std::max(trace_start_ns_, trace_end_ns_ - span);
-            view_start_ns_ = std::clamp(view_start_ns_ + dt_ns, trace_start_ns_, max_start);
-            view_end_ns_ = view_start_ns_ + span;
+        if (!flinging_ && std::hypot(dx_px, dy_px) < kPanMicroJitterDeadbandPx) {
+            // Ignore sub-0.5 px micro-jitter pan deltas when not actively flinging.
+        } else {
+            flinging_ = false;
+            focusing_ = false;
+            if (!flame_mode && dx_px != 0.0f) {
+                const float chart_w = std::max(1.0f, viewport_w_ - header_w_);
+                const std::int64_t trace_span = has_timeline_bounds_
+                    ? std::max<std::int64_t>(kMinZoomSpanNs, trace_end_ns_ - trace_start_ns_)
+                    : std::max<std::int64_t>(kMinZoomSpanNs, view_end_ns_ - view_start_ns_);
+                const std::int64_t span = std::clamp(view_end_ns_ - view_start_ns_, kMinZoomSpanNs, trace_span);
+                const auto dt_ns = static_cast<std::int64_t>(
+                    (static_cast<double>(dx_px) / static_cast<double>(chart_w)) * static_cast<double>(span)
+                );
+                const std::int64_t max_start = std::max(trace_start_ns_, trace_end_ns_ - span);
+                view_start_ns_ = std::clamp(view_start_ns_ + dt_ns, trace_start_ns_, max_start);
+                view_end_ns_ = view_start_ns_ + span;
+            }
+            if (dy_px != 0.0f) {
+                scroll_y_ += dy_px;
+                clamp_vertical_scroll_locked();
+            }
+            snapshot_changed = true;
         }
-        if (dy_px != 0.0f) {
-            scroll_y_ += dy_px;
-            clamp_vertical_scroll_locked();
-        }
-        snapshot_changed = true;
     }
 
     if (has_zoom && zoom_log_fp != 0 && !flame_mode) {

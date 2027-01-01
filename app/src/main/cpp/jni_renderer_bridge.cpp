@@ -251,7 +251,7 @@ public:
             ok = submit_viewport_fallback(data, len);
         }
 
-        if (ok) {
+        if (ok && (local_renderer == nullptr || local_renderer->has_pending_viewport_buffer())) {
             wake_fast();
         }
         return ok;

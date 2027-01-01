@@ -18,6 +18,8 @@ use crate::models::{
 const SLICE_LOOKBACK_NS: i64 = 15_000_000_000;
 const STATE_LOOKBACK_NS: i64 = 30_000_000_000;
 const BG_FREEZE_TAIL_WINDOW_NS: i64 = 5_000_000_000;
+const BG_TEARDOWN_FRAME_WINDOW_NS: i64 = 4_000_000_000;
+const COMPOSE_NESTED_TOLERANCE_NS: i64 = 2_000_000;
 const MAX_TRACK_IN_CLAUSE: usize = 500;
 
 #[derive(Clone, Copy)]
@@ -496,7 +498,10 @@ fn dedup_findings(sorted: Vec<BugFinding>) -> Vec<BugFinding> {
                 .map(|spans| {
                     spans
                         .iter()
-                        .any(|&(p_start, p_end)| p_start <= f.ts_ns && f_end <= p_end)
+                        .any(|&(p_start, p_end)| {
+                            f.ts_ns >= p_start.saturating_sub(COMPOSE_NESTED_TOLERANCE_NS)
+                                && f_end <= p_end.saturating_add(COMPOSE_NESTED_TOLERANCE_NS)
+                        })
                 })
                 .unwrap_or(false);
             if covered_by_recomposer {
@@ -595,14 +600,18 @@ pub fn classify_finding_sub_kind(f: &BugFinding) -> &'static str {
         "ANR & Main-Thread Stalls" => {
             if rc.contains("D-state") || t.contains("D-state") || t.contains("I/O stall") {
                 "d_state_io"
+            } else if rc.contains("Background Teardown Frame Stall")
+                || t.contains("Background Teardown Frame Stall")
+                || rc.contains("Background Freeze")
+                || t.contains("Background Freeze")
+            {
+                "ui_sleep_block"
             } else if t.contains("Choreographer#doFrame") || t.contains("MessageQueue") {
                 "slow_doframe"
             } else if rc.contains("Monitor/Lock Contention") || t.contains("monitor contention") {
                 "lock_contention"
             } else if rc.contains("Sleeping")
-                || rc.contains("Background Freeze")
                 || t.contains("Visible Freeze")
-                || t.contains("Background Freeze")
                 || t.contains("ANR Risk")
             {
                 "ui_sleep_block"
@@ -882,6 +891,7 @@ fn detect_anrs_and_main_thread_stalls(
         }
     }
 
+    let mut teardown_frame_sids: AHashSet<i64> = AHashSet::new();
     // Step 3: Replace the slow correlated EXISTS scan over thread_state with a two-phase
     // indexed lookup: top 200 long active main/RenderThread slices -> idx_state_utid_ts overlap.
     if !cand_utids.is_empty() {
@@ -959,6 +969,52 @@ fn detect_anrs_and_main_thread_stalls(
             active_slices.truncate(200);
         }
 
+        let mut teardown_spans_by_upid: AHashMap<Option<i64>, Vec<(i64, i64)>> = AHashMap::new();
+        if !active_slices.is_empty() && !track_ids.is_empty() && scope.trace_max_ts > 0 {
+            let tail_lo = scope.trace_max_ts.saturating_sub(BG_TEARDOWN_FRAME_WINDOW_NS);
+            let tail_seek_lo = tail_lo.saturating_sub(SLICE_LOOKBACK_NS);
+            for chunk in track_ids.chunks(250) {
+                let tr_csv = chunk
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let td_sql = format!(
+                    "SELECT s.ts, s.dur, tr.utid
+                     FROM slice s
+                     JOIN track tr ON tr.id = s.track_id
+                     WHERE s.track_id IN ({tr_csv})
+                       AND COALESCE(s.is_incomplete, 0) = 0
+                       AND s.ts >= {tail_seek_lo}
+                       AND (s.ts + s.dur) > {tail_lo}
+                       AND (
+                            s.name LIKE '%setSurface%'
+                            OR s.name LIKE '%clearBuffersForDisconnectLocked%'
+                            OR s.name LIKE '%activityStop%'
+                       )
+                     LIMIT 64"
+                );
+                if let Ok(mut tstmt) = conn.prepare(&td_sql) {
+                    if let Ok(mut trows) = tstmt.query([]) {
+                        while let Ok(Some(r)) = trows.next() {
+                            if let (Ok(ts), Ok(dur), Ok(utid)) = (
+                                r.get::<_, i64>(0),
+                                r.get::<_, i64>(1),
+                                r.get::<_, i64>(2),
+                            ) {
+                                if let Some(ct) = cand_threads.get(&utid) {
+                                    teardown_spans_by_upid
+                                        .entry(ct.upid)
+                                        .or_default()
+                                        .push((ts, ts.saturating_add(dur.max(0))));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if !active_slices.is_empty() {
             let mut ov_stmt = conn.prepare(
                 "SELECT ts, dur, state, io_wait
@@ -1004,8 +1060,20 @@ fn detect_anrs_and_main_thread_stalls(
                         || s_name.contains("clientTransactionExecuted");
                     let in_final_5s = scope.trace_max_ts > 0
                         && ev_ts >= scope.trace_max_ts.saturating_sub(BG_FREEZE_TAIL_WINDOW_NS);
+                    let in_final_4s = scope.trace_max_ts > 0
+                        && ev_ts >= scope.trace_max_ts.saturating_sub(BG_TEARDOWN_FRAME_WINDOW_NS);
+                    let is_doframe_teardown = !is_io
+                        && s_name.contains("Choreographer#doFrame")
+                        && in_final_4s
+                        && teardown_spans_by_upid
+                            .get(&ct.upid)
+                            .map(|spans| spans.iter().any(|&(t0, t1)| t0 < s_end && t1 > s_ts))
+                            .unwrap_or(false);
+                    if is_doframe_teardown {
+                        teardown_frame_sids.insert(sid);
+                    }
                     let is_bg_freeze = !is_io && is_bg_teardown_slice && in_final_5s;
-                    let severity = if is_bg_freeze {
+                    let severity = if is_doframe_teardown || is_bg_freeze {
                         Severity::Medium
                     } else if is_io || ov_dur >= 500_000_000 {
                         Severity::Critical
@@ -1014,6 +1082,8 @@ fn detect_anrs_and_main_thread_stalls(
                     };
                     let cause_label = if is_io {
                         "D-state Uninterruptible I/O"
+                    } else if is_doframe_teardown {
+                        "Background Teardown Frame Stall"
                     } else if is_bg_freeze {
                         "Background Freeze / Lifecycle Teardown"
                     } else {
@@ -1021,6 +1091,8 @@ fn detect_anrs_and_main_thread_stalls(
                     };
                     let title = if is_io {
                         format!("UI/Render I/O stall {ms:.1} ms inside '{s_name}'")
+                    } else if is_doframe_teardown {
+                        format!("Background Teardown Frame Stall: '{s_name}' ({ms:.1} ms)")
                     } else if is_bg_freeze {
                         format!("Background Freeze / Lifecycle Teardown: UI blocked {ms:.1} ms inside '{s_name}'")
                     } else if ov_dur >= 5_000_000_000 {
@@ -1028,7 +1100,12 @@ fn detect_anrs_and_main_thread_stalls(
                     } else {
                         format!("Visible Freeze: UI blocked {ms:.1} ms inside '{s_name}'")
                     };
-                    let evidence_summary = if is_bg_freeze {
+                    let evidence_summary = if is_doframe_teardown {
+                        format!(
+                            "Process '{}' thread '{}' ({}) spent {ms:.2} ms in '{state}' (io_wait={io_wait}) inside '{s_name}' during the final 4s overlapping surface/activity teardown.",
+                            ct.pkg, ct.display_thread, ct.tname
+                        )
+                    } else if is_bg_freeze {
                         format!(
                             "Process '{}' thread '{}' ({}) spent {ms:.2} ms in '{state}' (io_wait={io_wait}) inside background-teardown slice '{s_name}' in the final 5s of the trace (likely Android Cached App Freezer suspension on backgrounding).",
                             ct.pkg, ct.display_thread, ct.tname
@@ -1041,6 +1118,8 @@ fn detect_anrs_and_main_thread_stalls(
                     };
                     let improvement_action = if is_io {
                         "Move file, SQLite, SharedPreferences/DataStore, and asset reads off Dispatchers.Main onto Dispatchers.IO.".into()
+                    } else if is_doframe_teardown {
+                        "Occurs during surface/activity teardown; ensure onPause()/surfaceDestroyed() pause rendering without blocking the main thread.".into()
                     } else if is_bg_freeze {
                         "Likely Android app-freezer suspension during backgrounding; keep Activity.onStop() strictly lock-free and avoid blocking IPC/disk work during IME or lifecycle teardown.".into()
                     } else {
@@ -1086,6 +1165,7 @@ fn detect_anrs_and_main_thread_stalls(
          WHERE s.dur >= 16600000 AND s.dur <= {max_dur}
            AND COALESCE(s.is_incomplete, 0) = 0
            {sf_extra}
+           AND s.name NOT LIKE 'Choreographer#doFrame - resynced%'
            AND (s.name LIKE '%Choreographer#doFrame%' OR s.name LIKE '%monitor contention%' OR s.name LIKE '%MessageQueue%')
          ORDER BY s.dur DESC LIMIT 40"
     );
@@ -1096,6 +1176,11 @@ fn detect_anrs_and_main_thread_stalls(
         let ts: i64 = r.get(1)?;
         let dur: i64 = r.get(2)?;
         let name: String = r.get(3)?;
+        if name.starts_with("Choreographer#doFrame - resynced")
+            || teardown_frame_sids.contains(&sid)
+        {
+            continue;
+        }
         let tname: String = r.get(4)?;
         let tid: i32 = r.get(5)?;
         let upid: Option<i64> = r.get::<_, Option<i64>>(6)?.filter(|&u| u > 0);
@@ -1676,8 +1761,14 @@ fn detect_memory_leaks_and_gc(
          HAVING COUNT(*) >= 3"
     );
     let mut stmt = conn.prepare(&msql)?;
+    let mut start_stmt =
+        conn.prepare("SELECT value FROM counter WHERE track_id = ?1 ORDER BY ts ASC LIMIT 1")?;
+    let mut end_stmt =
+        conn.prepare("SELECT value FROM counter WHERE track_id = ?1 ORDER BY ts DESC LIMIT 1")?;
     let mut rows = stmt.query([])?;
+    let mb = 1024.0 * 1024.0;
     while let Some(r) = rows.next()? {
+        let track_id: i64 = r.get(0)?;
         let metric: String = r.get(1)?;
         let upid: Option<i64> = r.get::<_, Option<i64>>(2)?.filter(|&u| u > 0);
         let pkg: String = r.get(3)?;
@@ -1685,15 +1776,34 @@ fn detect_memory_leaks_and_gc(
         let max_v: f64 = r.get(5)?;
         let t0: i64 = r.get(6)?;
         let t1: i64 = r.get(7)?;
-        let delta_mb = (max_v - min_v) / (1024.0 * 1024.0);
-        let max_mb = max_v / (1024.0 * 1024.0);
+        let start_v: f64 = start_stmt
+            .query_row(params![track_id], |sr| sr.get(0))
+            .unwrap_or(min_v);
+        let end_v: f64 = end_stmt
+            .query_row(params![track_id], |er| er.get(0))
+            .unwrap_or(max_v);
+        let peak_delta_mb = (max_v - min_v) / mb;
+        let net_retained_mb = (end_v - start_v) / mb;
+        let reclaimed_mb = (max_v - end_v) / mb;
+        let start_mb = start_v / mb;
+        let end_mb = end_v / mb;
+        let max_mb = max_v / mb;
 
-        if delta_mb >= 24.0 {
+        if peak_delta_mb >= 50.0
+            && reclaimed_mb >= 0.40 * peak_delta_mb
+            && net_retained_mb < 80.0
+        {
             out.push(BugFinding {
                 id: String::new(),
-                severity: if delta_mb >= 100.0 { Severity::Critical } else { Severity::High },
+                severity: if peak_delta_mb >= 100.0 {
+                    Severity::Medium
+                } else {
+                    Severity::Low
+                },
                 category: String::from("Memory Leaks & GC Pressure"),
-                title: format!("Sustained {metric} growth in '{pkg}' (+{delta_mb:.1} MB)"),
+                title: format!(
+                    "Transient {metric} spike in '{pkg}' (+{peak_delta_mb:.1} MB peak, {net_retained_mb:+.1} MB net)"
+                ),
                 ts_ns: t0,
                 dur_ns: (t1 - t0).max(0),
                 thread_name: pkg.clone(),
@@ -1701,7 +1811,54 @@ fn detect_memory_leaks_and_gc(
                 slice_id: None,
                 upid,
                 package_name: pkg.clone(),
-                evidence_summary: format!("{metric} climbed from {:.1} MB to {max_mb:.1} MB (+{delta_mb:.1} MB) without reclamation.", min_v / (1024.0 * 1024.0)),
+                evidence_summary: format!(
+                    "{metric} spiked from {start_mb:.1} MB to {max_mb:.1} MB (+{peak_delta_mb:.1} MB peak) then reclaimed {reclaimed_mb:.1} MB to {end_mb:.1} MB (net {net_retained_mb:+.1} MB)."
+                ),
+                root_cause: "Temporary allocation burst or cache/index working set that was subsequently reclaimed.".into(),
+                improvement_action: "Consider tightening transient buffer or staging thresholds if peak approaches device headroom; memory was reclaimed cleanly.".into(),
+                formatted_time: String::new(),
+                formatted_dur: String::new(),
+                short_subtitle: String::new(),
+            });
+        } else if net_retained_mb >= 100.0 && reclaimed_mb < 0.30 * peak_delta_mb {
+            out.push(BugFinding {
+                id: String::new(),
+                severity: Severity::Critical,
+                category: String::from("Memory Leaks & GC Pressure"),
+                title: format!("Sustained {metric} leak in '{pkg}' ({net_retained_mb:+.1} MB net)"),
+                ts_ns: t0,
+                dur_ns: (t1 - t0).max(0),
+                thread_name: pkg.clone(),
+                tid: 0,
+                slice_id: None,
+                upid,
+                package_name: pkg.clone(),
+                evidence_summary: format!(
+                    "{metric} climbed from {start_mb:.1} MB to {max_mb:.1} MB and ended at {end_mb:.1} MB (net {net_retained_mb:+.1} MB, reclaimed {reclaimed_mb:.1} MB) without reclamation."
+                ),
+                root_cause: "Possible retained reference leak, unbounded cache, or large bitmap/buffer allocation without eviction.".into(),
+                improvement_action: "Capture a heap graph, inspect dominator classes, release bitmaps/listeners in Lifecycle onStop/onDestroy, and bound LRU caches.".into(),
+                formatted_time: String::new(),
+                formatted_dur: String::new(),
+                short_subtitle: String::new(),
+            });
+        } else if net_retained_mb >= 24.0 && reclaimed_mb < 0.40 * peak_delta_mb {
+            out.push(BugFinding {
+                id: String::new(),
+                severity: Severity::High,
+                category: String::from("Memory Leaks & GC Pressure"),
+                title: format!("Sustained {metric} growth in '{pkg}' ({net_retained_mb:+.1} MB net)"),
+                ts_ns: t0,
+                dur_ns: (t1 - t0).max(0),
+                thread_name: pkg.clone(),
+                tid: 0,
+                slice_id: None,
+                upid,
+                package_name: pkg.clone(),
+                evidence_summary: format!(
+                    "{metric} climbed from {start_mb:.1} MB to {end_mb:.1} MB (peak {max_mb:.1} MB, reclaimed {reclaimed_mb:.1} MB, min {:.1} MB).",
+                    min_v / mb
+                ),
                 root_cause: "Possible retained reference leak, unbounded cache, or large bitmap/buffer allocation without eviction.".into(),
                 improvement_action: "Capture a heap graph, inspect dominator classes, release bitmaps/listeners in Lifecycle onStop/onDestroy, and bound LRU caches.".into(),
                 formatted_time: String::new(),

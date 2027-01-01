@@ -40,6 +40,51 @@ inline bool is_flamegraph_packet(const proto::ViewportHeader& hdr) noexcept {
             hdr.jank_count == 0u &&
             hdr.flame_count > 0u);
 }
+
+inline std::uint64_t fnv1a_header_and_sampled_payload_hash64(const void* data, std::size_t total_len) noexcept {
+    constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
+    constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
+    constexpr std::size_t kHeaderSize = sizeof(proto::ViewportHeader);
+    constexpr std::size_t kSampleTarget = 512u;
+    constexpr std::size_t kTailBytes = 64u;
+
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    std::uint64_t h = kFnvOffset;
+    auto mix_byte = [&h](std::uint8_t b) noexcept {
+        h ^= static_cast<std::uint64_t>(b);
+        h *= kFnvPrime;
+    };
+
+    h ^= static_cast<std::uint64_t>(total_len);
+    h *= kFnvPrime;
+
+    const std::size_t hdr_len = std::min(total_len, kHeaderSize);
+    for (std::size_t i = 0; i < hdr_len; ++i) {
+        mix_byte(bytes[i]);
+    }
+    if (total_len <= kHeaderSize) {
+        return h;
+    }
+
+    const std::size_t payload_len = total_len - kHeaderSize;
+    const std::uint8_t* payload = bytes + kHeaderSize;
+    if (payload_len <= kSampleTarget) {
+        for (std::size_t i = 0; i < payload_len; ++i) {
+            mix_byte(payload[i]);
+        }
+        return h;
+    }
+
+    const std::size_t stride = std::max<std::size_t>(1u, payload_len / kSampleTarget);
+    for (std::size_t i = 0; i < payload_len; i += stride) {
+        mix_byte(payload[i]);
+    }
+    const std::size_t tail_start = payload_len > kTailBytes ? (payload_len - kTailBytes) : 0u;
+    for (std::size_t i = tail_start; i < payload_len; ++i) {
+        mix_byte(payload[i]);
+    }
+    return h;
+}
 } // namespace
 
 VkRenderer::VkRenderer(VkContext& ctx, const font::AtlasData& atlas)
@@ -103,6 +148,7 @@ void VkRenderer::verify_and_log_render_thread_name(const char* phase) noexcept {
 }
 
 void VkRenderer::on_render_mode_switched(std::int32_t mode) noexcept {
+    current_mode_.store(mode, std::memory_order_release);
     reset_backpressure_state();
     __android_log_print(
         ANDROID_LOG_INFO, kTag,
@@ -1151,6 +1197,17 @@ bool VkRenderer::submit_viewport_buffer(
         return false;
     }
 
+    const bool is_flame_buf = is_flamegraph_packet(pre_view.header);
+    const std::int32_t effective_mode = is_flame_buf ? 1 : current_mode_.load(std::memory_order_acquire);
+    const std::uint64_t packet_hash = fnv1a_header_and_sampled_payload_hash64(data, pre_view.size);
+    if (has_last_uploaded_ &&
+        pre_view.size == last_uploaded_len_ &&
+        packet_hash == last_uploaded_hash_ &&
+        effective_mode == last_uploaded_mode_ &&
+        is_flame_buf == last_uploaded_flame_mode_) {
+        return true;
+    }
+
     // Pick a free staging slot guaranteed not owned by TimelineController or in-flight drain.
     std::uint32_t write_idx = kNoStagingSlot;
     {
@@ -1185,10 +1242,15 @@ bool VkRenderer::submit_viewport_buffer(
         has_pending_viewport_.store(true, std::memory_order_release);
     }
 
+    has_last_uploaded_ = true;
+    last_uploaded_len_ = pre_view.size;
+    last_uploaded_hash_ = packet_hash;
+    last_uploaded_mode_ = effective_mode;
+    last_uploaded_flame_mode_ = is_flame_buf;
+
     // Rate-limit info log strictly to: first upload, Timeline <-> Flamegraph mode switch,
     // or >= 3.0 seconds elapsed since previous upload log.
     const auto now = std::chrono::steady_clock::now();
-    const bool is_flame_buf = is_flamegraph_packet(pre_view.header);
     const bool mode_switched = has_logged_upload_ && (is_flame_buf != last_logged_flame_mode_);
     const bool interval_elapsed = has_logged_upload_ &&
         ((now - last_upload_log_time_) >= std::chrono::milliseconds(3000));
@@ -1343,6 +1405,11 @@ void VkRenderer::shutdown() noexcept {
     initialized_ = false;
     render_thread_name_verified_ = false;
     last_submitted_slot_ = -1;
+    has_last_uploaded_ = false;
+    last_uploaded_len_ = 0u;
+    last_uploaded_hash_ = 0u;
+    last_uploaded_mode_ = -1;
+    last_uploaded_flame_mode_ = false;
     reset_backpressure_state();
 }
 

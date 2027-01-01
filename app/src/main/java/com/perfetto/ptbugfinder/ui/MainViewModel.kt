@@ -1456,6 +1456,11 @@ class MainViewModel(
                     written = NativeRustBridge.nativePopulateViewportBuffer(handle, req, viewportBuffer)
                 }
             }
+            if (written == 0) {
+                // Rust confirmed identical viewport payload: skip redundant upload/staging completely.
+                lastViewportKey = newKey
+                return
+            }
             if (written > 0 && written <= viewportBuffer.capacity()) {
                 viewportBuffer.position(0)
                 viewportBuffer.limit(written)
