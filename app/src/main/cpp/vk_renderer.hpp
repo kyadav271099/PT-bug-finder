@@ -15,8 +15,9 @@
 namespace ptbf::vk {
 
 inline constexpr std::uint32_t kMaxFramesInFlight = 1u;
-inline constexpr std::uint64_t kAcquireTimeoutNs = 12'000'000ULL; // 12 ms non-blocking acquire timeout
-inline constexpr std::uint64_t kFenceTimeoutNs = 12'000'000ULL;   // 12 ms non-blocking fence timeout
+inline constexpr std::uint64_t kAcquireTimeoutNs = 8'000'000ULL;  // 8 ms non-blocking acquire timeout
+inline constexpr std::uint64_t kFenceTimeoutNs = 8'000'000ULL;    // 8 ms non-blocking fence timeout
+inline constexpr double kAcquireBackpressureThresholdMs = 4.5;    // >4.5 ms acquire skips next vsync
 inline constexpr std::int64_t kPresentBackpressureThresholdNs = 8'000'000LL; // 8 ms present backpressure cutoff
 
 struct PushConstants {
@@ -92,15 +93,45 @@ public:
     /// Seamless TIMELINE <-> FLAMEGRAPH switch keeping swapchain, pipelines, SSBOs, and font atlas intact.
     void on_render_mode_switched(std::int32_t mode) noexcept;
 
-    /// Resets transient present-backpressure state on surface attach/detach.
+    /// Registers lock-free pause/detach abort flags checked immediately before/after acquire and before present.
+    void set_abort_flags(
+        const std::atomic<bool>* detach_requested,
+        const std::atomic<bool>* render_paused
+    ) noexcept {
+        abort_detach_requested_ = detach_requested;
+        abort_render_paused_ = render_paused;
+    }
+
+    /// Resets transient acquire/present backpressure state on surface attach/detach.
     void reset_backpressure_state() noexcept;
     [[nodiscard]] std::int64_t last_present_duration_ns() const noexcept { return last_present_duration_ns_; }
-    [[nodiscard]] bool is_backpressure_skip_pending() const noexcept { return skip_next_present_for_backpressure_; }
+    [[nodiscard]] double last_acquire_duration_ms() const noexcept { return last_acquire_duration_ms_; }
+    [[nodiscard]] std::uint32_t backpressure_skip_vsyncs() const noexcept { return backpressure_skip_vsyncs_; }
+    [[nodiscard]] bool is_backpressure_skip_pending() const noexcept {
+        return skip_next_present_for_backpressure_ || backpressure_skip_vsyncs_ > 0u;
+    }
+    /// Consumes one adaptive BLAST backpressure skip vsync; returns true if the caller should drain
+    /// touch atomics on this vsync WITHOUT calling vkAcquireNextImageKHR or vkQueuePresentKHR.
+    bool consume_backpressure_skip_vsync() noexcept {
+        if (backpressure_skip_vsyncs_ > 0u) {
+            --backpressure_skip_vsyncs_;
+            skip_next_present_for_backpressure_ = (backpressure_skip_vsyncs_ > 0u);
+            last_present_duration_ns_ = 0;
+            return true;
+        }
+        if (skip_next_present_for_backpressure_) {
+            skip_next_present_for_backpressure_ = false;
+            last_present_duration_ns_ = 0;
+            return true;
+        }
+        return false;
+    }
 
-    /// Uploads geometry and submits one frame using strict 1-frame-in-flight 12 ms fence/acquire
-    /// timeouts and >8 ms vkQueuePresentKHR backpressure skipping. Callers MUST gate submissions
-    /// on AChoreographer vsync ticks and `scene_generation() != last_presented_generation_`
-    /// so at most one frame per vsync is presented and idle surfaces submit zero frames.
+    /// Uploads geometry and submits one frame using strict 1-frame-in-flight 8 ms fence/acquire
+    /// timeouts, adaptive >4.5 ms acquire / >8 ms present backpressure skipping, and immediate
+    /// abort on detachRequested_/renderPaused_. Callers MUST gate submissions on AChoreographer
+    /// vsync ticks and `scene_generation() != last_presented_generation_` so at most one frame
+    /// per vsync is presented and idle surfaces submit zero frames.
     FrameRenderStatus render_frame_ex(
         const timeline::FrameGeometry& geom,
         float time_sec,
@@ -180,7 +211,11 @@ private:
     std::uint32_t frame_index_ = 0;
     int last_submitted_slot_ = -1;
     std::int64_t last_present_duration_ns_ = 0;
+    double last_acquire_duration_ms_ = 0.0;
+    std::uint32_t backpressure_skip_vsyncs_ = 0u;
     bool skip_next_present_for_backpressure_ = false;
+    const std::atomic<bool>* abort_detach_requested_ = nullptr;
+    const std::atomic<bool>* abort_render_paused_ = nullptr;
     bool initialized_ = false;
     bool render_thread_name_verified_ = false;
 

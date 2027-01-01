@@ -20,7 +20,8 @@ pub const CLIPBOARD_MAX_BYTES: usize = 350_000;
 const ENRICHMENT_BUDGET_MS: u64 = 1_000;
 const PER_FINDING_BUDGET_MS: u64 = 35;
 const MAX_ENRICHED_FINDINGS: usize = 25;
-const THREAD_STATE_LOOKBACK_NS: i64 = 2_000_000_000;
+const THREAD_STATE_LOOKBACK_NS: i64 = 30_000_000_000;
+const SLICE_ENCLOSING_LOOKBACK_NS: i64 = 15_000_000_000;
 pub const CLIPBOARD_TRUNCATION_FOOTER: &str =
     "\n[Truncated for Android clipboard limit — use Save (.txt) for full unlimited report]";
 
@@ -1174,21 +1175,14 @@ fn write_app_executive_profile(
             |r| r.get(0),
         )
         .unwrap_or(0);
-    let mut main_run_ns = 0i64;
     let mut main_ts_run_ns = 0i64;
     let mut main_runnable_ns = 0i64;
     let mut main_sleep_ns = 0i64;
     let mut main_io_ns = 0i64;
     let main_utid = resolve_main_utid(conn, upid);
     if let Some(m_utid) = main_utid {
-        // Prefer kernel sched rows for accurate main-thread Running CPU time.
-        main_run_ns = conn
-            .query_row(
-                "SELECT COALESCE(SUM(dur), 0) FROM sched WHERE utid = ?1 AND dur > 0",
-                params![m_utid],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0);
+        // Compute Running/Runnable/Sleeping/IO-Wait in ONE indexed scan on idx_state_utid_ts(utid, ts)
+        // instead of full-scanning the unindexed `sched(utid)` table.
         if let Ok(mut stmt) = conn.prepare(
             "SELECT state, io_wait, COALESCE(SUM(dur), 0)
              FROM thread_state
@@ -1228,10 +1222,8 @@ fn write_app_executive_profile(
                 }
             };
         }
-        if main_run_ns == 0 && main_ts_run_ns > 0 {
-            main_run_ns = main_ts_run_ns;
-        }
     }
+    let main_run_ns = main_ts_run_ns;
     log::info!(
         "Executive profile upid={upid} main_utid={main_utid:?}: running={:.1}ms runnable={:.1}ms sleeping={:.1}ms io_wait={:.1}ms",
         main_run_ns as f64 / 1_000_000.0,
@@ -1440,7 +1432,6 @@ struct TablePresence {
     has_binder: bool,
     has_args: bool,
     has_frames: bool,
-    has_sched: bool,
     has_thread_state: bool,
     has_counters: bool,
 }
@@ -1457,15 +1448,14 @@ impl TablePresence {
             has_binder: has_row("SELECT EXISTS(SELECT 1 FROM binder_txns LIMIT 1)"),
             has_args: has_row("SELECT EXISTS(SELECT 1 FROM args LIMIT 1)"),
             has_frames: has_row("SELECT EXISTS(SELECT 1 FROM frame_timeline LIMIT 1)"),
-            has_sched: has_row("SELECT EXISTS(SELECT 1 FROM sched LIMIT 1)"),
             has_thread_state: has_row("SELECT EXISTS(SELECT 1 FROM thread_state LIMIT 1)"),
             has_counters: has_row("SELECT EXISTS(SELECT 1 FROM counter LIMIT 1)"),
         }
     }
 }
 
-/// Reusable prepared SQLite statements for enriching all top-25 deep findings in `< 120 ms`
-/// without per-finding SQL re-compilation or touching empty tables.
+/// Reusable prepared SQLite statements for enriching all top-25 deep findings in `< 50 ms`
+/// without per-finding SQL re-compilation, empty-table scans, or unindexed `sched` scans.
 struct EnrichmentStmts<'c> {
     scope_upid: i64,
     stmt_slice_by_id: Option<rusqlite::Statement<'c>>,
@@ -1476,7 +1466,6 @@ struct EnrichmentStmts<'c> {
     stmt_parent_by_id: Option<rusqlite::Statement<'c>>,
     stmt_children: Option<rusqlite::Statement<'c>>,
     stmt_children_depth: Option<rusqlite::Statement<'c>>,
-    stmt_sched_sum: Option<rusqlite::Statement<'c>>,
     stmt_state_sum: Option<rusqlite::Statement<'c>>,
     stmt_args: Option<rusqlite::Statement<'c>>,
     stmt_corr_frames: Option<rusqlite::Statement<'c>>,
@@ -1538,14 +1527,14 @@ impl<'c> EnrichmentStmts<'c> {
              FROM thread_state ts
              JOIN thread t ON t.utid = ts.utid
              WHERE ts.utid = ?1 AND t.upid = ?4 AND ts.dur > 0
-               AND ts.ts >= ?5 AND ts.ts <= ?3 AND (ts.ts + ts.dur) >= ?2
-             LIMIT 256"
+               AND ts.ts >= ?5 AND ts.ts < ?3 AND (ts.ts + ts.dur) > ?2
+             LIMIT 512"
         } else {
             "SELECT ts.ts, ts.dur, ts.state, ts.io_wait, COALESCE(ts.blocked_function, '')
              FROM thread_state ts
              WHERE ts.utid = ?1 AND ts.dur > 0
-               AND ts.ts >= ?4 AND ts.ts <= ?3 AND (ts.ts + ts.dur) >= ?2
-             LIMIT 256"
+               AND ts.ts >= ?4 AND ts.ts < ?3 AND (ts.ts + ts.dur) > ?2
+             LIMIT 512"
         };
 
         let stmt_frame_slice = if scope_upid > 0 && presence.has_frames {
@@ -1577,7 +1566,7 @@ impl<'c> EnrichmentStmts<'c> {
                     "SELECT s.id, s.name, s.ts, s.dur, s.self_dur, s.track_id, s.parent_id, s.arg_set_id, s.utid, s.depth
                      FROM slice s
                      WHERE s.track_id IN ({joined_ui})
-                       AND s.ts >= ?1 AND s.ts <= ?3 AND (s.ts + MAX(s.dur, 0)) >= ?2
+                       AND s.ts >= ?1 AND s.ts < ?3 AND (s.ts + MAX(s.dur, 0)) > ?2
                        AND COALESCE(s.is_incomplete, 0) = 0
                        AND (s.name LIKE '%Choreographer#doFrame%' OR s.name LIKE '%DrawFrame%')
                      ORDER BY CASE WHEN s.name LIKE '%Choreographer#doFrame%' THEN 0 ELSE 1 END, s.dur DESC
@@ -1723,17 +1712,6 @@ impl<'c> EnrichmentStmts<'c> {
             stmt_parent_by_id: conn.prepare(parent_sql).ok(),
             stmt_children: conn.prepare(child_sql).ok(),
             stmt_children_depth: conn.prepare(child_fb_sql).ok(),
-            stmt_sched_sum: if presence.has_sched {
-                conn.prepare(
-                    "SELECT COALESCE(SUM(MIN(ts + dur, ?3) - MAX(ts, ?2)), 0)
-                     FROM sched
-                     WHERE utid = ?1 AND dur > 0
-                       AND ts >= ?4 AND ts <= ?3 AND (ts + dur) >= ?2",
-                )
-                .ok()
-            } else {
-                None
-            },
             stmt_state_sum: if presence.has_thread_state {
                 conn.prepare(state_sql).ok()
             } else {
@@ -1923,14 +1901,22 @@ fn write_deep_finding(
     //   `Thread State Breakdown`, and enclosing active slice (if any).
     let is_counter_memory_finding =
         f.category == "Memory Leaks & GC Pressure" && f.slice_id.is_none();
-    let is_thread_state_finding = f.slice_id.is_none() && !is_counter_memory_finding;
+    let is_thread_state_overlap_finding = f.slice_id.is_some()
+        && (f.root_cause.contains("Sleeping While Blocked")
+            || f.root_cause.contains("Background Freeze")
+            || f.root_cause.contains("D-state")
+            || f.title.contains("CPU starvation")
+            || f.title.contains("CPU core saturation"));
+    let is_thread_state_finding =
+        (f.slice_id.is_none() || is_thread_state_overlap_finding) && !is_counter_memory_finding;
     let is_frame_finding = !is_counter_memory_finding
         && f.category == "Frame Jank & Rendering"
         && f.slice_id.is_none()
         && f.dur_ns < 2_000_000_000;
 
+    let finding_dur_ns = f.dur_ns.max(0);
     let mut effective_slice_id = f.slice_id;
-    let mut self_dur_ns = f.dur_ns.max(0);
+    let mut self_dur_ns = finding_dur_ns;
     let mut slice_name = String::new();
     let mut slice_track_id: Option<i64> = None;
     let mut slice_parent_id: Option<i64> = None;
@@ -1938,7 +1924,9 @@ fn write_deep_finding(
     let mut slice_utid: Option<i64> = None;
     let mut slice_depth: i32 = 0;
     let mut slice_ts = f.ts_ns;
-    let mut slice_dur = f.dur_ns.max(0);
+    let mut slice_dur = finding_dur_ns;
+    let mut chain_ts = f.ts_ns;
+    let mut chain_dur = finding_dur_ns;
     let mut enclosing_slice_label: Option<String> = None;
 
     if within_budget && !is_counter_memory_finding {
@@ -1963,23 +1951,38 @@ fn write_deep_finding(
                     stmt.query_row(params![sid], mapper)
                 };
                 if let Ok((nm, ts, d, sd, trid, pid_opt, asid, utid, depth)) = row_res {
-                    slice_name = nm;
-                    slice_ts = ts;
-                    slice_dur = d.max(0);
-                    self_dur_ns = sd.clamp(0, slice_dur);
+                    let enc_dur = d.max(0);
+                    slice_name = nm.clone();
+                    chain_ts = ts;
+                    chain_dur = enc_dur;
                     slice_track_id = Some(trid);
                     slice_parent_id = pid_opt;
                     slice_arg_set_id = asid;
                     slice_utid = utid;
                     slice_depth = depth;
+                    if is_thread_state_overlap_finding {
+                        // Never overwrite a thread-state finding's Self-Time or breakdown span with
+                        // its longer enclosing active slice (fixes PTB-0006 Self-Time > Duration).
+                        self_dur_ns = finding_dur_ns;
+                        slice_ts = f.ts_ns;
+                        slice_dur = finding_dur_ns;
+                        enclosing_slice_label = Some(format!(
+                            "{nm} ({:.2} ms)",
+                            enc_dur as f64 / 1_000_000.0
+                        ));
+                    } else {
+                        slice_ts = ts;
+                        slice_dur = enc_dur;
+                        self_dur_ns = sd.clamp(0, enc_dur).min(finding_dur_ns);
+                    }
                 }
             }
         } else if is_frame_finding && scope_upid > 0 && f.ts_ns > 0 {
             if let Some(ref mut stmt) = stmts.stmt_frame_slice {
                 let pad = 5_000_000i64;
                 let w0 = f.ts_ns.saturating_sub(pad);
-                let w1 = f.ts_ns.saturating_add(f.dur_ns.max(0)).saturating_add(pad);
-                let w_lo_seek = w0.saturating_sub(25_000_000);
+                let w1 = f.ts_ns.saturating_add(finding_dur_ns).saturating_add(pad);
+                let w_lo_seek = w0.saturating_sub(SLICE_ENCLOSING_LOOKBACK_NS);
                 let frame_slice_res = stmt.query_row(params![w_lo_seek, w0, w1], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -1996,11 +1999,14 @@ fn write_deep_finding(
                 });
                 if let Ok((sid, nm, ts, d, sd, trid, pid_opt, asid, utid, depth)) = frame_slice_res
                 {
+                    let enc_dur = d.max(0);
                     effective_slice_id = Some(sid);
                     slice_name = nm;
                     slice_ts = ts;
-                    slice_dur = d.max(0);
-                    self_dur_ns = sd.clamp(0, slice_dur);
+                    slice_dur = enc_dur;
+                    chain_ts = ts;
+                    chain_dur = enc_dur;
+                    self_dur_ns = sd.clamp(0, enc_dur).min(finding_dur_ns);
                     slice_track_id = Some(trid);
                     slice_parent_id = pid_opt;
                     slice_arg_set_id = asid;
@@ -2025,7 +2031,7 @@ fn write_deep_finding(
                     .and_then(|s| s.query_row(params![t_utid], |r| r.get::<_, i64>(0)).ok())
                 {
                     if let Some(ref mut enc_stmt) = stmts.stmt_enclosing_slice {
-                        let s_lo = f.ts_ns.saturating_sub(30_000_000_000);
+                        let s_lo = f.ts_ns.saturating_sub(SLICE_ENCLOSING_LOOKBACK_NS);
                         if let Ok((ename, edur)) =
                             enc_stmt.query_row(params![tr_id, s_lo, f.ts_ns], |r| {
                                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
@@ -2041,6 +2047,9 @@ fn write_deep_finding(
             }
         }
     }
+
+    // Hard invariant: Self-Time can never exceed reported finding Duration.
+    self_dur_ns = self_dur_ns.clamp(0, finding_dur_ns);
 
     let (real_tname, is_main) = resolve_real_thread_info_cached(thread_meta, f.tid, &f.thread_name);
     let sid_label = f
@@ -2120,12 +2129,12 @@ fn write_deep_finding(
             parents.reverse();
 
             let mut children: Vec<String> = Vec::new();
-            let end_ts = slice_ts.saturating_add(slice_dur);
+            let chain_end_ts = chain_ts.saturating_add(chain_dur);
             if let Some(ref mut stmt) = stmts.stmt_children {
                 let qres = if scope_upid > 0 {
-                    stmt.query(params![trid, sid, slice_ts, end_ts, scope_upid])
+                    stmt.query(params![trid, sid, chain_ts, chain_end_ts, scope_upid])
                 } else {
-                    stmt.query(params![trid, sid, slice_ts, end_ts])
+                    stmt.query(params![trid, sid, chain_ts, chain_end_ts])
                 };
                 if let Ok(mut rows) = qres {
                     while let Ok(Some(r)) = rows.next() {
@@ -2136,13 +2145,13 @@ fn write_deep_finding(
                 }
             }
             // Fallback strictly to direct children (depth == slice_depth + 1) when parent_id links are absent.
-            if children.is_empty() && slice_dur > 0 && Instant::now() < finding_deadline {
+            if children.is_empty() && chain_dur > 0 && Instant::now() < finding_deadline {
                 if let Some(ref mut stmt) = stmts.stmt_children_depth {
                     let child_depth = slice_depth.saturating_add(1);
                     let qres = if scope_upid > 0 {
-                        stmt.query(params![trid, sid, slice_ts, end_ts, scope_upid, child_depth])
+                        stmt.query(params![trid, sid, chain_ts, chain_end_ts, scope_upid, child_depth])
                     } else {
-                        stmt.query(params![trid, sid, slice_ts, end_ts, child_depth])
+                        stmt.query(params![trid, sid, chain_ts, chain_end_ts, child_depth])
                     };
                     if let Ok(mut rows) = qres {
                         while let Ok(Some(r)) = rows.next() {
@@ -2160,7 +2169,7 @@ fn write_deep_finding(
                     chain.push_str(&parents.join(" -> "));
                     chain.push_str(" -> ");
                 }
-                chain.push_str(&format!("[{slice_name} ({:.2}ms)]", slice_dur as f64 / 1_000_000.0));
+                chain.push_str(&format!("[{slice_name} ({:.2}ms)]", chain_dur as f64 / 1_000_000.0));
                 if !children.is_empty() {
                     chain.push_str(" -> { ");
                     chain.push_str(&children.join(", "));
@@ -2171,8 +2180,8 @@ fn write_deep_finding(
         }
     }
 
-    // Thread State Breakdown during [ts, ts+dur] strictly matching same app upid
-    // (combines kernel `sched` Running time with `thread_state` Runnable/Sleeping/IO-Wait).
+    // Thread State Breakdown during [slice_ts, slice_ts+slice_dur] strictly matching same app upid
+    // via a SINGLE indexed `thread_state` range scan on `idx_state_utid_ts(utid, ts)` (zero `sched` full scans).
     if within_budget && Instant::now() < finding_deadline {
         let target_utid = slice_utid
             .or_else(|| {
@@ -2188,17 +2197,13 @@ fn write_deep_finding(
             .or(if f.slice_id.is_none() { main_utid } else { None });
         if let (Some(utid), true) = (target_utid, slice_ts > 0 && slice_dur > 0) {
             let end_ts = slice_ts.saturating_add(slice_dur);
-            let lookback = slice_ts.saturating_sub(THREAD_STATE_LOOKBACK_NS);
-            let mut run_ns = stmts
-                .stmt_sched_sum
-                .as_mut()
-                .and_then(|s| {
-                    s.query_row(params![utid, slice_ts, end_ts, lookback], |r| r.get::<_, i64>(0))
-                        .ok()
-                })
-                .unwrap_or(0)
-                .max(0);
-            let mut ts_run_ns = 0i64;
+            let lookback_ns = if slice_dur > THREAD_STATE_LOOKBACK_NS {
+                slice_dur.min(120_000_000_000)
+            } else {
+                THREAD_STATE_LOOKBACK_NS
+            };
+            let lookback = slice_ts.saturating_sub(lookback_ns);
+            let mut run_ns = 0i64;
             let mut runnable_ns = 0i64;
             let mut sleep_ns = 0i64;
             let mut d_ns = 0i64;
@@ -2224,7 +2229,7 @@ fn write_deep_finding(
                                 .saturating_sub(ts.max(slice_ts))
                                 .max(0);
                             match st.trim().to_ascii_lowercase().as_str() {
-                                "running" | "run" => ts_run_ns = ts_run_ns.saturating_add(ov),
+                                "running" | "run" => run_ns = run_ns.saturating_add(ov),
                                 "r" | "r+" | "runnable" => runnable_ns = runnable_ns.saturating_add(ov),
                                 "d" | "dk" | "uninterruptible" | "uninterruptible sleep"
                                 | "uninterruptible_sleep" => {
@@ -2239,9 +2244,6 @@ fn write_deep_finding(
                         }
                     }
                 }
-            }
-            if run_ns == 0 && ts_run_ns > 0 {
-                run_ns = ts_run_ns;
             }
             if run_ns + runnable_ns + sleep_ns + d_ns > 0 {
                 let mut bf_vec: Vec<(String, i64)> = blocked_fns.into_iter().collect();

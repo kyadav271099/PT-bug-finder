@@ -411,7 +411,12 @@ bool VkContext::attach_surface(ANativeWindow* window) {
 }
 
 void VkContext::detach_surface() noexcept {
+    const bool had_surface = (swapchain_ != VK_NULL_HANDLE || surface_ != VK_NULL_HANDLE || !framebuffers_.empty() || !swapchain_image_views_.empty());
     surface_attached_.store(false, std::memory_order_release);
+    if (!had_surface) {
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
     if (device_ != VK_NULL_HANDLE && vk_.vkDeviceWaitIdle != nullptr) {
         vk_.vkDeviceWaitIdle(device_);
     }
@@ -419,6 +424,10 @@ void VkContext::detach_surface() noexcept {
     if (surface_ != VK_NULL_HANDLE && instance_ != VK_NULL_HANDLE && vk_.vkDestroySurfaceKHR != nullptr) {
         vk_.vkDestroySurfaceKHR(instance_, surface_, nullptr);
         surface_ = VK_NULL_HANDLE;
+    }
+    const double dt_ms = elapsed_ms(t0);
+    if (dt_ms > 3.0) {
+        __android_log_print(ANDROID_LOG_WARN, kTag, "VkContext::detach_surface took %.2f ms", dt_ms);
     }
 }
 

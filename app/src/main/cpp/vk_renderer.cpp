@@ -74,7 +74,7 @@ bool VkRenderer::init() {
     name_current_render_thread();
     __android_log_print(
         ANDROID_LOG_INFO, kTag,
-        "Vulkan renderer initialized (1-frame-in-flight SSBOs, <=3 draw calls/frame, 12ms fence guard)"
+        "Vulkan renderer initialized (1-frame-in-flight SSBOs, <=3 draw calls/frame, 8ms acquire/fence guard, adaptive BLAST pacer)"
     );
     return true;
 }
@@ -113,6 +113,8 @@ void VkRenderer::on_render_mode_switched(std::int32_t mode) noexcept {
 
 void VkRenderer::reset_backpressure_state() noexcept {
     last_present_duration_ns_ = 0;
+    last_acquire_duration_ms_ = 0.0;
+    backpressure_skip_vsyncs_ = 0u;
     skip_next_present_for_backpressure_ = false;
 }
 
@@ -790,7 +792,19 @@ FrameRenderStatus VkRenderer::render_frame_ex(
     out_draw_calls = 0;
     out_need_recreate_swapchain = false;
 
-    if (!initialized_ || !ctx_.has_swapchain() || !ctx_.is_surface_attached()) {
+    auto should_abort = [this]() noexcept -> bool {
+        if (abort_detach_requested_ != nullptr &&
+            abort_detach_requested_->load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (abort_render_paused_ != nullptr &&
+            abort_render_paused_->load(std::memory_order_acquire)) {
+            return true;
+        }
+        return !ctx_.is_surface_attached() || !ctx_.has_swapchain();
+    };
+
+    if (!initialized_ || should_abort()) {
         return FrameRenderStatus::Skipped;
     }
     const VkExtent2D extent = ctx_.swapchain_extent();
@@ -798,11 +812,10 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         return FrameRenderStatus::Skipped;
     }
 
-    // Backpressure guard: if the previous vkQueuePresentKHR took > 8 ms, skip this vsync
-    // cleanly so SurfaceFlinger drains its BLAST queue instead of causing BufferStuffing.
-    if (skip_next_present_for_backpressure_) {
-        skip_next_present_for_backpressure_ = false;
-        last_present_duration_ns_ = 0;
+    // Adaptive BLAST backpressure guard: if the previous acquire exceeded 4.5 ms, timed out,
+    // or vkQueuePresentKHR took > 8 ms, skip this vsync cleanly so SurfaceFlinger drains its
+    // BLAST queue instead of piling up waitForBufferRelease / BufferStuffing stalls.
+    if (consume_backpressure_skip_vsync()) {
         return FrameRenderStatus::Skipped;
     }
 
@@ -811,11 +824,13 @@ FrameRenderStatus VkRenderer::render_frame_ex(
     auto& fr = frames_[frame_index_];
 
     // Strict 1-frame-in-flight BLAST pacing: wait cleanly on the single in-flight VkFence
-    // (12 ms timeout) BEFORE vkAcquireNextImageKHR. If unsignaled, skip this vsync cleanly
+    // (8 ms timeout) BEFORE vkAcquireNextImageKHR. If unsignaled, skip this vsync cleanly
     // and re-post for the next vsync instead of stalling inside acquire/waitForBufferRelease.
     if (fr.fence_submitted) {
         const VkResult wait_res = vk.vkWaitForFences(dev, 1, &fr.in_flight, VK_TRUE, kFenceTimeoutNs);
         if (wait_res == VK_TIMEOUT || wait_res == VK_NOT_READY) {
+            backpressure_skip_vsyncs_ = std::max(backpressure_skip_vsyncs_, 1u);
+            skip_next_present_for_backpressure_ = true;
             return FrameRenderStatus::TimedOut;
         }
         if (wait_res != VK_SUCCESS) {
@@ -839,12 +854,26 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         fr.query_written = false;
     }
 
-    // Short 12 ms timeout prevents dequeueBuffer backpressure from wedging the render thread.
+    // Abort immediately before acquiring if detach or pause arrived while waiting on fence.
+    if (should_abort()) {
+        return FrameRenderStatus::Skipped;
+    }
+
+    // Short 8 ms timeout prevents dequeueBuffer / waitForBufferRelease from wedging ptbf-vk-render.
     std::uint32_t image_index = 0;
+    const auto acq_t0 = std::chrono::steady_clock::now();
     const VkResult acq = vk.vkAcquireNextImageKHR(
         dev, ctx_.swapchain(), kAcquireTimeoutNs, fr.image_available, VK_NULL_HANDLE, &image_index
     );
+    const auto acq_t1 = std::chrono::steady_clock::now();
+    const double acquire_ms = static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(acq_t1 - acq_t0).count()
+    ) * 1e-6;
+    last_acquire_duration_ms_ = acquire_ms;
+
     if (acq == VK_TIMEOUT || acq == VK_NOT_READY) {
+        backpressure_skip_vsyncs_ = std::max(backpressure_skip_vsyncs_, 1u);
+        skip_next_present_for_backpressure_ = true;
         return FrameRenderStatus::TimedOut;
     }
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -854,6 +883,16 @@ FrameRenderStatus VkRenderer::render_frame_ex(
     }
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
         return FrameRenderStatus::Error;
+    }
+    if (acquire_ms > kAcquireBackpressureThresholdMs) {
+        // SurfaceFlinger took >4.5 ms to return a free buffer; skip the very next vsync so it drains.
+        backpressure_skip_vsyncs_ = std::max(backpressure_skip_vsyncs_, 1u);
+        skip_next_present_for_backpressure_ = true;
+    }
+    // Abort immediately after acquire if detaching/pausing: do NOT reset fence, upload SSBOs,
+    // record commands, submit new GPU work, or present — let swapchain teardown reclaim the image.
+    if (should_abort()) {
+        return FrameRenderStatus::Skipped;
     }
     if (image_index >= ctx_.swapchain_images().size() || image_index >= ctx_.swapchain_image_views().size()) {
         return FrameRenderStatus::Error;
@@ -1030,11 +1069,18 @@ FrameRenderStatus VkRenderer::render_frame_ex(
         render_thread_name_verified_ = true;
         verify_and_log_render_thread_name("vkQueuePresentKHR");
     }
+    // Skip blocking vkQueuePresentKHR if detach/pause arrived while recording/submitting.
+    // The single in-flight fence is already marked submitted, so teardown's vkDeviceWaitIdle
+    // drains our <0.5 ms GPU pass cleanly without queueing a stalled SurfaceFlinger present.
+    if (should_abort()) {
+        return FrameRenderStatus::Skipped;
+    }
     const auto present_t0 = std::chrono::steady_clock::now();
     const VkResult pr = vk.vkQueuePresentKHR(ctx_.graphics_queue(), &pi);
     const auto present_t1 = std::chrono::steady_clock::now();
     last_present_duration_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(present_t1 - present_t0).count();
     if (last_present_duration_ns_ > kPresentBackpressureThresholdNs) {
+        backpressure_skip_vsyncs_ = std::max(backpressure_skip_vsyncs_, 1u);
         skip_next_present_for_backpressure_ = true;
     }
     if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {

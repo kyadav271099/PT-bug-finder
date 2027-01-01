@@ -170,6 +170,18 @@ fn to_jstring(env: &mut JNIEnv, res: Result<String, String>) -> jstring {
     }
 }
 
+/// Non-blocking steady-state memory trim after scans and exports complete:
+/// shrinks SQLite's idle page cache on the main read-only connection (if uncontended)
+/// and returns freed allocator pages back to the OS.
+fn trim_idle_handle_memory(handle: &TraceHandle) {
+    if let Ok(m) = handle.meta.try_lock() {
+        if let Some(ref db) = m.db {
+            db.shrink_memory();
+        }
+    }
+    purge_allocator_pages();
+}
+
 fn compute_bug_counts(
     db_path: &std::path::Path,
     budget: RuntimeMemoryBudget,
@@ -284,7 +296,7 @@ fn ensure_report(
                 .bug_scan_state
                 .store(BUG_SCAN_DONE, Ordering::Release);
         }
-        purge_allocator_pages();
+        trim_idle_handle_memory(handle);
     }
     Ok(report)
 }
@@ -401,61 +413,52 @@ fn spawn_load_job(display_name: String, source: LoadSource) -> Result<i64, Strin
                         .stage
                         .store(ParseProgress::STAGE_DONE, Ordering::Release);
 
-                    let scan_handle = handle.clone();
-                    let scan_name = display_name.clone();
-                    let scan_spawn = std::thread::Builder::new()
-                        .name(String::from("ptbf-scan"))
-                        .spawn(move || {
-                            crate::models::set_background_thread_priority();
-                            if scan_handle.progress.is_cancelled() {
-                                scan_handle
-                                    .bug_scan_state
-                                    .store(BUG_SCAN_IDLE, Ordering::Release);
-                                return;
-                            }
-                            let scan_started = std::time::Instant::now();
-                            match analyze_trace(
-                                &db_path, budget, start_ts, end_ts, None, None, None,
-                            ) {
-                                Ok(report) => {
-                                    let total = report.total_findings;
-                                    let score = report.health_score;
-                                    let counts = compute_bug_counts(&db_path, budget, &report);
-                                    if let Ok(mut cache) = scan_handle.cached_scans.lock() {
-                                        cache.insert(0, report.clone());
-                                    }
-                                    if let Ok(mut m) = scan_handle.meta.lock() {
-                                        m.last_report = Some(report);
-                                        m.bug_counts = counts;
-                                    }
-                                    scan_handle
-                                        .bug_scan_state
-                                        .store(BUG_SCAN_DONE, Ordering::Release);
-                                    let elapsed_ms = scan_started.elapsed().as_millis();
-                                    log::info!(
-                                        "Async bug scan[{handle_id}] '{}' done: findings={total} health={score} ms={elapsed_ms}",
-                                        scan_name
-                                    );
-                                }
-                                Err(e) => {
-                                    let elapsed_ms = scan_started.elapsed().as_millis();
-                                    scan_handle
-                                        .bug_scan_state
-                                        .store(BUG_SCAN_ERROR, Ordering::Release);
-                                    log::error!(
-                                        "Async bug scan[{handle_id}] '{}' failed (ms={elapsed_ms}): {e}",
-                                        scan_name
-                                    );
-                                }
-                            }
-                            purge_allocator_pages();
-                        });
-                    if let Err(e) = scan_spawn {
+                    // Reuse this already-niced `ptbf-parse` background thread for the post-READY
+                    // scan (which dispatches onto the bounded 2-thread `ptbf-work-*` rayon pool)
+                    // so we never spawn an extra OS thread or overlap two thread stacks.
+                    if handle.progress.is_cancelled() {
                         handle
                             .bug_scan_state
-                            .store(BUG_SCAN_ERROR, Ordering::Release);
-                        log::error!("Failed to spawn async bug scanner[{handle_id}]: {e}");
+                            .store(BUG_SCAN_IDLE, Ordering::Release);
+                        trim_idle_handle_memory(&handle);
+                        return;
                     }
+                    let scan_started = std::time::Instant::now();
+                    match analyze_trace(
+                        &db_path, budget, start_ts, end_ts, None, None, None,
+                    ) {
+                        Ok(report) => {
+                            let total = report.total_findings;
+                            let score = report.health_score;
+                            let counts = compute_bug_counts(&db_path, budget, &report);
+                            if let Ok(mut cache) = handle.cached_scans.lock() {
+                                cache.insert(0, report.clone());
+                            }
+                            if let Ok(mut m) = handle.meta.lock() {
+                                m.last_report = Some(report);
+                                m.bug_counts = counts;
+                            }
+                            handle
+                                .bug_scan_state
+                                .store(BUG_SCAN_DONE, Ordering::Release);
+                            let elapsed_ms = scan_started.elapsed().as_millis();
+                            log::info!(
+                                "Async bug scan[{handle_id}] '{}' done: findings={total} health={score} ms={elapsed_ms}",
+                                display_name
+                            );
+                        }
+                        Err(e) => {
+                            let elapsed_ms = scan_started.elapsed().as_millis();
+                            handle
+                                .bug_scan_state
+                                .store(BUG_SCAN_ERROR, Ordering::Release);
+                            log::error!(
+                                "Async bug scan[{handle_id}] '{}' failed (ms={elapsed_ms}): {e}",
+                                display_name
+                            );
+                        }
+                    }
+                    trim_idle_handle_memory(&handle);
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -1586,7 +1589,10 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
                 _ => report.total_findings,
             };
             let app_label = resolve_copy_app_label(&conn, &report, &opts);
-            match generate_copy_payload(&conn, summary.as_ref(), &report, &opts) {
+            let copy_res = generate_copy_payload(&conn, summary.as_ref(), &report, &opts);
+            drop(conn);
+            trim_idle_handle_memory(&handle);
+            match copy_res {
                 Ok(payload) => {
                     let raw_len = payload.len();
                     let capped = truncate_for_clipboard(payload, CLIPBOARD_MAX_BYTES);
@@ -1681,7 +1687,10 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
                 }
             };
             let fmt = opts.format.wire_name().to_string();
-            match export_to_path(&conn, summary.as_ref(), &report, &opts, &path) {
+            let export_res = export_to_path(&conn, summary.as_ref(), &report, &opts, &path);
+            drop(conn);
+            trim_idle_handle_memory(&handle);
+            match export_res {
                 Ok(res) => serde_json::to_string(&res).unwrap_or_else(|e| {
                     let msg = e.to_string();
                     log::error!("Export/Copy error: fn=nativeExportToPath serialize err={msg}");
@@ -1744,7 +1753,10 @@ pub extern "system" fn Java_com_perfetto_ptbugfinder_nativebridge_NativeRustBrid
             }
         };
         let fmt = opts.format.wire_name().to_string();
-        match export_to_fd(&conn, summary.as_ref(), &report, &opts, out_fd) {
+        let export_res = export_to_fd(&conn, summary.as_ref(), &report, &opts, out_fd);
+        drop(conn);
+        trim_idle_handle_memory(&handle);
+        match export_res {
             Ok(res) => serde_json::to_string(&res).unwrap_or_else(|e| {
                 let msg = e.to_string();
                 log::error!("Export/Copy error: fn=nativeExportToFd serialize err={msg}");

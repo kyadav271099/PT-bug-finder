@@ -46,7 +46,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -349,10 +348,22 @@ private fun LoadingProgressBanner(
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
-            LinearProgressIndicator(
-                progress = { progress.fraction.coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth(),
-            )
+            val frac = progress.fraction.coerceIn(0f, 1f)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest, FlatCardShape),
+            ) {
+                if (frac > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(frac)
+                            .fillMaxHeight()
+                            .background(MaterialTheme.colorScheme.primary, FlatCardShape),
+                    )
+                }
+            }
         }
     }
 }

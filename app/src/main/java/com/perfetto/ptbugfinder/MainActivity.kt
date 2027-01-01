@@ -12,6 +12,7 @@ import android.os.TransactionTooLargeException
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -73,6 +74,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -124,14 +126,17 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private val FlatOverlayShape = RoundedCornerShape(8.dp)
 
+@Immutable
 private data class OmniboxSlice(
     val searchQuery: String,
     val isSearchFocused: Boolean,
 )
 
+@Immutable
 private data class ProcessPickerSlice(
     val show: Boolean,
     val processes: List<ProcessItem>,
@@ -140,6 +145,7 @@ private data class ProcessPickerSlice(
     val appsOnly: Boolean,
 )
 
+@Immutable
 private data class CopyExportSlice(
     val show: Boolean,
     val selectedAppLabel: String?,
@@ -157,7 +163,13 @@ private data class CopyExportSlice(
  * dispatched straight to `VulkanTimelineSurfaceView` via in-place coordinate translation,
  * bypassing `AndroidComposeView` completely with zero per-event allocations.
  */
-internal class RootCanvasHostLayout(context: Context) : FrameLayout(context) {
+internal class RootCanvasHostLayout(
+    context: Context,
+    initialLeft: Int = 0,
+    initialTop: Int = 0,
+    initialWidth: Int = LayoutParams.MATCH_PARENT,
+    initialHeight: Int = LayoutParams.MATCH_PARENT,
+) : FrameLayout(context) {
     val surfaceView = VulkanTimelineSurfaceView(context)
     val composeView = ComposeView(context).apply {
         setBackgroundColor(android.graphics.Color.TRANSPARENT)
@@ -180,10 +192,21 @@ internal class RootCanvasHostLayout(context: Context) : FrameLayout(context) {
 
     init {
         setBackgroundColor(android.graphics.Color.TRANSPARENT)
-        addView(
-            surfaceView,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
-        )
+        val initialLp = if (initialWidth > 1 && initialHeight > 1) {
+            surfaceFrameRect.set(
+                initialLeft,
+                initialTop,
+                initialLeft + initialWidth,
+                initialTop + initialHeight,
+            )
+            LayoutParams(initialWidth, initialHeight).apply {
+                leftMargin = initialLeft
+                topMargin = initialTop
+            }
+        } else {
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+        }
+        addView(surfaceView, initialLp)
         addView(
             composeView,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
@@ -197,6 +220,13 @@ internal class RootCanvasHostLayout(context: Context) : FrameLayout(context) {
     }
 
     fun updateCanvasInteractiveRect(left: Int, top: Int, right: Int, bottom: Int) {
+        if (canvasInteractiveRect.left == left &&
+            canvasInteractiveRect.top == top &&
+            canvasInteractiveRect.right == right &&
+            canvasInteractiveRect.bottom == bottom
+        ) {
+            return
+        }
         canvasInteractiveRect.set(left, top, right, bottom)
     }
 
@@ -205,10 +235,10 @@ internal class RootCanvasHostLayout(context: Context) : FrameLayout(context) {
         val h = bottom - top
         if (w <= 1 || h <= 1) return
         if (!surfaceFrameRect.isEmpty &&
-            abs(left - surfaceFrameRect.left) <= 2 &&
-            abs(top - surfaceFrameRect.top) <= 2 &&
-            abs(right - surfaceFrameRect.right) <= 2 &&
-            abs(bottom - surfaceFrameRect.bottom) <= 2
+            abs(left - surfaceFrameRect.left) <= 4 &&
+            abs(top - surfaceFrameRect.top) <= 4 &&
+            abs(right - surfaceFrameRect.right) <= 4 &&
+            abs(bottom - surfaceFrameRect.bottom) <= 4
         ) {
             return
         }
@@ -297,7 +327,14 @@ class MainActivity : ComponentActivity() {
         }
         handleIncomingIntent(intent)
 
-        rootHost = RootCanvasHostLayout(this).apply {
+        val (initLeft, initTop, initW, initH) = computeInitialCanvasBounds()
+        rootHost = RootCanvasHostLayout(
+            context = this,
+            initialLeft = initLeft,
+            initialTop = initTop,
+            initialWidth = initW,
+            initialHeight = initH,
+        ).apply {
             surfaceView.onSurfaceReady = viewModel::resubmitCurrentViewport
             surfaceView.onViewportChanged = viewModel::onViewportGestureMoved
             surfaceView.onViewportSizeChanged = viewModel::updateViewportSizePx
@@ -313,6 +350,51 @@ class MainActivity : ComponentActivity() {
                 PTBugFinderWorkspace(viewModel = viewModel, rootHost = rootHost)
             }
         }
+    }
+
+    private fun computeInitialCanvasBounds(): IntArray {
+        val density = resources.displayMetrics.density
+        val dividerPx = (1f * density).roundToInt().coerceAtLeast(1)
+        val topBarPx = (56f * density).roundToInt() + dividerPx
+        val isExpanded = resources.configuration.screenWidthDp >= 600
+        val bottomBarPx = if (isExpanded) 0 else (80f * density).roundToInt() + dividerPx
+        val leftRailPx = if (isExpanded) (80f * density).roundToInt() + dividerPx else 0
+
+        val totalW: Int
+        val totalH: Int
+        val statusTopPx: Int
+        val navBottomPx: Int
+        val sysRightPx: Int
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val metrics = windowManager.currentWindowMetrics
+            totalW = metrics.bounds.width()
+            totalH = metrics.bounds.height()
+            val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+                android.view.WindowInsets.Type.statusBars() or
+                    android.view.WindowInsets.Type.navigationBars() or
+                    android.view.WindowInsets.Type.displayCutout(),
+            )
+            statusTopPx = insets.top
+            navBottomPx = insets.bottom
+            sysRightPx = insets.right
+        } else {
+            totalW = resources.displayMetrics.widthPixels
+            totalH = resources.displayMetrics.heightPixels
+            statusTopPx = lookupSystemDimenPx("status_bar_height")
+            navBottomPx = lookupSystemDimenPx("navigation_bar_height")
+            sysRightPx = 0
+        }
+
+        val left = leftRailPx
+        val top = statusTopPx + topBarPx
+        val width = (totalW - left - sysRightPx).coerceAtLeast(0)
+        val height = (totalH - top - bottomBarPx - navBottomPx).coerceAtLeast(0)
+        return intArrayOf(left, top, width, height)
+    }
+
+    private fun lookupSystemDimenPx(name: String): Int {
+        val resId = resources.getIdentifier(name, "dimen", "android")
+        return if (resId > 0) resources.getDimensionPixelSize(resId) else 0
     }
 
     override fun onResume() {
@@ -332,6 +414,17 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        val focused = currentFocus
+        if (focused != null) {
+            focused.clearFocus()
+            if (viewModel.state.value.isSearchFocused) {
+                viewModel.setSearchFocused(false)
+            }
+            if (isImeVisible(window.decorView)) {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(focused.windowToken, 0)
+            }
+        }
         if (NativeRendererBridge.isLoaded) {
             NativeRendererBridge.nativeSetRenderPaused(true)
         }

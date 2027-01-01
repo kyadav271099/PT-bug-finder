@@ -15,12 +15,18 @@ use crate::models::{
     Severity,
 };
 
+const SLICE_LOOKBACK_NS: i64 = 15_000_000_000;
+const STATE_LOOKBACK_NS: i64 = 30_000_000_000;
+const BG_FREEZE_TAIL_WINDOW_NS: i64 = 5_000_000_000;
+const MAX_TRACK_IN_CLAUSE: usize = 500;
+
 #[derive(Clone, Copy)]
 struct AnalysisScope {
     upid: Option<i64>,
     ts_start: Option<i64>,
     ts_end: Option<i64>,
     trace_min_ts: i64,
+    trace_max_ts: i64,
     max_valid_dur_ns: i64,
     warning_rss_bytes: u64,
 }
@@ -32,10 +38,28 @@ impl AnalysisScope {
             conds.push(format!("{alias}.upid = {u} AND {alias}.upid > 0"));
         }
         if let Some(t0) = self.ts_start {
-            conds.push(format!("({alias}.ts + {alias}.dur) >= {t0}"));
+            let seek_lo = t0.saturating_sub(SLICE_LOOKBACK_NS);
+            conds.push(format!("{alias}.ts >= {seek_lo}"));
+            conds.push(format!("({alias}.ts + {alias}.dur) > {t0}"));
         }
         if let Some(t1) = self.ts_end {
-            conds.push(format!("{alias}.ts <= {t1}"));
+            conds.push(format!("{alias}.ts < {t1}"));
+        }
+        conds.join(" AND ")
+    }
+
+    fn state_filter(&self, alias: &str, upid_col: &str) -> String {
+        let mut conds = Vec::new();
+        if let Some(u) = self.upid.filter(|&u| u > 0) {
+            conds.push(format!("{upid_col} = {u} AND {upid_col} > 0"));
+        }
+        if let Some(t0) = self.ts_start {
+            let seek_lo = t0.saturating_sub(STATE_LOOKBACK_NS);
+            conds.push(format!("{alias}.ts >= {seek_lo}"));
+            conds.push(format!("({alias}.ts + {alias}.dur) > {t0}"));
+        }
+        if let Some(t1) = self.ts_end {
+            conds.push(format!("{alias}.ts < {t1}"));
         }
         conds.join(" AND ")
     }
@@ -55,6 +79,83 @@ impl AnalysisScope {
     }
 }
 
+/// Fetches thread/async track IDs for a single process so `slice` queries hit `idx_slice_track_ts`.
+fn slice_track_ids_for_upid(conn: &Connection, upid: i64) -> Vec<i64> {
+    let mut ids = Vec::new();
+    if upid <= 0 {
+        return ids;
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id FROM track WHERE upid = ?1 AND track_type IN ('thread', 'async') LIMIT 501",
+    ) {
+        if let Ok(mut rows) = stmt.query(params![upid]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(id) = r.get::<_, i64>(0) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Fetches `track.id` values for main and RenderThread tracks so I/O/lock detectors use `idx_slice_track_ts`.
+fn main_and_render_track_ids(conn: &Connection, upid: Option<i64>) -> Vec<i64> {
+    let mut ids = Vec::new();
+    let sql = match upid.filter(|&u| u > 0) {
+        Some(u) => format!(
+            "SELECT tr.id FROM track tr
+             JOIN thread t ON t.utid = tr.utid
+             WHERE tr.track_type = 'thread' AND tr.upid = {u}
+               AND (t.is_main_thread = 1 OR t.name LIKE '%RenderThread%')
+             LIMIT 501"
+        ),
+        None => String::from(
+            "SELECT tr.id FROM track tr
+             JOIN thread t ON t.utid = tr.utid
+             WHERE tr.track_type = 'thread' AND COALESCE(tr.upid, 0) > 0
+               AND (t.is_main_thread = 1 OR t.name LIKE '%RenderThread%')
+             LIMIT 501",
+        ),
+    };
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(id) = r.get::<_, i64>(0) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Builds a `slice` filter clause that prefers `track_id IN (...)` on `idx_slice_track_ts` when scoped.
+fn slice_scope_clause(conn: &Connection, scope: AnalysisScope, alias: &str) -> String {
+    let mut conds = Vec::new();
+    if let Some(u) = scope.upid.filter(|&u| u > 0) {
+        let track_ids = slice_track_ids_for_upid(conn, u);
+        if !track_ids.is_empty() && track_ids.len() <= MAX_TRACK_IN_CLAUSE {
+            let csv = track_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            conds.push(format!("{alias}.track_id IN ({csv})"));
+        }
+        conds.push(format!("{alias}.upid = {u} AND {alias}.upid > 0"));
+    }
+    if let Some(t0) = scope.ts_start {
+        let seek_lo = t0.saturating_sub(SLICE_LOOKBACK_NS);
+        conds.push(format!("{alias}.ts >= {seek_lo}"));
+        conds.push(format!("({alias}.ts + {alias}.dur) > {t0}"));
+    }
+    if let Some(t1) = scope.ts_end {
+        conds.push(format!("{alias}.ts < {t1}"));
+    }
+    conds.join(" AND ")
+}
+
 /// Runs all 8 deterministic bug/optimization detectors in parallel via `rayon` using
 /// lock-free WAL read-only SQLite connections.
 pub fn analyze_trace(
@@ -67,6 +168,11 @@ pub fn analyze_trace(
     ts_end: Option<i64>,
 ) -> EngineResult<AnalysisReport> {
     let trace_min_ts = if start_ts_ns > 0 { start_ts_ns } else { 0 };
+    let trace_max_ts = if end_ts_ns > start_ts_ns && end_ts_ns > 0 {
+        end_ts_ns
+    } else {
+        0
+    };
     let max_valid_dur_ns = if end_ts_ns > start_ts_ns && start_ts_ns > 0 {
         (end_ts_ns - start_ts_ns).max(1)
     } else {
@@ -78,6 +184,7 @@ pub fn analyze_trace(
         ts_start,
         ts_end,
         trace_min_ts,
+        trace_max_ts,
         max_valid_dur_ns,
         warning_rss_bytes: budget.app_warning_rss_bytes,
     };
@@ -586,7 +693,7 @@ fn detect_anrs_and_main_thread_stalls(
              WHERE utid = ?1
                AND ts >= ?2 AND ts <= ?3
                AND dur >= 16000000 AND dur <= ?4
-               AND (UPPER(state) = 'D' OR io_wait = 1)
+               AND (state IN ('D', 'd', 'DK') OR io_wait = 1)
              ORDER BY dur DESC
              LIMIT 8",
         )?;
@@ -662,10 +769,11 @@ fn detect_anrs_and_main_thread_stalls(
         if !track_ids.is_empty() {
             let mut slice_time_extra = String::new();
             if let Some(t0) = scope.ts_start {
-                slice_time_extra.push_str(&format!(" AND (s.ts + s.dur) >= {t0}"));
+                let seek_lo = t0.saturating_sub(SLICE_LOOKBACK_NS);
+                slice_time_extra.push_str(&format!(" AND s.ts >= {seek_lo} AND (s.ts + s.dur) > {t0}"));
             }
             if let Some(t1) = scope.ts_end {
-                slice_time_extra.push_str(&format!(" AND s.ts <= {t1}"));
+                slice_time_extra.push_str(&format!(" AND s.ts < {t1}"));
             }
             for chunk in track_ids.chunks(250) {
                 let tr_csv = chunk
@@ -716,8 +824,8 @@ fn detect_anrs_and_main_thread_stalls(
                  FROM thread_state
                  WHERE utid = ?1
                    AND ts >= ?4 AND ts < ?3 AND (ts + dur) > ?2
-                   AND (UPPER(state) IN ('S', 'SLEEPING', 'D') OR io_wait = 1)
                    AND dur >= 100000000
+                   AND (state IN ('S', 's', 'SLEEPING', 'Sleeping', 'D', 'd', 'DK') OR io_wait = 1)
                  ORDER BY dur DESC
                  LIMIT 4",
             )?;
@@ -727,7 +835,7 @@ fn detect_anrs_and_main_thread_stalls(
                     continue;
                 };
                 let s_end = s_ts.saturating_add(s_dur);
-                let lookback = s_ts.saturating_sub(30_000_000_000);
+                let lookback = s_ts.saturating_sub(STATE_LOOKBACK_NS);
                 let mut rows = ov_stmt.query(params![utid, s_ts, s_end, lookback])?;
                 while let Some(r) = rows.next()? {
                     let st_ts: i64 = r.get(0)?;
@@ -748,45 +856,70 @@ fn detect_anrs_and_main_thread_stalls(
                         continue;
                     }
                     let ms = ov_dur as f64 / 1_000_000.0;
-                    let severity = if is_io || ov_dur >= 500_000_000 {
+                    let ev_ts = st_ts.max(s_ts);
+                    let is_bg_teardown_slice = s_name
+                        .contains("InputConnection#finishComposingTextFromImm")
+                        || s_name.contains("activityStop")
+                        || s_name.contains("clientTransactionExecuted");
+                    let in_final_5s = scope.trace_max_ts > 0
+                        && ev_ts >= scope.trace_max_ts.saturating_sub(BG_FREEZE_TAIL_WINDOW_NS);
+                    let is_bg_freeze = !is_io && is_bg_teardown_slice && in_final_5s;
+                    let severity = if is_bg_freeze {
+                        Severity::Medium
+                    } else if is_io || ov_dur >= 500_000_000 {
                         Severity::Critical
                     } else {
                         Severity::High
                     };
                     let cause_label = if is_io {
                         "D-state Uninterruptible I/O"
+                    } else if is_bg_freeze {
+                        "Background Freeze / Lifecycle Teardown"
                     } else {
                         "Sleeping While Blocked Inside Active Slice"
                     };
                     let title = if is_io {
                         format!("UI/Render I/O stall {ms:.1} ms inside '{s_name}'")
+                    } else if is_bg_freeze {
+                        format!("Background Freeze / Lifecycle Teardown: UI blocked {ms:.1} ms inside '{s_name}'")
                     } else if ov_dur >= 5_000_000_000 {
                         format!("ANR Risk: UI thread blocked {ms:.1} ms ({cause_label})")
                     } else {
                         format!("Visible Freeze: UI blocked {ms:.1} ms inside '{s_name}'")
+                    };
+                    let evidence_summary = if is_bg_freeze {
+                        format!(
+                            "Process '{}' thread '{}' ({}) spent {ms:.2} ms in '{state}' (io_wait={io_wait}) inside background-teardown slice '{s_name}' in the final 5s of the trace (likely Android Cached App Freezer suspension on backgrounding).",
+                            ct.pkg, ct.display_thread, ct.tname
+                        )
+                    } else {
+                        format!(
+                            "Process '{}' thread '{}' ({}) spent {ms:.2} ms in '{state}' (io_wait={io_wait}) inside active slice '{s_name}'.",
+                            ct.pkg, ct.display_thread, ct.tname
+                        )
+                    };
+                    let improvement_action = if is_io {
+                        "Move file, SQLite, SharedPreferences/DataStore, and asset reads off Dispatchers.Main onto Dispatchers.IO.".into()
+                    } else if is_bg_freeze {
+                        "Likely Android app-freezer suspension during backgrounding; keep Activity.onStop() strictly lock-free and avoid blocking IPC/disk work during IME or lifecycle teardown.".into()
+                    } else {
+                        "Inspect the enclosing active UI/lock/binder slice at this timestamp; move blocking waits off the main thread onto suspending coroutines.".into()
                     };
                     stall_candidates.push(BugFinding {
                         id: String::new(),
                         severity,
                         category: String::from("ANR & Main-Thread Stalls"),
                         title,
-                        ts_ns: st_ts.max(s_ts),
+                        ts_ns: ev_ts,
                         dur_ns: ov_dur,
                         thread_name: ct.display_thread.clone(),
                         tid: ct.tid,
                         slice_id: Some(sid),
                         upid: ct.upid,
                         package_name: ct.pkg.clone(),
-                        evidence_summary: format!(
-                            "Process '{}' thread '{}' ({}) spent {ms:.2} ms in '{state}' (io_wait={io_wait}) inside active slice '{s_name}'.",
-                            ct.pkg, ct.display_thread, ct.tname
-                        ),
+                        evidence_summary,
                         root_cause: cause_label.to_string(),
-                        improvement_action: if is_io {
-                            "Move file, SQLite, SharedPreferences/DataStore, and asset reads off Dispatchers.Main onto Dispatchers.IO.".into()
-                        } else {
-                            "Inspect the enclosing active UI/lock/binder slice at this timestamp; move blocking waits off the main thread onto suspending coroutines.".into()
-                        },
+                        improvement_action,
                         formatted_time: String::new(),
                         formatted_dur: String::new(),
                         short_subtitle: String::new(),
@@ -801,7 +934,7 @@ fn detect_anrs_and_main_thread_stalls(
     out.extend(stall_candidates);
 
     // Also catch long Choreographer#doFrame / MessageQueue stalls directly from slices.
-    let sf = scope.slice_filter("s");
+    let sf = slice_scope_clause(conn, scope, "s");
     let sf_extra = if sf.is_empty() { String::new() } else { format!("AND {sf}") };
     let slice_sql = format!(
         "SELECT s.id, s.ts, s.dur, s.name, COALESCE(t.name, ''), COALESCE(t.tid, 0),
@@ -809,9 +942,10 @@ fn detect_anrs_and_main_thread_stalls(
          FROM slice s
          LEFT JOIN thread t ON t.utid = s.utid
          LEFT JOIN process p ON p.upid = COALESCE(s.upid, t.upid)
-         WHERE (s.name LIKE '%Choreographer#doFrame%' OR s.name LIKE '%monitor contention%' OR s.name LIKE '%MessageQueue%')
+         WHERE s.dur >= 16600000 AND s.dur <= {max_dur}
            AND COALESCE(s.is_incomplete, 0) = 0
-           AND s.dur >= 16600000 AND s.dur <= {max_dur} {sf_extra}
+           {sf_extra}
+           AND (s.name LIKE '%Choreographer#doFrame%' OR s.name LIKE '%monitor contention%' OR s.name LIKE '%MessageQueue%')
          ORDER BY s.dur DESC LIMIT 40"
     );
     let mut sstmt = conn.prepare(&slice_sql)?;
@@ -1028,7 +1162,7 @@ fn detect_jank_compose_and_gpu(
     }
 
     // Compose Recomposition, measure/layout, RenderThread DrawFrame, eglSwapBuffers, ANGLE overhead.
-    let sf = scope.slice_filter("s");
+    let sf = slice_scope_clause(conn, scope, "s");
     let sf_extra = if sf.is_empty() { String::new() } else { format!("AND {sf}") };
     let max_dur = scope.max_valid_dur_ns;
     let sql = format!(
@@ -1037,7 +1171,10 @@ fn detect_jank_compose_and_gpu(
          FROM slice s
          LEFT JOIN thread t ON t.utid = s.utid
          LEFT JOIN process p ON p.upid = COALESCE(s.upid, t.upid)
-         WHERE (
+         WHERE s.dur >= 4000000 AND s.dur <= {max_dur}
+           AND COALESCE(s.is_incomplete, 0) = 0
+           {sf_extra}
+           AND (
             s.name LIKE '%Recompose%'
             OR s.name LIKE '%Compose:recompose%'
             OR s.name LIKE '%AndroidOwner:measureAndLayout%'
@@ -1047,29 +1184,8 @@ fn detect_jank_compose_and_gpu(
             OR s.name LIKE '%eglSwapBuffers%'
             OR s.name LIKE '%ANGLE%'
             OR s.name LIKE '%rx::%'
-         ) AND COALESCE(s.is_incomplete, 0) = 0
-           AND s.dur <= {max_dur}
-           AND (
-               (
-                   (
-                       s.name LIKE '%DrawFrame%'
-                       OR s.name LIKE '%Recompose%'
-                       OR s.name LIKE '%Compose:%'
-                       OR s.name LIKE '%dequeueBuffer%'
-                       OR COALESCE(t.name, '') LIKE '%RenderThread%'
-                   )
-                   AND s.dur >= 12000000
-               )
-               OR (
-                   s.name NOT LIKE '%DrawFrame%'
-                   AND s.name NOT LIKE '%Recompose%'
-                   AND s.name NOT LIKE '%Compose:%'
-                   AND s.name NOT LIKE '%dequeueBuffer%'
-                   AND COALESCE(t.name, '') NOT LIKE '%RenderThread%'
-                   AND s.dur >= 4000000
-               )
-           ) {sf_extra}
-         ORDER BY s.dur DESC LIMIT 120"
+           )
+         ORDER BY s.dur DESC LIMIT 200"
     );
     let mut sstmt = conn.prepare(&sql)?;
     let mut srows = sstmt.query([])?;
@@ -1288,8 +1404,25 @@ fn detect_io_sqlite_and_locks(
     scope: AnalysisScope,
 ) -> EngineResult<Vec<BugFinding>> {
     let mut out = Vec::new();
+    let ui_tracks = main_and_render_track_ids(conn, scope.upid);
+    let mut conds = Vec::new();
+    if !ui_tracks.is_empty() && ui_tracks.len() <= MAX_TRACK_IN_CLAUSE {
+        let csv = ui_tracks
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        conds.push(format!("s.track_id IN ({csv})"));
+    }
     let sf = scope.slice_filter("s");
-    let extra = if sf.is_empty() { String::new() } else { format!("AND {sf}") };
+    if !sf.is_empty() {
+        conds.push(sf);
+    }
+    let extra = if conds.is_empty() {
+        String::new()
+    } else {
+        format!("AND {}", conds.join(" AND "))
+    };
 
     let max_dur = scope.max_valid_dur_ns;
     let sql = format!(
@@ -1298,7 +1431,11 @@ fn detect_io_sqlite_and_locks(
          FROM slice s
          LEFT JOIN thread t ON t.utid = s.utid
          LEFT JOIN process p ON p.upid = COALESCE(s.upid, t.upid)
-         WHERE (
+         WHERE s.dur >= 2000000 AND s.dur <= {max_dur}
+           AND COALESCE(s.is_incomplete, 0) = 0
+           {extra}
+           AND (t.is_main_thread = 1 OR t.name LIKE '%RenderThread%')
+           AND (
             s.name LIKE '%SQLite%'
             OR s.name LIKE '%SharedPreferences%'
             OR s.name LIKE '%fs_read%'
@@ -1306,9 +1443,7 @@ fn detect_io_sqlite_and_locks(
             OR s.name LIKE '%fsync%'
             OR s.name LIKE '%mutex%'
             OR s.name LIKE '%lock%'
-         ) AND (t.is_main_thread = 1 OR t.name LIKE '%RenderThread%')
-           AND COALESCE(s.is_incomplete, 0) = 0
-           AND s.dur >= 2000000 AND s.dur <= {max_dur} {extra}
+           )
          ORDER BY s.dur DESC LIMIT 50"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -1461,7 +1596,7 @@ fn detect_memory_leaks_and_gc(
     }
 
     // ART GC pauses
-    let sf = scope.slice_filter("s");
+    let sf = slice_scope_clause(conn, scope, "s");
     let sf_extra = if sf.is_empty() { String::new() } else { format!("AND {sf}") };
     let max_dur = scope.max_valid_dur_ns;
     let gc_sql = format!(
@@ -1470,9 +1605,10 @@ fn detect_memory_leaks_and_gc(
          FROM slice s
          LEFT JOIN thread t ON t.utid = s.utid
          LEFT JOIN process p ON p.upid = COALESCE(s.upid, t.upid)
-         WHERE (s.name LIKE '%GC%' OR s.name LIKE '%HeapTaskDaemon%' OR s.name LIKE '%ConcurrentCopying%')
+         WHERE s.dur >= 10000000 AND s.dur <= {max_dur}
            AND COALESCE(s.is_incomplete, 0) = 0
-           AND s.dur >= 10000000 AND s.dur <= {max_dur} {sf_extra}
+           {sf_extra}
+           AND (s.name LIKE '%GC%' OR s.name LIKE '%HeapTaskDaemon%' OR s.name LIKE '%ConcurrentCopying%')
          ORDER BY s.dur DESC LIMIT 30"
     );
     let mut gstmt = conn.prepare(&gc_sql)?;
@@ -1562,7 +1698,7 @@ fn detect_startup_bottlenecks(
     scope: AnalysisScope,
 ) -> EngineResult<Vec<BugFinding>> {
     let mut out = Vec::new();
-    let sf = scope.slice_filter("s");
+    let sf = slice_scope_clause(conn, scope, "s");
     let extra = if sf.is_empty() { String::new() } else { format!("AND {sf}") };
     let max_dur = scope.max_valid_dur_ns;
     let sql = format!(
@@ -1571,7 +1707,10 @@ fn detect_startup_bottlenecks(
          FROM slice s
          LEFT JOIN thread t ON t.utid = s.utid
          LEFT JOIN process p ON p.upid = COALESCE(s.upid, t.upid)
-         WHERE (
+         WHERE s.dur >= 15000000 AND s.dur <= {max_dur}
+           AND COALESCE(s.is_incomplete, 0) = 0
+           {extra}
+           AND (
             s.name LIKE '%bindApplication%'
             OR s.name LIKE '%ContentProvider%'
             OR s.name LIKE '%activityStart%'
@@ -1580,8 +1719,7 @@ fn detect_startup_bottlenecks(
             OR s.name LIKE '%ClassInit%'
             OR s.name LIKE '%VerifyClass%'
             OR s.name LIKE '%JIT compiling%'
-         ) AND COALESCE(s.is_incomplete, 0) = 0
-           AND s.dur >= 15000000 AND s.dur <= {max_dur} {extra}
+           )
          ORDER BY s.dur DESC LIMIT 40"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -1737,46 +1875,13 @@ fn detect_cpu_thermal_and_overhead(
     scope: AnalysisScope,
 ) -> EngineResult<Vec<BugFinding>> {
     let mut out = Vec::new();
-    let tf = scope.slice_filter("ts");
-    let extra = if tf.is_empty() {
-        String::new()
-    } else {
-        format!("AND {}", tf.replace("ts.upid", "t.upid"))
-    };
-
-    // Long Runnable delays indicating CPU saturation / starvation (strictly exclude kernel threads for user apps).
     let max_dur = scope.max_valid_dur_ns;
     let min_ts = scope.trace_min_ts;
-    let kthread_guard = if scope.upid.is_some() {
-        "AND LOWER(t.name) NOT LIKE 'rcu%' \
-         AND LOWER(t.name) NOT LIKE 'kworker/%' \
-         AND LOWER(t.name) NOT LIKE 'ksoftirqd/%' \
-         AND LOWER(t.name) NOT LIKE 'migration/%' \
-         AND LOWER(t.name) NOT LIKE 'watchdog/%' \
-         AND LOWER(t.name) NOT LIKE 'kswapd%' \
-         AND LOWER(t.name) NOT LIKE 'sugov:%' \
-         AND LOWER(t.name) NOT LIKE 'irq/%' \
-         AND LOWER(t.name) NOT LIKE 'fas_looper%' \
-         AND LOWER(t.name) NOT LIKE 'sensors.%' \
-         AND LOWER(t.name) NOT LIKE 'sensors@%' \
-         AND LOWER(t.name) NOT LIKE 'sensors_%'"
-    } else {
-        ""
-    };
-    let rsql = format!(
-        "SELECT ts.ts, ts.dur, t.name, t.tid, t.upid,
-                COALESCE(NULLIF(p.package_name, ''), p.name, ''),
-                COALESCE(t.is_main_thread, 0),
-                COALESCE(p.pid, 0),
-                COALESCE(p.name, ''),
-                COALESCE(p.package_name, '')
-         FROM thread_state ts
-         JOIN thread t ON t.utid = ts.utid
-         LEFT JOIN process p ON p.upid = t.upid
-         WHERE UPPER(ts.state) IN ('R', 'R+', 'RUNNABLE')
-           AND ts.ts >= {min_ts} AND ts.dur >= 10000000 AND ts.dur <= {max_dur} {kthread_guard} {extra}
-         ORDER BY ts.dur DESC LIMIT 200"
-    );
+    let seek_lo = scope
+        .ts_start
+        .map(|t0| t0.saturating_sub(STATE_LOOKBACK_NS).max(min_ts))
+        .unwrap_or(min_ts);
+    let seek_hi = scope.ts_end.unwrap_or(i64::MAX);
 
     #[derive(Clone)]
     struct RunnableWait {
@@ -1786,57 +1891,187 @@ fn detect_cpu_thermal_and_overhead(
         tid: i32,
         upid: Option<i64>,
         package_name: String,
-        is_main: bool,
         is_daemon: bool,
         is_critical: bool,
     }
 
     // Deduplicate raw runnable events by `(tid, ts_ns)` keeping the longest duration.
     let mut dedup_events: AHashMap<(i32, i64), RunnableWait> = AHashMap::new();
-    let mut stmt = conn.prepare(&rsql)?;
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        let ts: i64 = r.get(0)?;
-        let dur: i64 = r.get(1)?;
-        let raw_tname: String = r.get(2)?;
-        if scope.upid.is_some()
-            && crate::parser::perfetto_decoder::is_foreign_daemon_thread(&raw_tname)
-        {
-            continue;
+
+    // When scoped to a single process, drive directly via `thread.utid` + `idx_state_utid_ts(utid, ts)`
+    // B-Tree range seeks instead of scanning the entire `thread_state` table.
+    if let Some(target_u) = scope.upid.filter(|&u| u > 0) {
+        let mut scoped_threads: Vec<(i64, String, i32, String, bool, bool)> = Vec::new();
+        if let Ok(mut tstmt) = conn.prepare(
+            "SELECT t.utid, t.name, t.tid,
+                    COALESCE(NULLIF(p.package_name, ''), p.name, ''),
+                    COALESCE(t.is_main_thread, 0),
+                    COALESCE(p.pid, 0),
+                    COALESCE(p.name, ''),
+                    COALESCE(p.package_name, '')
+             FROM thread t
+             LEFT JOIN process p ON p.upid = t.upid
+             WHERE t.upid = ?1 AND t.upid > 0
+               AND LOWER(t.name) NOT LIKE 'rcu%'
+               AND LOWER(t.name) NOT LIKE 'kworker/%'
+               AND LOWER(t.name) NOT LIKE 'ksoftirqd/%'
+               AND LOWER(t.name) NOT LIKE 'migration/%'
+               AND LOWER(t.name) NOT LIKE 'watchdog/%'
+               AND LOWER(t.name) NOT LIKE 'kswapd%'
+               AND LOWER(t.name) NOT LIKE 'sugov:%'
+               AND LOWER(t.name) NOT LIKE 'irq/%'
+               AND LOWER(t.name) NOT LIKE 'fas_looper%'
+               AND LOWER(t.name) NOT LIKE 'sensors.%'
+               AND LOWER(t.name) NOT LIKE 'sensors@%'
+               AND LOWER(t.name) NOT LIKE 'sensors_%'",
+        ) {
+            if let Ok(mut trows) = tstmt.query(params![target_u]) {
+                while let Ok(Some(r)) = trows.next() {
+                    if let (Ok(utid), Ok(raw_tname), Ok(tid), Ok(package_label)) = (
+                        r.get::<_, i64>(0),
+                        r.get::<_, String>(1),
+                        r.get::<_, i32>(2),
+                        r.get::<_, String>(3),
+                    ) {
+                        if crate::parser::perfetto_decoder::is_foreign_daemon_thread(&raw_tname) {
+                            continue;
+                        }
+                        let is_main_flag: i32 = r.get::<_, i32>(4).unwrap_or(0);
+                        let proc_pid: i32 = r.get::<_, i32>(5).unwrap_or(0);
+                        let proc_name: String =
+                            r.get::<_, Option<String>>(6).ok().flatten().unwrap_or_default();
+                        let pkg_only: String =
+                            r.get::<_, Option<String>>(7).ok().flatten().unwrap_or_default();
+                        let is_main = is_main_flag != 0 || (proc_pid > 0 && tid == proc_pid);
+                        if is_orphan_truncated_comm(
+                            &raw_tname,
+                            tid,
+                            proc_pid,
+                            &proc_name,
+                            &pkg_only,
+                            is_main,
+                        ) {
+                            continue;
+                        }
+                        let display_name = if is_main {
+                            String::from("main")
+                        } else {
+                            raw_tname
+                        };
+                        let is_daemon = is_background_daemon_thread(&display_name);
+                        let is_critical = is_critical_ui_or_render_thread(&display_name, is_main);
+                        scoped_threads.push((
+                            utid,
+                            display_name,
+                            tid,
+                            package_label,
+                            is_daemon,
+                            is_critical,
+                        ));
+                    }
+                }
+            }
         }
-        let tid: i32 = r.get(3)?;
-        let upid: Option<i64> = r.get::<_, Option<i64>>(4)?.filter(|&u| u > 0);
-        let package_label: String = r.get(5)?;
-        let is_main_flag: i32 = r.get::<_, i32>(6).unwrap_or(0);
-        let proc_pid: i32 = r.get::<_, i32>(7).unwrap_or(0);
-        let proc_name: String = r.get::<_, Option<String>>(8)?.unwrap_or_default();
-        let pkg_only: String = r.get::<_, Option<String>>(9)?.unwrap_or_default();
-        let is_main = is_main_flag != 0 || (proc_pid > 0 && tid == proc_pid);
-        if is_orphan_truncated_comm(&raw_tname, tid, proc_pid, &proc_name, &pkg_only, is_main) {
-            continue;
+        if !scoped_threads.is_empty() {
+            let mut rstmt = conn.prepare(
+                "SELECT ts, dur
+                 FROM thread_state
+                 WHERE utid = ?1
+                   AND ts >= ?2 AND ts < ?3
+                   AND dur >= 10000000 AND dur <= ?4
+                   AND state IN ('R', 'R+', 'Runnable', 'RUNNABLE')
+                 ORDER BY dur DESC
+                 LIMIT 24",
+            )?;
+            for (utid, display_name, tid, package_label, is_daemon, is_critical) in scoped_threads {
+                let mut rows = rstmt.query(params![utid, seek_lo, seek_hi, max_dur])?;
+                while let Some(r) = rows.next()? {
+                    let ts: i64 = r.get(0)?;
+                    let dur: i64 = r.get(1)?;
+                    if let Some(t0) = scope.ts_start {
+                        if ts.saturating_add(dur) <= t0 {
+                            continue;
+                        }
+                    }
+                    let ev = RunnableWait {
+                        ts_ns: ts,
+                        dur_ns: dur,
+                        display_name: display_name.clone(),
+                        tid,
+                        upid: Some(target_u),
+                        package_name: package_label.clone(),
+                        is_daemon,
+                        is_critical,
+                    };
+                    match dedup_events.get(&(tid, ts)) {
+                        Some(prev) if prev.dur_ns >= ev.dur_ns => {}
+                        _ => {
+                            dedup_events.insert((tid, ts), ev);
+                        }
+                    }
+                }
+            }
         }
-        let display_name = if is_main {
-            String::from("main")
+    } else {
+        let tf = scope.state_filter("ts", "t.upid");
+        let extra = if tf.is_empty() {
+            String::new()
         } else {
-            raw_tname
+            format!("AND {tf}")
         };
-        let is_daemon = is_background_daemon_thread(&display_name);
-        let is_critical = is_critical_ui_or_render_thread(&display_name, is_main);
-        let ev = RunnableWait {
-            ts_ns: ts,
-            dur_ns: dur,
-            display_name,
-            tid,
-            upid,
-            package_name: package_label,
-            is_main,
-            is_daemon,
-            is_critical,
-        };
-        match dedup_events.get(&(tid, ts)) {
-            Some(prev) if prev.dur_ns >= ev.dur_ns => {}
-            _ => {
-                dedup_events.insert((tid, ts), ev);
+        let rsql = format!(
+            "SELECT ts.ts, ts.dur, t.name, t.tid, t.upid,
+                    COALESCE(NULLIF(p.package_name, ''), p.name, ''),
+                    COALESCE(t.is_main_thread, 0),
+                    COALESCE(p.pid, 0),
+                    COALESCE(p.name, ''),
+                    COALESCE(p.package_name, '')
+             FROM thread_state ts
+             JOIN thread t ON t.utid = ts.utid
+             LEFT JOIN process p ON p.upid = t.upid
+             WHERE ts.ts >= {min_ts} AND ts.dur >= 10000000 AND ts.dur <= {max_dur}
+               AND ts.state IN ('R', 'R+', 'Runnable', 'RUNNABLE') {extra}
+             ORDER BY ts.dur DESC LIMIT 200"
+        );
+        let mut stmt = conn.prepare(&rsql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let ts: i64 = r.get(0)?;
+            let dur: i64 = r.get(1)?;
+            let raw_tname: String = r.get(2)?;
+            let tid: i32 = r.get(3)?;
+            let upid: Option<i64> = r.get::<_, Option<i64>>(4)?.filter(|&u| u > 0);
+            let package_label: String = r.get(5)?;
+            let is_main_flag: i32 = r.get::<_, i32>(6).unwrap_or(0);
+            let proc_pid: i32 = r.get::<_, i32>(7).unwrap_or(0);
+            let proc_name: String = r.get::<_, Option<String>>(8)?.unwrap_or_default();
+            let pkg_only: String = r.get::<_, Option<String>>(9)?.unwrap_or_default();
+            let is_main = is_main_flag != 0 || (proc_pid > 0 && tid == proc_pid);
+            if is_orphan_truncated_comm(&raw_tname, tid, proc_pid, &proc_name, &pkg_only, is_main) {
+                continue;
+            }
+            let display_name = if is_main {
+                String::from("main")
+            } else {
+                raw_tname
+            };
+            let is_daemon = is_background_daemon_thread(&display_name);
+            let is_critical = is_critical_ui_or_render_thread(&display_name, is_main);
+            let ev = RunnableWait {
+                ts_ns: ts,
+                dur_ns: dur,
+                display_name,
+                tid,
+                upid,
+                package_name: package_label,
+                is_daemon,
+                is_critical,
+            };
+            match dedup_events.get(&(tid, ts)) {
+                Some(prev) if prev.dur_ns >= ev.dur_ns => {}
+                _ => {
+                    dedup_events.insert((tid, ts), ev);
+                }
             }
         }
     }

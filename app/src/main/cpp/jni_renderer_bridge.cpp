@@ -125,6 +125,7 @@ public:
         pending_width_ = width;
         pending_height_ = height;
         detach_requested_.store(false, std::memory_order_release);
+        render_paused_.store(caller_paused_.load(std::memory_order_acquire), std::memory_order_release);
         surface_op_ = SurfaceOp::Attach;
         // Release any superseded detach waiter cleanly before proceeding with the new surface.
         if (detach_ack_done_ < detach_ack_target_) {
@@ -172,8 +173,10 @@ public:
 
     void detach_surface() {
         const std::int64_t detach_start_ns = now_monotonic_ns();
-        // Immediately stop vsync scheduling & swapchain acquires on hidden surfaces.
+        // Immediately halt vsync scheduling, pause rendering, and abort any in-flight acquire/present
+        // BEFORE waking ptbf-vk-render so Surface detached completes in < 3 ms 100% of the time.
         surface_attached_.store(false, std::memory_order_release);
+        render_paused_.store(true, std::memory_order_release);
         detach_requested_.store(true, std::memory_order_release);
         vsync_pending_.store(false, std::memory_order_release);
         vsync_fired_.store(false, std::memory_order_release);
@@ -211,6 +214,7 @@ public:
 
     void shutdown() {
         surface_attached_.store(false, std::memory_order_release);
+        render_paused_.store(true, std::memory_order_release);
         detach_requested_.store(true, std::memory_order_release);
         vsync_pending_.store(false, std::memory_order_release);
         vsync_fired_.store(false, std::memory_order_release);
@@ -265,8 +269,11 @@ public:
     }
 
     void set_render_paused(bool paused) noexcept {
+        caller_paused_.store(paused, std::memory_order_release);
         render_paused_.store(paused, std::memory_order_release);
         if (!paused) {
+            paused_present_count_.store(0u, std::memory_order_release);
+            paused_present_warned_.store(false, std::memory_order_release);
             resume_needs_redraw_.store(true, std::memory_order_release);
             wake_fast();
         }
@@ -511,6 +518,7 @@ private:
 
     void schedule_vsync_if_needed() noexcept {
         if (render_paused_.load(std::memory_order_acquire) ||
+            detach_requested_.load(std::memory_order_acquire) ||
             !surface_attached_.load(std::memory_order_acquire) ||
             !vk_ctx_.has_swapchain() ||
             renderer_ == nullptr) {
@@ -537,19 +545,21 @@ private:
         if (self != nullptr) {
             self->vsync_pending_.store(false, std::memory_order_release);
             self->vsync_post_time_ns_.store(0, std::memory_order_release);
-            if (!self->render_paused_.load(std::memory_order_acquire) &&
-                self->surface_attached_.load(std::memory_order_acquire)) {
-                if (frame_time_ns > 0) {
-                    const std::int64_t prev_presented =
-                        self->last_presented_vsync_ns_.load(std::memory_order_acquire);
-                    if (prev_presented > 0 && frame_time_ns <= prev_presented) {
-                        // Never fire twice for the same vsync period.
-                        return;
-                    }
-                    self->last_vsync_frame_time_ns_.store(frame_time_ns, std::memory_order_release);
-                }
-                self->vsync_fired_.store(true, std::memory_order_release);
+            if (self->render_paused_.load(std::memory_order_acquire) ||
+                self->detach_requested_.load(std::memory_order_acquire) ||
+                !self->surface_attached_.load(std::memory_order_acquire)) {
+                return;
             }
+            if (frame_time_ns > 0) {
+                const std::int64_t prev_presented =
+                    self->last_presented_vsync_ns_.load(std::memory_order_acquire);
+                if (prev_presented > 0 && frame_time_ns <= prev_presented) {
+                    // Never fire twice for the same vsync period.
+                    return;
+                }
+                self->last_vsync_frame_time_ns_.store(frame_time_ns, std::memory_order_release);
+            }
+            self->vsync_fired_.store(true, std::memory_order_release);
         }
     }
 
@@ -617,6 +627,7 @@ private:
                 } else if (just_init_device) {
                     ptbf::vk::VkRenderer::verify_and_log_render_thread_name("init");
                 }
+                local_renderer->set_abort_flags(&detach_requested_, &render_paused_);
                 local_renderer->reset_backpressure_state();
                 float lw = static_cast<float>(w), lh = static_cast<float>(h);
                 vk_ctx_.get_logical_extent(lw, lh);
@@ -625,10 +636,14 @@ private:
                 last_frame_ns_ = 0;
                 consecutive_acquire_timeouts_ = 0u;
                 consecutive_suboptimal_recreates_ = 0u;
-                surface_attached_.store(true, std::memory_order_release);
-                reset_vsync_pacing();
-                adpf_.reset_frame_rate_cache();
-                schedule_vsync_if_needed();
+                if (!detach_requested_.load(std::memory_order_acquire)) {
+                    surface_attached_.store(true, std::memory_order_release);
+                    reset_vsync_pacing();
+                    adpf_.reset_frame_rate_cache();
+                    if (!render_paused_.load(std::memory_order_acquire)) {
+                        schedule_vsync_if_needed();
+                    }
+                }
             } else {
                 surface_attached_.store(false, std::memory_order_release);
             }
@@ -684,7 +699,9 @@ private:
         bool animating,
         std::uint64_t target_gen
     ) {
-        if (!surface_attached_.load(std::memory_order_acquire) ||
+        if (render_paused_.load(std::memory_order_acquire) ||
+            detach_requested_.load(std::memory_order_acquire) ||
+            !surface_attached_.load(std::memory_order_acquire) ||
             renderer_ == nullptr ||
             !vk_ctx_.has_swapchain() ||
             active_window_ == nullptr) {
@@ -730,6 +747,17 @@ private:
             consecutive_acquire_timeouts_ = 0u;
             if (!need_recreate) {
                 consecutive_suboptimal_recreates_ = 0u;
+            }
+            if (render_paused_.load(std::memory_order_acquire)) {
+                const std::uint32_t count =
+                    paused_present_count_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                if (count > 1u && !paused_present_warned_.exchange(true, std::memory_order_acq_rel)) {
+                    __android_log_print(
+                        ANDROID_LOG_WARN, kRendTag,
+                        "Presented %u frames while renderPaused_==true (expected 0)",
+                        count
+                    );
+                }
             }
         }
 
@@ -845,7 +873,9 @@ private:
                     // ONCE per vsync and NEVER call vkAcquireNextImageKHR/vkQueuePresentKHR unless
                     // scene_generation_ != last_presented_generation_.
                     if (vsync_fired_.exchange(false, std::memory_order_acq_rel)) {
-                        if (detach_requested_.load(std::memory_order_acquire) ||
+                        if (render_paused_.load(std::memory_order_acquire) ||
+                            detach_requested_.load(std::memory_order_acquire) ||
+                            !surface_attached_.load(std::memory_order_acquire) ||
                             stop_requested_.load(std::memory_order_acquire)) {
                             continue;
                         }
@@ -868,6 +898,7 @@ private:
                         if (same_vsync_ts || too_soon_start || too_soon_done) {
                             schedule_vsync_if_needed();
                             if (!detach_requested_.load(std::memory_order_acquire) &&
+                                !render_paused_.load(std::memory_order_acquire) &&
                                 !stop_requested_.load(std::memory_order_acquire)) {
                                 ALooper_pollOnce(8, nullptr, nullptr, nullptr);
                             }
@@ -882,12 +913,33 @@ private:
                         const bool animating = controller_.step_physics(dt_sec);
                         const std::uint64_t current_gen = controller_.scene_generation();
 
-                        if (current_gen == last_presented_generation_) {
+                        // Adaptive BLAST backpressure pacer: after any >4.5 ms acquire, acquire timeout,
+                        // or >8 ms present, drain touch atomics on this vsync WITHOUT calling
+                        // vkAcquireNextImageKHR or vkQueuePresentKHR so SurfaceFlinger drains 1 full vsync.
+                        if (renderer_->consume_backpressure_skip_vsync()) {
+                            if (current_gen != last_presented_generation_ ||
+                                animating ||
+                                controller_.has_pending_input()) {
+                                schedule_vsync_if_needed();
+                                if (!detach_requested_.load(std::memory_order_acquire) &&
+                                    !render_paused_.load(std::memory_order_acquire) &&
+                                    !stop_requested_.load(std::memory_order_acquire)) {
+                                    ALooper_pollOnce(16, nullptr, nullptr, nullptr);
+                                }
+                                continue;
+                            }
+                            (void)controller_.consume_dirty();
+                            last_frame_ns_ = 0;
+                            if (active_window_ != nullptr) {
+                                adpf_.apply_frame_rate_hint(active_window_, 0.0f, false);
+                            }
+                        } else if (current_gen == last_presented_generation_) {
                             if (animating || controller_.has_pending_input()) {
                                 // Still accumulating sub-0.25 px motion or pending input: tick next vsync
                                 // WITHOUT acquiring/presenting a duplicate frame.
                                 schedule_vsync_if_needed();
                                 if (!detach_requested_.load(std::memory_order_acquire) &&
+                                    !render_paused_.load(std::memory_order_acquire) &&
                                     !stop_requested_.load(std::memory_order_acquire)) {
                                     ALooper_pollOnce(16, nullptr, nullptr, nullptr);
                                 }
@@ -939,6 +991,7 @@ private:
                                 continue;
                             } else {
                                 // Animation settled and frame presented: cease vsync callbacks & drop ARR hint to 0 Hz.
+                                renderer_->reset_backpressure_state();
                                 last_frame_ns_ = 0;
                                 if (active_window_ != nullptr) {
                                     adpf_.apply_frame_rate_hint(active_window_, 0.0f, false);
@@ -956,6 +1009,7 @@ private:
                 } else {
                     // Idle: discard any trailing vsync tick, stop requesting callbacks, and drop ARR to 0 Hz.
                     vsync_fired_.store(false, std::memory_order_release);
+                    renderer_->reset_backpressure_state();
                     last_frame_ns_ = 0;
                     if (active_window_ != nullptr) {
                         adpf_.apply_frame_rate_hint(active_window_, 0.0f, false);
@@ -1046,7 +1100,10 @@ private:
     std::atomic<bool> stop_requested_{ false };
     std::atomic<bool> detach_requested_{ false };
     std::atomic<bool> surface_attached_{ false };
+    std::atomic<bool> caller_paused_{ false };
     std::atomic<bool> render_paused_{ false };
+    std::atomic<std::uint32_t> paused_present_count_{ 0u };
+    std::atomic<bool> paused_present_warned_{ false };
     std::atomic<bool> resume_needs_redraw_{ false };
     std::atomic<bool> vsync_pending_{ false };
     std::atomic<bool> vsync_fired_{ false };

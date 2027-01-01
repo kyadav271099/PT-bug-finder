@@ -904,6 +904,9 @@ class MainViewModel(
         loadPollJob?.cancel()
         loadPollJob = viewModelScope.launch(PTBugFinderApp.boundedComputeDispatcher) {
             var badJsonCount = 0
+            var lastLabel = ""
+            var lastFormat = ""
+            var lastFraction = -1f
             while (true) {
                 val raw = NativeRustBridge.nativeGetLoadProgress(handle)
                 val obj = runCatching { JSONObject(raw) }.getOrNull()
@@ -918,7 +921,7 @@ class MainViewModel(
                         }
                         break
                     }
-                    delay(150L)
+                    delay(250L)
                     continue
                 }
                 badJsonCount = 0
@@ -974,11 +977,16 @@ class MainViewModel(
                 }
                 val frac = if (isReady) 1f else (percent / 100f).coerceIn(0.02f, 0.99f)
 
-                _loadProgress.value = LoadProgressUi(
-                    stageLabel = label,
-                    formatLabel = fmt,
-                    fraction = frac,
-                )
+                if (label != lastLabel || fmt != lastFormat || frac != lastFraction) {
+                    lastLabel = label
+                    lastFormat = fmt
+                    lastFraction = frac
+                    _loadProgress.value = LoadProgressUi(
+                        stageLabel = label,
+                        formatLabel = fmt,
+                        fraction = frac,
+                    )
+                }
 
                 if (isReady) {
                     loadOverviewAndDisplay(handle, progressMinNs, progressMaxNs)
@@ -994,7 +1002,7 @@ class MainViewModel(
                     }
                     break
                 }
-                delay(120L)
+                delay(250L)
             }
         }
     }
